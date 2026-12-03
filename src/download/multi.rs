@@ -7,7 +7,7 @@ use super::body::{reject_encoded_body, stream_body, PositionedSink, StreamEnd};
 use super::client::download_client;
 use super::conn_budget::{host_key_for_budget, ConnectionBudget};
 use super::context::TransferContext;
-use super::eta::EtaSmoother;
+use super::eta::{sample_live_speed, EtaSmoother};
 use super::fetch::{
     classify_segment_status, control_outcome, fetch_range, sleep_interruptible, FetchRequest,
     RangeSpec, RangeStatus, STALL_TIMEOUT,
@@ -562,7 +562,7 @@ fn record_window_bytes(shared: &SharedMulti, n: u64) {
     window.bytes = window.bytes.saturating_add(n);
 }
 
-fn take_due_sample(shared: &SharedMulti, remaining: u64) -> Option<(u64, u64)> {
+fn take_due_sample(shared: &SharedMulti, remaining: u64) -> Option<(Option<u64>, Option<u64>)> {
     let mut window = shared
         .window
         .lock()
@@ -571,11 +571,10 @@ fn take_due_sample(shared: &SharedMulti, remaining: u64) -> Option<(u64, u64)> {
         return None;
     }
     let elapsed = window.start.elapsed().as_secs_f64().max(0.001);
-    let speed = (window.bytes as f64 / elapsed) as u64;
+    let raw = (window.bytes as f64 / elapsed) as u64;
     window.start = Instant::now();
     window.bytes = 0;
-    let (_, eta) = window.eta.observe(speed, remaining);
-    Some((speed, eta))
+    Some(sample_live_speed(&mut window.eta, raw, remaining))
 }
 
 fn last_smoothed(shared: &SharedMulti) -> (Option<u64>, Option<u64>) {
@@ -985,8 +984,6 @@ async fn try_segment_reconnect(
 
 fn reconnect_progress_tick(reconnect_count: u32) -> ProgressTick {
     ProgressTick {
-        speed: Some(0),
-        eta_secs: Some(0),
         reconnect_count: Some(reconnect_count),
         state_hint: Some(ProgressHint::Starting),
         ..Default::default()
@@ -1010,15 +1007,7 @@ fn emit_progress(task: &SegmentTask, sample_window: bool) {
     };
     let remaining = total.saturating_sub(downloaded);
     let (speed, eta) = if sample_window {
-        take_due_sample(&task.shared, remaining)
-            .map(|(s, e)| {
-                if s == 0 {
-                    (Some(0), Some(0))
-                } else {
-                    (Some(s), Some(e))
-                }
-            })
-            .unwrap_or_else(|| last_smoothed(&task.shared))
+        take_due_sample(&task.shared, remaining).unwrap_or_else(|| last_smoothed(&task.shared))
     } else {
         last_smoothed(&task.shared)
     };
@@ -1171,17 +1160,42 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_tick_zeros_speed_so_merge_cannot_keep_stale_live() {
+    fn reconnect_tick_keeps_live_speed() {
         let live = ProgressTick {
             speed: Some(1_140_000),
             eta_secs: Some(40),
             ..Default::default()
         };
         let merged = live.merge(reconnect_progress_tick(3));
-        assert_eq!(merged.speed, Some(0));
-        assert_eq!(merged.eta_secs, Some(0));
+        assert_eq!(merged.speed, Some(1_140_000));
+        assert_eq!(merged.eta_secs, Some(40));
         assert_eq!(merged.reconnect_count, Some(3));
         assert_eq!(merged.state_hint, Some(ProgressHint::Starting));
+    }
+
+    #[test]
+    fn empty_due_window_keeps_last_speed() {
+        let mut eta = EtaSmoother::new();
+        assert_eq!(eta.observe(80_000, 1_000_000).0, 80_000);
+        let shared = SharedMulti {
+            map: Mutex::new(SegmentMap {
+                total_bytes: 1_000_000,
+                segment_count: 0,
+                segments: Vec::new(),
+                preallocated: false,
+            }),
+            synced_written: Mutex::new(Vec::new()),
+            active: AtomicU32::new(0),
+            reconnects: AtomicU32::new(0),
+            window: Mutex::new(SpeedWindow {
+                start: Instant::now() - Duration::from_millis(500),
+                bytes: 0,
+                eta,
+            }),
+        };
+        let (speed, eta_secs) = take_due_sample(&shared, 920_000).expect("window due");
+        assert_eq!(speed, Some(80_000));
+        assert_eq!(eta_secs, Some(12));
     }
 
     fn test_ctx(

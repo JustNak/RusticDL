@@ -13,7 +13,7 @@ use super::body::{
 use super::client::download_client;
 use super::conn_budget::{host_key_for_budget, ConnectionBudget};
 use super::engine::EngineRuntimeConfig;
-use super::eta::EtaSmoother;
+use super::eta::{sample_live_speed, EtaSmoother};
 use super::fetch::{
     content_range_size_mismatch, fetch_range, missing_content_range_error, sleep_interruptible,
     FetchRequest, RangeSpec, RangeStatus, STALL_TIMEOUT,
@@ -729,8 +729,6 @@ pub async fn run_http_download_with_ctx(
         let mut starting = ProgressTick {
             downloaded_bytes: Some(existing_bytes),
             total_bytes: Some(total_bytes),
-            speed: Some(0),
-            eta_secs: Some(0),
             progress: Some(progress_percent(existing_bytes, total_bytes)),
             state_hint: Some(ProgressHint::Starting),
             active_connections: Some(1),
@@ -798,35 +796,33 @@ pub async fn run_http_download_with_ctx(
         let mut window_bytes: u64 = 0;
         let mut eta_smoother = EtaSmoother::new();
 
-        on_progress(TransferEvent::Tick(ProgressTick::downloading(
-            downloaded,
-            total_bytes,
-            0,
-            0,
-            progress_percent(downloaded, total_bytes),
-        )));
+        on_progress(TransferEvent::Tick(ProgressTick {
+            downloaded_bytes: Some(downloaded),
+            total_bytes: Some(total_bytes),
+            progress: Some(progress_percent(downloaded, total_bytes)),
+            state_hint: Some(ProgressHint::Downloading),
+            ..Default::default()
+        }));
 
         let body_result = stream_body(response, &mut sink, &control, limiter.as_ref(), |n| {
             downloaded = downloaded.saturating_add(n);
             window_bytes = window_bytes.saturating_add(n);
             if last_progress.elapsed() >= PROGRESS_INTERVAL {
                 let elapsed = window_start.elapsed().as_secs_f64().max(0.001);
-                let speed = (window_bytes as f64 / elapsed) as u64;
+                let raw = (window_bytes as f64 / elapsed) as u64;
                 window_start = Instant::now();
                 window_bytes = 0;
                 let remaining = total_bytes.saturating_sub(downloaded);
-                let eta_secs = if speed == 0 {
-                    0
-                } else {
-                    eta_smoother.observe(speed, remaining).1
-                };
-                on_progress(TransferEvent::Tick(ProgressTick::downloading(
-                    downloaded,
-                    total_bytes,
+                let (speed, eta_secs) = sample_live_speed(&mut eta_smoother, raw, remaining);
+                on_progress(TransferEvent::Tick(ProgressTick {
+                    downloaded_bytes: Some(downloaded),
+                    total_bytes: Some(total_bytes),
                     speed,
                     eta_secs,
-                    progress_percent(downloaded, total_bytes),
-                )));
+                    progress: Some(progress_percent(downloaded, total_bytes)),
+                    state_hint: Some(ProgressHint::Downloading),
+                    ..Default::default()
+                }));
                 last_progress = Instant::now();
             }
         })
@@ -998,8 +994,6 @@ async fn prepare_reconnect(
 
     on_progress(TransferEvent::Tick(ProgressTick {
         downloaded_bytes: Some(existing_bytes),
-        speed: Some(0),
-        eta_secs: Some(0),
         reconnect_count: Some(*cumulative_reconnects),
         state_hint: Some(ProgressHint::Starting),
         ..Default::default()
@@ -2303,6 +2297,8 @@ mod tests {
         assert_eq!(tick.reconnect_count, Some(4));
         assert_eq!(tick.downloaded_bytes, Some(64));
         assert_eq!(tick.state_hint, Some(ProgressHint::Starting));
+        assert_eq!(tick.speed, None);
+        assert_eq!(tick.eta_secs, None);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

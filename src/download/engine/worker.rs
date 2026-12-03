@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -89,13 +89,25 @@ async fn run_attempts(
         }
 
         let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel::<TransferEvent>();
-        let progress_pump = spawn_progress_pump(inner.clone(), job_id.clone(), progress_rx);
+        let progress_epoch = Arc::new(AtomicU64::new(0));
+        let progress_pump = spawn_progress_pump(
+            inner.clone(),
+            job_id.clone(),
+            progress_rx,
+            progress_epoch.clone(),
+        );
+        let epoch_for_ticks = progress_epoch.clone();
         let on_progress: TransferEventCallback = Arc::new(move |event: TransferEvent| {
+            let event = match event {
+                TransferEvent::Tick(mut tick) => {
+                    tick.observed_epoch = epoch_for_ticks.load(Ordering::Relaxed);
+                    TransferEvent::Tick(tick)
+                }
+                other => other,
+            };
             let _ = progress_tx.send(event);
         });
-        let committer = Arc::new(EngineIdentity {
-            inner: inner.clone(),
-        });
+        let committer = Arc::new(EngineIdentity::with_epoch(inner.clone(), progress_epoch));
 
         let (config, conn_budget, occupied_paths) = {
             let guard = inner.lock().await;

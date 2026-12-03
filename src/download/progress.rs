@@ -23,6 +23,9 @@ pub struct ProgressTick {
     pub active_connections: Option<u32>,
     pub reconnect_count: Option<u32>,
     pub segment_written: Option<Vec<u64>>,
+    /// Commit generation this sample was sent under. Older than the latest
+    /// byte-count commit means the sample must not overwrite that commit.
+    pub observed_epoch: u64,
 }
 
 impl ProgressTick {
@@ -49,8 +52,24 @@ impl ProgressTick {
             active_connections: later.active_connections.or(self.active_connections),
             reconnect_count: later.reconnect_count.or(self.reconnect_count),
             segment_written: later.segment_written.or(self.segment_written),
+            observed_epoch: later.observed_epoch.max(self.observed_epoch),
         }
     }
+}
+
+/// Drop byte, percent, and rate fields sampled before `current_epoch`.
+/// Reconnect bookkeeping on the same tick still applies.
+pub fn suppress_stale_sample(mut tick: ProgressTick, current_epoch: u64) -> ProgressTick {
+    if tick.observed_epoch < current_epoch {
+        tick.downloaded_bytes = None;
+        tick.total_bytes = None;
+        tick.progress = None;
+        tick.speed = None;
+        tick.eta_secs = None;
+        tick.state_hint = None;
+        tick.active_connections = None;
+    }
+    tick
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +372,61 @@ mod tests {
         assert_eq!(merged.eta_secs, Some(0));
         assert_eq!(merged.reconnect_count, Some(1));
         assert_eq!(merged.state_hint, Some(ProgressHint::Starting));
+    }
+
+    #[test]
+    fn stale_tick_does_not_overwrite_committed_downloaded_bytes() {
+        let mut job = sample_job(JobState::Downloading);
+        job.downloaded_bytes = 65_536;
+        job.total_bytes = 65_536;
+        job.progress = 100.0;
+        job.speed = 109_032;
+        job.eta_secs = 4;
+        let tick = suppress_stale_sample(
+            ProgressTick {
+                observed_epoch: 1,
+                downloaded_bytes: Some(0),
+                total_bytes: Some(65_536),
+                progress: Some(0.0),
+                speed: Some(0),
+                eta_secs: Some(0),
+                state_hint: Some(ProgressHint::Downloading),
+                reconnect_count: Some(2),
+                ..Default::default()
+            },
+            2,
+        );
+        assert!(apply_tick(&mut job, tick));
+        assert_eq!(job.downloaded_bytes, 65_536);
+        assert_eq!(job.total_bytes, 65_536);
+        assert_eq!(job.progress, 100.0);
+        assert_eq!(job.speed, 109_032);
+        assert_eq!(job.eta_secs, 4);
+        assert_eq!(job.state, JobState::Downloading);
+        assert_eq!(job.reconnect_count, 2);
+    }
+
+    #[test]
+    fn current_epoch_tick_still_advances_downloaded_bytes() {
+        let mut job = sample_job(JobState::Downloading);
+        job.downloaded_bytes = 100;
+        job.total_bytes = 1_000;
+        job.progress = 10.0;
+        job.speed = 1;
+        let tick = suppress_stale_sample(
+            ProgressTick {
+                observed_epoch: 2,
+                downloaded_bytes: Some(140),
+                progress: Some(14.0),
+                speed: Some(50_000),
+                ..Default::default()
+            },
+            2,
+        );
+        assert!(apply_tick(&mut job, tick));
+        assert_eq!(job.downloaded_bytes, 140);
+        assert_eq!(job.progress, 14.0);
+        assert_eq!(job.speed, 50_000);
     }
 
     #[test]
