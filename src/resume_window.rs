@@ -872,13 +872,18 @@ mod hwnd_wake {
                 "GPUI ShowWindow(SW_SHOWNORMAL) ran; trace={}",
                 lines.join(" || ")
             );
-            let trace = super::shared().trace.join(" | ");
+            let tokens = super::shared().trace.clone();
+            let trace = tokens.join(" | ");
             assert!(
-                trace.contains("skip-gpui-sw-shownormal"),
+                tokens
+                    .iter()
+                    .any(|token| token == "skip-gpui-sw-shownormal"),
                 "display change was forwarded; trace={trace}"
             );
+            // Exact token: `skip-gpui-sw-shownormal` contains the show token
+            // as a substring, and that skip is the success path.
             assert!(
-                !trace.contains("gpui-sw-shownormal"),
+                tokens.iter().all(|token| token != "gpui-sw-shownormal"),
                 "GPUI ShowWindow(SW_SHOWNORMAL) ran; trace={trace}"
             );
         }
