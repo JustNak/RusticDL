@@ -339,10 +339,9 @@ pub fn show_main_window_hwnd(hwnd: isize) {
 
 /// Hide `hwnd` again if it is visible.
 ///
-/// GPUI's `WM_DISPLAYCHANGE` handler calls `ShowWindow(SW_SHOWNORMAL)` when
-/// the window's last monitor is gone. That unhides an `SW_HIDE` tray window.
-/// A sleep/wake display reset takes the same GPUI branch; resume keeps the
-/// window up instead of calling this (see `resume_window`).
+/// The wake path does not use this to undo a flash. GPUI's
+/// `ShowWindow(SW_SHOWNORMAL)` is not called for a tray-hidden window
+/// (`resume_window`). This only corrects a show that did not come from wake.
 pub fn reassert_tray_hide(hwnd: isize) {
     #[cfg(windows)]
     {
@@ -353,39 +352,6 @@ pub fn reassert_tray_hide(hwnd: isize) {
     #[cfg(not(windows))]
     {
         let _ = hwnd;
-    }
-}
-
-/// Show a hidden main window after wake. No-op when it is already visible, and
-/// no-op if a `ShowWindow` from this function is already on the stack: during
-/// `WM_SHOWWINDOW` the HWND is not visible yet, so a nested render would
-/// otherwise call `ShowWindow` again.
-pub(crate) fn wake_show_if_hidden(hwnd: isize) {
-    #[cfg(windows)]
-    {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static IN_WAKE_SHOW: AtomicBool = AtomicBool::new(false);
-        if hwnd == 0 || hwnd_is_visible(hwnd) || IN_WAKE_SHOW.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        show_hwnd(hwnd, true);
-        IN_WAKE_SHOW.store(false, Ordering::SeqCst);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = hwnd;
-    }
-}
-
-/// Apply the render-pass decision from [`crate::resume_window`].
-pub(crate) fn apply_tray_visibility_decision(
-    hwnd: isize,
-    decision: crate::resume_window::RenderTrayDecision,
-) {
-    match decision {
-        crate::resume_window::RenderTrayDecision::Rehide => reassert_tray_hide(hwnd),
-        crate::resume_window::RenderTrayDecision::KeepVisible => wake_show_if_hidden(hwnd),
-        crate::resume_window::RenderTrayDecision::NoChange => {}
     }
 }
 
@@ -773,6 +739,9 @@ fn show_hwnd(hwnd_raw: isize, show: bool) {
         IsIconic, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
     };
 
+    // Publish intent before ShowWindow so a nested WM_DISPLAYCHANGE sees
+    // this show or hide, not the previous tray flag.
+    crate::resume_window::sync_tray_hidden(!show);
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
     unsafe {
         if show {
