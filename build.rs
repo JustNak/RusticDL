@@ -16,7 +16,9 @@ fn main() {
     println!("cargo:rustc-env=RUSTICDL_VERSION={version}");
     let sha = git_sha();
     println!("cargo:rerun-if-env-changed=RUSTICDL_GIT_SHA");
-    println!("cargo:rerun-if-changed=.git/HEAD");
+    // No rerun-if-changed=.git/HEAD. On a branch that file stays
+    // "ref: refs/heads/..." when the commit moves, which would freeze the SHA.
+    // With no path here, Cargo re-runs this script when a package file changes.
     println!("cargo:rustc-env=RUSTICDL_GIT_SHA={sha}");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
