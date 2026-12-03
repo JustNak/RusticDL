@@ -37,6 +37,20 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      - name: Build rusticdl release
+        run: cargo build --release -p rusticdl
+
+      - name: Wake placement evidence
+        run: pwsh -NoProfile -File scripts/pr198-wake-evidence.ps1 -Exe target/release/rusticdl.exe -OutDir pr198-wake-evidence -Sha "${{ github.event.pull_request.head.sha || github.sha }}"
+
+      - name: Upload wake evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr198-wake-evidence
+          path: pr198-wake-evidence/
+          if-no-files-found: warn
+
   rust-linux:
     name: Rust (Ubuntu)
     runs-on: ubuntu-latest

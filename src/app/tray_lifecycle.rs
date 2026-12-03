@@ -12,8 +12,8 @@ use crate::notifications::{spawn_session_notify, BalloonOutcome};
 use crate::prompt_window::close_capture_window;
 use crate::settings::OsNotifyMode;
 use crate::tray::{
-    hide_main_window, main_window_hwnd, reassert_tray_hide, show_main_window,
-    show_main_window_hwnd, SystemTray, TrayEvent,
+    hide_main_window, main_window_hwnd, show_main_window, show_main_window_hwnd, SystemTray,
+    TrayEvent,
 };
 
 /// What closing the main window should do.
@@ -311,7 +311,6 @@ impl DownloadApp {
         if hwnd != 0 {
             self.main_hwnd = hwnd;
         }
-        crate::resume_window::install_wake_hook(self.main_hwnd);
         if self.pending_tray_show {
             self.pending_tray_show = false;
             if show_main_window(window) {
@@ -319,13 +318,11 @@ impl DownloadApp {
             } else {
                 crate::resume_window::sync_tray_hidden(self.window_hidden_to_tray);
             }
-        } else if self.window_hidden_to_tray {
-            reassert_tray_hide(self.main_hwnd);
         }
-        // Sample iconic/zoomed outside WM_DISPLAYCHANGE so wake uses the
-        // placement from the last frame, not a minimize the OS just applied.
-        crate::resume_window::remember_live_placement(self.main_hwnd, self.window_hidden_to_tray);
-        crate::resume_window::sync_shown_window_display(self.main_hwnd);
+        // Same frame the tests drive: install once, rehide if a tray window
+        // is visible, sample placement outside the resume gap, resync only
+        // when the window is already normal.
+        crate::resume_window::apply_wake_frame(self.main_hwnd, self.window_hidden_to_tray);
         if let Some(context_id) = self.pending_balloon_click.take() {
             self.handle_balloon_click(context_id, cx);
         }

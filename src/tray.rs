@@ -740,6 +740,8 @@ fn show_hwnd(hwnd_raw: isize, show: bool) {
     };
 
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    // A user show or hide is not an OS resume mutation.
+    crate::resume_window::end_resume_gap();
     if show {
         // Sample iconic/zoomed before publishing "shown", then move an
         // off-monitor restored window, and only then call ShowWindow.
@@ -748,8 +750,15 @@ fn show_hwnd(hwnd_raw: isize, show: bool) {
         // skipped while iconic or zoomed (SW_SHOWNORMAL would undo those).
         crate::resume_window::remember_live_placement(hwnd_raw, false);
         crate::resume_window::move_onto_nearest_monitor_if_normal(hwnd_raw);
+        // SAFETY: `hwnd` is the caller's window. IsIconic does not re-enter
+        // this function. SW_RESTORE uses rcNormalPosition, so an off-monitor
+        // normal rect is clamped before that call and not after.
+        let iconic = unsafe { IsIconic(hwnd).as_bool() };
+        if iconic {
+            crate::resume_window::clamp_normal_position_before_restore(hwnd_raw);
+        }
         unsafe {
-            if IsIconic(hwnd).as_bool() {
+            if iconic {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             } else {
                 let _ = ShowWindow(hwnd, SW_SHOW);
@@ -762,6 +771,7 @@ fn show_hwnd(hwnd_raw: isize, show: bool) {
     } else {
         // Publish hide before ShowWindow so a nested display change still skips.
         crate::resume_window::sync_tray_hidden(true);
+        // SAFETY: SW_HIDE of the caller's window. The tray flag is already set.
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
