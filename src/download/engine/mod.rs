@@ -383,8 +383,8 @@ async fn apply_tick_event(
     progress_epoch: &AtomicU64,
     tick: ProgressTick,
 ) {
-    let tick = suppress_stale_sample(tick, progress_epoch.load(Ordering::Acquire));
     let mut guard = inner.lock().await;
+    let tick = suppress_stale_sample(tick, progress_epoch.load(Ordering::Acquire));
     if let Some(job) = find_job_mut(&mut guard.jobs, id) {
         if apply_tick(job, tick) {
             emit_jobs_locked(&guard);
@@ -1604,7 +1604,23 @@ mod tests {
         assert_eq!(last.total_bytes, 65_536);
         assert_eq!(last.progress, 100.0);
         let mut saw_full = false;
+        let mut prev_bytes = 0u64;
+        let mut prev_progress = 0.0f64;
         for snap in &snaps {
+            assert!(
+                snap.downloaded_bytes >= prev_bytes,
+                "downloaded_bytes went from {prev_bytes} to {} in {:?}",
+                snap.downloaded_bytes,
+                snap.state
+            );
+            assert!(
+                snap.progress >= prev_progress,
+                "progress went from {prev_progress} to {} in {:?}",
+                snap.progress,
+                snap.state
+            );
+            prev_bytes = snap.downloaded_bytes;
+            prev_progress = snap.progress;
             if snap.downloaded_bytes == 65_536 {
                 saw_full = true;
             }
@@ -1726,5 +1742,124 @@ mod tests {
         assert_eq!(job.speed, 109_032);
         assert_eq!(job.eta_secs, 4);
         assert_eq!(job.state, JobState::Downloading);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commit_bumps_epoch_only_while_holding_the_job_lock() {
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let job = Job::new(
+            "http://127.0.0.1/payload.bin".into(),
+            "payload.bin".into(),
+            PathBuf::from("payload.bin"),
+            PathBuf::from("payload.bin.part"),
+        );
+        let inner = test_inner(job, event_tx);
+        let epoch = Arc::new(AtomicU64::new(0));
+        let committer = EngineIdentity::with_epoch(inner.clone(), epoch.clone());
+        let guard = inner.lock().await;
+        let mut worker_job = guard.jobs[0].clone();
+        let commit = tokio::spawn(async move {
+            committer
+                .commit(
+                    &mut worker_job,
+                    CommitIdentity {
+                        downloaded_bytes: Some(65_536),
+                        total_bytes: Some(65_536),
+                        progress: Some(100.0),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            epoch.load(Ordering::Acquire),
+            0,
+            "epoch bumped before the job lock"
+        );
+        drop(guard);
+        commit.await.unwrap();
+        assert_eq!(epoch.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tick_cannot_sample_the_epoch_before_the_job_lock() {
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut job = Job::new(
+            "http://127.0.0.1/payload.bin".into(),
+            "payload.bin".into(),
+            PathBuf::from("payload.bin"),
+            PathBuf::from("payload.bin.part"),
+        );
+        job.state = JobState::Downloading;
+        job.downloaded_bytes = 100;
+        job.total_bytes = 65_536;
+        job.progress = 1.0;
+        job.speed = 40_000;
+        job.eta_secs = 9;
+        let job_id = job.id.clone();
+        let inner = test_inner(job, event_tx);
+        let epoch = Arc::new(AtomicU64::new(0));
+        let mut guard = inner.lock().await;
+        let inner_tick = inner.clone();
+        let epoch_tick = epoch.clone();
+        let id_tick = job_id.clone();
+        let apply = tokio::spawn(async move {
+            apply_tick_event(
+                &inner_tick,
+                &id_tick,
+                &epoch_tick,
+                ProgressTick {
+                    observed_epoch: 0,
+                    downloaded_bytes: Some(0),
+                    total_bytes: Some(65_536),
+                    progress: Some(0.0),
+                    speed: Some(0),
+                    eta_secs: Some(0),
+                    state_hint: Some(ProgressHint::Downloading),
+                    ..Default::default()
+                },
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        epoch.fetch_add(1, Ordering::Release);
+        {
+            let job = find_job_mut(&mut guard.jobs, &job_id).unwrap();
+            job.downloaded_bytes = 65_536;
+            job.progress = 100.0;
+        }
+        drop(guard);
+        apply.await.unwrap();
+        let guard = inner.lock().await;
+        let job = guard.jobs.iter().find(|job| job.id == job_id).unwrap();
+        assert_eq!(job.downloaded_bytes, 65_536);
+        assert_eq!(job.progress, 100.0);
+        assert_eq!(job.speed, 40_000);
+        assert_eq!(job.eta_secs, 9);
+    }
+
+    #[tokio::test]
+    async fn worker_stamps_ticks_so_bytes_advance_after_preflight() {
+        let len = 96 * 1024;
+        let body = vec![7u8; len];
+        let url = spawn_body_server(body, Some(Duration::from_millis(450))).await;
+        let (snaps, target) = collect_download(&url, Duration::from_secs(15)).await;
+        let file = std::fs::read(&target).expect("finished file");
+        assert_eq!(file.len(), len);
+        assert!(
+            snaps.iter().any(|snap| {
+                snap.total_bytes == len as u64
+                    && snap.downloaded_bytes > 0
+                    && snap.downloaded_bytes < len as u64
+            }),
+            "a stamped tick must advance downloaded_bytes after the preflight commit, got {:?}",
+            snaps
+                .iter()
+                .map(|snap| (snap.state, snap.downloaded_bytes, snap.total_bytes))
+                .collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
     }
 }

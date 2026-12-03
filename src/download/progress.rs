@@ -42,6 +42,16 @@ impl ProgressTick {
     }
 
     pub fn merge(self, later: Self) -> Self {
+        // Different commit generations must not mix. Keeping the max epoch
+        // while later `Some` fields win pairs an old byte count with a new
+        // epoch, and the reverse pairs a new count with an old epoch that
+        // suppress then drops. The merged tick is the newer sample whole.
+        if later.observed_epoch > self.observed_epoch {
+            return later;
+        }
+        if later.observed_epoch < self.observed_epoch {
+            return self;
+        }
         Self {
             downloaded_bytes: later.downloaded_bytes.or(self.downloaded_bytes),
             total_bytes: later.total_bytes.or(self.total_bytes),
@@ -52,7 +62,7 @@ impl ProgressTick {
             active_connections: later.active_connections.or(self.active_connections),
             reconnect_count: later.reconnect_count.or(self.reconnect_count),
             segment_written: later.segment_written.or(self.segment_written),
-            observed_epoch: later.observed_epoch.max(self.observed_epoch),
+            observed_epoch: self.observed_epoch,
         }
     }
 }
@@ -354,24 +364,71 @@ mod tests {
     }
 
     #[test]
-    fn merge_zero_speed_clears_stale_live_sample() {
+    fn merge_stall_zero_clears_live_speed() {
+        // A confirmed stall publishes an explicit zero. Pause and cancel do
+        // not: they leave speed unset until the state change clears it, so a
+        // live sample survives that merge.
         let live = ProgressTick {
             speed: Some(1_140_000),
             eta_secs: Some(12),
             ..Default::default()
         };
-        let reconnect = ProgressTick {
+        let stall = ProgressTick {
             speed: Some(0),
             eta_secs: Some(0),
-            reconnect_count: Some(1),
-            state_hint: Some(ProgressHint::Starting),
             ..Default::default()
         };
-        let merged = live.merge(reconnect);
+        let merged = live.clone().merge(stall);
         assert_eq!(merged.speed, Some(0));
         assert_eq!(merged.eta_secs, Some(0));
-        assert_eq!(merged.reconnect_count, Some(1));
-        assert_eq!(merged.state_hint, Some(ProgressHint::Starting));
+        let pause = ProgressTick {
+            downloaded_bytes: Some(100),
+            state_hint: Some(ProgressHint::Downloading),
+            ..Default::default()
+        };
+        let kept = live.merge(pause);
+        assert_eq!(kept.speed, Some(1_140_000));
+        assert_eq!(kept.eta_secs, Some(12));
+        assert_eq!(kept.downloaded_bytes, Some(100));
+    }
+
+    #[test]
+    fn merge_keeps_newer_epoch_when_the_later_tick_is_older() {
+        let newer = ProgressTick {
+            observed_epoch: 5,
+            downloaded_bytes: Some(1_000),
+            speed: Some(80_000),
+            ..Default::default()
+        };
+        let older = ProgressTick {
+            observed_epoch: 1,
+            downloaded_bytes: Some(10),
+            speed: Some(1),
+            ..Default::default()
+        };
+        let merged = newer.merge(older);
+        assert_eq!(merged.observed_epoch, 5);
+        assert_eq!(merged.downloaded_bytes, Some(1_000));
+        assert_eq!(merged.speed, Some(80_000));
+    }
+
+    #[test]
+    fn merge_drops_older_bytes_instead_of_pairing_them_with_the_new_epoch() {
+        let older = ProgressTick {
+            observed_epoch: 1,
+            downloaded_bytes: Some(10),
+            speed: Some(80_000),
+            ..Default::default()
+        };
+        let newer = ProgressTick {
+            observed_epoch: 4,
+            speed: Some(90_000),
+            ..Default::default()
+        };
+        let merged = older.merge(newer);
+        assert_eq!(merged.observed_epoch, 4);
+        assert_eq!(merged.downloaded_bytes, None);
+        assert_eq!(merged.speed, Some(90_000));
     }
 
     #[test]

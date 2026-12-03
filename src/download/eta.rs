@@ -80,14 +80,15 @@ impl EtaSmoother {
 
 /// Rate to publish for one progress window.
 ///
-/// An empty window keeps the last rate. Before any bytes have been sampled,
-/// publish nothing: a literal zero would wipe a rate the job already shows.
+/// An empty window leaves speed and ETA unset. It does not feed the smoother
+/// a zero and does not refresh the displayed ETA. The job keeps the last
+/// rate until a real sample, or until a confirmed stall publishes zero.
 pub fn sample_live_speed(
     smoother: &mut EtaSmoother,
     raw_bps: u64,
     remaining: u64,
 ) -> (Option<u64>, Option<u64>) {
-    if raw_bps == 0 && smoother.last_speed().is_none() {
+    if raw_bps == 0 {
         return (None, None);
     }
     let (speed, eta) = smoother.observe(raw_bps, remaining);
@@ -138,13 +139,17 @@ mod tests {
     }
 
     #[test]
-    fn empty_window_keeps_sampled_speed() {
+    fn empty_window_leaves_speed_and_eta_unset() {
         let mut smoother = EtaSmoother::new();
-        let (first, _) = sample_live_speed(&mut smoother, 109_000, 1_000_000);
-        assert_eq!(first, Some(109_000));
-        let (speed, eta) = sample_live_speed(&mut smoother, 0, 900_000);
-        assert_eq!(speed, Some(109_000));
-        assert_eq!(eta, Some(9));
+        let (first_speed, first_eta) = sample_live_speed(&mut smoother, 109_000, 1_000_000);
+        assert_eq!(first_speed, Some(109_000));
+        assert_eq!(first_eta, Some(9));
+        // A remaining this large would move the displayed ETA if observe(0) ran.
+        let (speed, eta) = sample_live_speed(&mut smoother, 0, 10_000_000);
+        assert_eq!(speed, None);
+        assert_eq!(eta, None);
+        assert_eq!(smoother.last_speed(), Some(109_000));
+        assert_eq!(smoother.last_eta(), Some(9));
     }
 
     #[test]

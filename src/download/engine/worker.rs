@@ -187,13 +187,13 @@ async fn run_attempts(
                     {
                         let mut guard = inner.lock().await;
                         if let Some(job) = find_job_mut(&mut guard.jobs, &job_id) {
-                            job.retry_attempts = retry_attempts;
-                            job.state = JobState::Starting;
-                            job.error = Some(format!(
-                                "Retry {retry_attempts}/{max_retry} in {}s: {}",
-                                delay.as_secs().max(1),
-                                error.message
-                            ));
+                            apply_retry_backoff(
+                                job,
+                                retry_attempts,
+                                max_retry,
+                                delay,
+                                &error.message,
+                            );
                             bump_jobs(&mut guard);
                             emit_jobs_locked(&guard);
                         }
@@ -224,6 +224,23 @@ async fn run_attempts(
             }
         }
     }
+}
+
+fn apply_retry_backoff(
+    job: &mut Job,
+    retry_attempts: u32,
+    max_retry: u32,
+    delay: Duration,
+    message: &str,
+) {
+    job.retry_attempts = retry_attempts;
+    job.state = JobState::Starting;
+    job.speed = 0;
+    job.eta_secs = 0;
+    job.error = Some(format!(
+        "Retry {retry_attempts}/{max_retry} in {}s: {message}",
+        delay.as_secs().max(1),
+    ));
 }
 
 fn durable_progress(job: &Job) -> u64 {
@@ -438,6 +455,29 @@ mod tests {
         assert!(!sparse_preallocate_hole(0, 0, 100));
         assert!(sparse_preallocate_hole(0, 100, 100));
         assert!(!sparse_preallocate_hole(1, 100, 100));
+    }
+
+    #[test]
+    fn retry_backoff_clears_speed_and_eta() {
+        use crate::download::job::Job;
+        let mut job = Job::new(
+            "https://example.com/file.bin".into(),
+            "file.bin".into(),
+            std::path::PathBuf::from("file.bin"),
+            std::path::PathBuf::from("file.bin.part"),
+        );
+        job.state = JobState::Downloading;
+        job.speed = 80_000;
+        job.eta_secs = 15;
+        apply_retry_backoff(&mut job, 1, 6, Duration::from_secs(45), "connection reset");
+        assert_eq!(job.state, JobState::Starting);
+        assert_eq!(job.speed, 0);
+        assert_eq!(job.eta_secs, 0);
+        assert_eq!(job.retry_attempts, 1);
+        assert_eq!(
+            job.error.as_deref(),
+            Some("Retry 1/6 in 45s: connection reset")
+        );
     }
 
     #[test]

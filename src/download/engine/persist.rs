@@ -117,9 +117,6 @@ impl EngineIdentity {
 #[async_trait]
 impl IdentityCommit for EngineIdentity {
     async fn commit(&self, job: &mut Job, c: CommitIdentity) -> Result<(), String> {
-        if c.downloaded_bytes.is_some() || c.total_bytes.is_some() || c.progress.is_some() {
-            self.progress_epoch.fetch_add(1, Ordering::Release);
-        }
         apply_commit_identity(job, &c);
         let applied = {
             let mut guard = self.inner.lock().await;
@@ -132,6 +129,16 @@ impl IdentityCommit for EngineIdentity {
                 if identity_wiped {
                     false
                 } else {
+                    // Bump under the same lock that publishes the new byte count.
+                    // A tick that already passed an earlier check cannot land after
+                    // this write: it is still waiting on this lock, and it re-reads
+                    // the epoch once it holds it.
+                    if c.downloaded_bytes.is_some()
+                        || c.total_bytes.is_some()
+                        || c.progress.is_some()
+                    {
+                        self.progress_epoch.fetch_add(1, Ordering::Release);
+                    }
                     apply_commit_identity(canonical, &c);
                     bump_jobs(&mut guard);
                     emit_jobs_locked(&guard);

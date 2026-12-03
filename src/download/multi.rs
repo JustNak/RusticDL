@@ -9,8 +9,8 @@ use super::conn_budget::{host_key_for_budget, ConnectionBudget};
 use super::context::TransferContext;
 use super::eta::{sample_live_speed, EtaSmoother};
 use super::fetch::{
-    classify_segment_status, control_outcome, fetch_range, sleep_interruptible, FetchRequest,
-    RangeSpec, RangeStatus, STALL_TIMEOUT,
+    classify_segment_status, control_outcome, fetch_range, is_stall_error, sleep_interruptible,
+    FetchRequest, RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{ensure_parent_directory, is_untracked_preallocate_hole, metadata_len};
 use super::http::{
@@ -968,6 +968,14 @@ async fn try_segment_reconnect(
     }
 
     let next = *short_reconnects + 1;
+    let stalled = is_stall_error(error);
+    if stalled {
+        (task.on_progress)(TransferEvent::Tick(ProgressTick {
+            speed: Some(0),
+            eta_secs: Some(0),
+            ..Default::default()
+        }));
+    }
     if sleep_interruptible(&task.control, reconnect_backoff(next))
         .await
         .is_some()
@@ -977,7 +985,9 @@ async fn try_segment_reconnect(
 
     *short_reconnects = next;
     let total = task.shared.reconnects.fetch_add(1, Ordering::Relaxed) + 1;
-    emit_progress(task, false);
+    // A stall zero must survive this byte update. Other reconnects republish
+    // the last rate, which is the rate the job is still showing.
+    emit_progress_with_rate(task, false, !stalled);
     (task.on_progress)(TransferEvent::Tick(reconnect_progress_tick(total)));
     Ok(true)
 }
@@ -998,6 +1008,10 @@ fn mark_segment(shared: &SharedMulti, index: u32, f: impl FnOnce(&mut super::seg
 }
 
 fn emit_progress(task: &SegmentTask, sample_window: bool) {
+    emit_progress_with_rate(task, sample_window, true);
+}
+
+fn emit_progress_with_rate(task: &SegmentTask, sample_window: bool, publish_rate: bool) {
     let (downloaded, total, written) = {
         let map = lock_map(&task.shared.map);
         let downloaded = map.written_sum();
@@ -1006,7 +1020,9 @@ fn emit_progress(task: &SegmentTask, sample_window: bool) {
         (downloaded, total, written)
     };
     let remaining = total.saturating_sub(downloaded);
-    let (speed, eta) = if sample_window {
+    let (speed, eta) = if !publish_rate {
+        (None, None)
+    } else if sample_window {
         take_due_sample(&task.shared, remaining).unwrap_or_else(|| last_smoothed(&task.shared))
     } else {
         last_smoothed(&task.shared)
@@ -1174,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_due_window_keeps_last_speed() {
+    fn empty_due_window_leaves_speed_unset() {
         let mut eta = EtaSmoother::new();
         assert_eq!(eta.observe(80_000, 1_000_000).0, 80_000);
         let shared = SharedMulti {
@@ -1193,9 +1209,120 @@ mod tests {
                 eta,
             }),
         };
-        let (speed, eta_secs) = take_due_sample(&shared, 920_000).expect("window due");
-        assert_eq!(speed, Some(80_000));
-        assert_eq!(eta_secs, Some(12));
+        let (speed, eta_secs) = take_due_sample(&shared, 20_000_000).expect("window due");
+        assert_eq!(speed, None);
+        assert_eq!(eta_secs, None);
+        let window = shared
+            .window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(window.eta.last_speed(), Some(80_000));
+        assert_eq!(window.eta.last_eta(), Some(12));
+    }
+
+    #[tokio::test]
+    async fn stall_reconnect_publishes_zero_before_backoff_and_keeps_it() {
+        use crate::download::fetch::{stall_error, CONTROL_CONTINUE, CONTROL_PAUSED};
+
+        async fn drive(stalled: bool, pause_first: bool) -> Vec<TransferEvent> {
+            let dir = std::env::temp_dir().join(format!(
+                "rusticdl-multi-stall-{}-{}",
+                std::process::id(),
+                stalled as u8 * 2 + pause_first as u8
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("f.part");
+            std::fs::write(&path, b"abcdefgh").unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let events_cb = events.clone();
+            let control = Arc::new(AtomicU8::new(if pause_first {
+                CONTROL_PAUSED
+            } else {
+                CONTROL_CONTINUE
+            }));
+            let on_progress: TransferEventCallback = Arc::new(move |event| {
+                events_cb
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(event);
+            });
+            let mut eta = EtaSmoother::new();
+            assert_eq!(eta.observe(80_000, 1_000_000).0, 80_000);
+            let task = SegmentTask {
+                index: 0,
+                job_url: "http://127.0.0.1/file.bin".into(),
+                pinned_url: "http://127.0.0.1/file.bin".into(),
+                host: "127.0.0.1".into(),
+                control,
+                on_progress,
+                handoff: None,
+                limiter: GlobalBandwidthLimiter::new(None),
+                budget: ConnectionBudget::new(8, 4),
+                writer: Arc::new(SegmentFileWriter::open(&path).unwrap()),
+                shared: Arc::new(SharedMulti {
+                    map: Mutex::new(SegmentMap {
+                        total_bytes: 1_000_000,
+                        segment_count: 0,
+                        segments: Vec::new(),
+                        preallocated: false,
+                    }),
+                    synced_written: Mutex::new(Vec::new()),
+                    active: AtomicU32::new(0),
+                    reconnects: AtomicU32::new(0),
+                    window: Mutex::new(SpeedWindow {
+                        start: Instant::now(),
+                        bytes: 0,
+                        eta,
+                    }),
+                }),
+                validators: ContentValidators::default(),
+            };
+            let error = if stalled {
+                stall_error(Duration::from_secs(30))
+            } else {
+                download_error(
+                    FailureCategory::Network,
+                    "Download incomplete (8 of 100 bytes).".into(),
+                    true,
+                )
+            };
+            let mut shorts = 0u32;
+            let _ = try_segment_reconnect(&task, &error, &mut shorts)
+                .await
+                .unwrap();
+            let held = events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let _ = std::fs::remove_dir_all(&dir);
+            held
+        }
+
+        let closed = drive(false, true).await;
+        assert!(
+            closed.iter().all(|event| match event {
+                TransferEvent::Tick(tick) => tick.speed != Some(0),
+                TransferEvent::Toast(_) => true,
+            }),
+            "a short close must not publish speed 0, got {closed:?}"
+        );
+
+        let stalled = drive(true, false).await;
+        let TransferEvent::Tick(first) = &stalled[0] else {
+            panic!("expected a stall tick, got {stalled:?}");
+        };
+        assert_eq!(first.speed, Some(0));
+        assert_eq!(first.eta_secs, Some(0));
+        for event in stalled.iter().skip(1) {
+            if let TransferEvent::Tick(tick) = event {
+                assert_ne!(
+                    tick.speed,
+                    Some(80_000),
+                    "stall zero was replaced by the held rate"
+                );
+            }
+        }
     }
 
     fn test_ctx(

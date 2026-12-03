@@ -53,6 +53,22 @@ pub(crate) fn stall_error(idle: Duration) -> DownloadError {
     )
 }
 
+pub(crate) fn is_stall_error(error: &DownloadError) -> bool {
+    error.message.starts_with("Download stalled (")
+}
+
+/// Speed and ETA for a body that has been idle for `idle`.
+///
+/// Just under `timeout` the caller leaves both unset. At `timeout` a
+/// confirmed stall publishes one zero, before reconnect backoff.
+pub(crate) fn stall_speed_sample(idle: Duration, timeout: Duration) -> Option<(u64, u64)> {
+    if idle >= timeout {
+        Some((0, 0))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn download_error_from_control(outcome: DownloadOutcome) -> DownloadError {
     download_error(
         FailureCategory::Internal,
@@ -815,6 +831,26 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, oneshot};
+
+    #[test]
+    fn stall_speed_sample_is_zero_at_timeout_and_unset_just_under() {
+        let timeout = STALL_TIMEOUT;
+        let just_under = timeout.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert_eq!(stall_speed_sample(just_under, timeout), None);
+        assert_eq!(stall_speed_sample(timeout, timeout), Some((0, 0)));
+        let short = Duration::from_millis(80);
+        let under_short = short.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert_eq!(stall_speed_sample(under_short, short), None);
+        assert_eq!(stall_speed_sample(short, short), Some((0, 0)));
+        let stalled = stall_error(timeout);
+        assert!(is_stall_error(&stalled));
+        let other = download_error(
+            FailureCategory::Network,
+            "Download incomplete (64 of 200 bytes).".into(),
+            true,
+        );
+        assert!(!is_stall_error(&other));
+    }
 
     async fn spawn_scripted_server(
         replies: Vec<String>,
