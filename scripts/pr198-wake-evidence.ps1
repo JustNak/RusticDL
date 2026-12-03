@@ -336,6 +336,8 @@ foreach ($state in @("tray-hidden", "open", "minimized", "maximized")) {
         $gate.Phase = "user"
         [void][WakeEvidence]::ShowWindow($hwnd, $SW_MINIMIZE)
         Start-Sleep -Milliseconds 250
+        # SW_RESTORE of a window that was minimized while zoomed returns it
+        # to maximized. A normal or iconic-normal window returns to normal.
         [void][WakeEvidence]::ShowWindow($hwnd, $SW_RESTORE)
         Start-Sleep -Milliseconds 250
         Send-Display $hwnd
@@ -371,10 +373,21 @@ foreach ($state in @("tray-hidden", "open", "minimized", "maximized")) {
                 }
             }
         }
+        $userRows = @($parsed | Where-Object { $_.Phase -eq "user" })
+        if ($state -ne "tray-hidden" -and @($userRows | Where-Object { $_.Iconic -ne 0 }).Count -eq 0) {
+            $note = "user minimize was not observed"
+            throw $note
+        }
         $end = $settledRows[-1]
         if ($state -eq "tray-hidden") {
             if ($end.Visible -ne 0) {
                 $note = "tray-hidden window was still visible after the user restore; visible=$($end.Visible) iconic=$($end.Iconic)"
+                throw $note
+            }
+        } elseif ($state -eq "maximized") {
+            $back = $end.Visible -ne 0 -and $end.Iconic -eq 0 -and $end.Zoomed -ne 0 -and $end.Left -eq $baseline.Left -and $end.Top -eq $baseline.Top -and $end.Right -eq $baseline.Right -and $end.Bottom -eq $baseline.Bottom
+            if (-not $back) {
+                $note = "maximized window did not return to zoomed after the user restore; visible=$($end.Visible) iconic=$($end.Iconic) zoomed=$($end.Zoomed) rect=$($end.Left),$($end.Top),$($end.Right),$($end.Bottom)"
                 throw $note
             }
         } else {
