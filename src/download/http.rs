@@ -94,6 +94,7 @@ pub async fn run_http_download_with_ctx(
     let client = download_client()?;
 
     apply_preflight(ctx).await;
+    super::diag::announce(ctx.job.total_bytes, 1);
 
     if let Some(outcome) = control_outcome(&ctx.control) {
         return Ok(outcome);
@@ -580,6 +581,7 @@ pub async fn run_http_download_with_ctx(
         };
 
         let http_status = response.status();
+        super::diag::note_http(http_status.as_u16());
         resume_supported = http_status == StatusCode::PARTIAL_CONTENT
             || response
                 .headers()
@@ -999,6 +1001,7 @@ async fn prepare_reconnect(
     if !can_mid_transfer_reconnect(error, short_reconnects, existing_bytes, resume_supported) {
         return ReconnectAction::GiveUp;
     }
+    super::diag::note_state(super::diag::ConnState::Reconnecting);
 
     *cumulative_reconnects = cumulative_reconnects.saturating_add(1);
     let next_short = short_reconnects + 1;

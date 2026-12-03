@@ -43,6 +43,7 @@ use window_icon::apply_app_icon;
 use window_placement::center_window;
 
 fn main() {
+    download::diag::init();
     set_app_user_model_id();
 
     // Second launch: activate the existing window and exit (no duplicate UI).

@@ -98,6 +98,7 @@ pub async fn run_preflight_planned(
     if let Some((head_response, final_url)) = head_result {
         resolved = final_url;
         let status = head_response.status();
+        super::diag::note_http(status.as_u16());
         head_ok = status.is_success();
         if head_ok {
             total_bytes = content_length_header(head_response.headers());
