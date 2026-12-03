@@ -10,9 +10,10 @@ use crate::hyprland;
 use crate::linux_restore;
 use crate::notifications::{spawn_session_notify, BalloonOutcome};
 use crate::prompt_window::close_capture_window;
+use crate::resume_window::{take_shared_render_decision, RenderTrayDecision};
 use crate::settings::OsNotifyMode;
 use crate::tray::{
-    hide_main_window, main_window_hwnd, reassert_tray_hide, show_main_window,
+    apply_tray_visibility_decision, hide_main_window, main_window_hwnd, show_main_window,
     show_main_window_hwnd, SystemTray, TrayEvent,
 };
 
@@ -123,6 +124,7 @@ impl DownloadApp {
         // is gone.
         if hide_main_window(window) {
             self.window_hidden_to_tray = true;
+            crate::resume_window::clear_resume_latch();
             self.close_capture_huds(cx);
             if action == CloseAction::HideWithoutTray {
                 self.notify_hidden_without_tray();
@@ -309,8 +311,14 @@ impl DownloadApp {
             if show_main_window(window) {
                 self.window_hidden_to_tray = false;
             }
-        } else if self.window_hidden_to_tray {
-            reassert_tray_hide(self.main_hwnd);
+        } else {
+            crate::resume_window::install_wake_hook(self.main_hwnd);
+            let decision = take_shared_render_decision(self.window_hidden_to_tray);
+            if decision == RenderTrayDecision::KeepVisible {
+                // Clear before ShowWindow so a nested render cannot rehide.
+                self.window_hidden_to_tray = false;
+            }
+            apply_tray_visibility_decision(self.main_hwnd, decision);
         }
         if let Some(context_id) = self.pending_balloon_click.take() {
             self.handle_balloon_click(context_id, cx);

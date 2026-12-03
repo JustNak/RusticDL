@@ -523,6 +523,8 @@ impl DownloadApp {
             capture_windows: Vec::new(),
         };
 
+        crate::resume_window::install_wake_hook(app.main_hwnd);
+
         if let Some(pending) = load_pending_whats_new(&app.paths) {
             app.pending_whats_new = Some(pending);
             app.pending_show_whats_new = true;

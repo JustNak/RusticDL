@@ -16,6 +16,7 @@ mod native_host_register;
 mod notifications;
 mod persistence;
 mod prompt_window;
+mod resume_window;
 mod settings;
 mod single_instance;
 mod startup;
