@@ -21,6 +21,45 @@ pub(crate) const MAX_REDIRECTS: u32 = 10;
 /// Shorter than the client `read_timeout` (180s) so a silent TCP/HTTP2 body
 /// or header wait does not sit at 98% with a stale live speed.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Job-wide quiet gap that publishes speed 0 and ETA 0 (the row shows —).
+/// It does not reconnect and it does not clear the smoother. Change this
+/// constant to move the soft stall.
+pub const SOFT_STALL: Duration = Duration::from_secs(5);
+
+/// No body is open. Speed and ETA become 0 after this long with no byte.
+/// One progress interval, which is how fast a non-stall error used to show 0.
+pub const NO_PROGRESS_ZERO: Duration = Duration::from_millis(400);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdleRate {
+    /// Too soon to change the displayed rate.
+    Hold,
+    /// Speed 0 and ETA 0 (the row shows —). The connection stays up and the
+    /// smoother is kept so the next real window blends.
+    SoftZero,
+    /// Speed 0 and ETA 0.
+    HardZero,
+}
+
+/// Rate to publish after `idle` with no payload byte.
+///
+/// `body_open` is false between attempts (connection refused, timeout,
+/// retryable 503, rejected resume, short close). An open body holds its rate
+/// until [`SOFT_STALL`]. [`STALL_TIMEOUT`] is always speed 0 and ETA 0; the
+/// body loop reconnects there and not at the soft stall.
+pub(crate) fn idle_rate(idle: Duration, body_open: bool) -> IdleRate {
+    if idle >= STALL_TIMEOUT {
+        IdleRate::HardZero
+    } else if idle >= SOFT_STALL {
+        IdleRate::SoftZero
+    } else if !body_open && idle >= NO_PROGRESS_ZERO {
+        IdleRate::HardZero
+    } else {
+        IdleRate::Hold
+    }
+}
+
 pub(crate) const CONTROL_POLL: Duration = Duration::from_millis(200);
 const HEADER_CONTROL_POLL: Duration = Duration::from_millis(50);
 
@@ -850,6 +889,40 @@ mod tests {
             true,
         );
         assert!(!is_stall_error(&other));
+    }
+
+    #[test]
+    fn idle_rate_soft_stall_and_closed_body_are_different_thresholds() {
+        let just_under_zero = NO_PROGRESS_ZERO
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap();
+        let just_under_soft = SOFT_STALL.checked_sub(Duration::from_nanos(1)).unwrap();
+        let just_under_hard = STALL_TIMEOUT.checked_sub(Duration::from_nanos(1)).unwrap();
+
+        assert_eq!(
+            idle_rate(just_under_zero, false),
+            IdleRate::Hold,
+            "NO_PROGRESS_ZERO is the closed-body edge"
+        );
+        assert_eq!(idle_rate(NO_PROGRESS_ZERO, false), IdleRate::HardZero);
+        assert_eq!(
+            idle_rate(NO_PROGRESS_ZERO, true),
+            IdleRate::Hold,
+            "an open body must not drop speed at NO_PROGRESS_ZERO"
+        );
+        assert_eq!(idle_rate(just_under_soft, true), IdleRate::Hold);
+        assert_eq!(
+            idle_rate(SOFT_STALL, true),
+            IdleRate::SoftZero,
+            "SOFT_STALL publishes speed 0 with ETA unset and does not reconnect"
+        );
+        assert_eq!(idle_rate(SOFT_STALL, false), IdleRate::SoftZero);
+        assert_eq!(idle_rate(just_under_hard, true), IdleRate::SoftZero);
+        assert_eq!(
+            idle_rate(STALL_TIMEOUT, true),
+            IdleRate::HardZero,
+            "STALL_TIMEOUT stays speed 0 and ETA 0"
+        );
     }
 
     async fn spawn_scripted_server(

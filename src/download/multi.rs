@@ -9,8 +9,9 @@ use super::conn_budget::{host_key_for_budget, ConnectionBudget};
 use super::context::TransferContext;
 use super::eta::{sample_live_speed, EtaSmoother};
 use super::fetch::{
-    classify_segment_status, control_outcome, fetch_range, is_stall_error, sleep_interruptible,
-    FetchRequest, RangeSpec, RangeStatus, STALL_TIMEOUT,
+    classify_segment_status, control_outcome, fetch_range, idle_rate, is_stall_error,
+    sleep_interruptible, FetchRequest, IdleRate, RangeSpec, RangeStatus, NO_PROGRESS_ZERO,
+    STALL_TIMEOUT,
 };
 use super::filesystem::{ensure_parent_directory, is_untracked_preallocate_hole, metadata_len};
 use super::http::{
@@ -529,6 +530,9 @@ struct SharedMulti {
     /// `segment.written` values last confirmed by a successful `sync_data`.
     synced_written: Mutex<Vec<u64>>,
     active: AtomicU32,
+    /// Segment bodies currently inside `stream_segment`. Zero means every
+    /// attempt is between bodies, so the no-progress clock can run.
+    bodies: AtomicU32,
     reconnects: AtomicU32,
     window: Mutex<SpeedWindow>,
 }
@@ -548,9 +552,21 @@ struct SpeedWindow {
     start: Instant,
     bytes: u64,
     eta: EtaSmoother,
-    /// A confirmed stall zero is the aggregate rate until some segment
-    /// records new bytes. Sibling polls must not republish the old EMA.
-    stalled: bool,
+    /// Last payload byte from any segment. Idle polls do not move it.
+    last_byte: Instant,
+    /// Job-wide idle latch. One segment's stall does not set this.
+    idle: Option<IdleRate>,
+}
+
+fn fresh_speed_window(eta: EtaSmoother) -> SpeedWindow {
+    let now = Instant::now();
+    SpeedWindow {
+        start: now,
+        bytes: 0,
+        eta,
+        last_byte: now,
+        idle: None,
+    }
 }
 
 fn lock_map(map: &Mutex<SegmentMap>) -> std::sync::MutexGuard<'_, SegmentMap> {
@@ -558,6 +574,8 @@ fn lock_map(map: &Mutex<SegmentMap>) -> std::sync::MutexGuard<'_, SegmentMap> {
 }
 
 fn record_window_bytes(shared: &SharedMulti, n: u64) {
+    // An idle poll records 0. Falling through would clear the job-wide latch
+    // and a sibling's empty read would publish the pre-idle EMA again.
     if n == 0 {
         return;
     }
@@ -566,19 +584,30 @@ fn record_window_bytes(shared: &SharedMulti, n: u64) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     window.bytes = window.bytes.saturating_add(n);
-    // New payload bytes are the aggregate again. The next due window may
-    // publish a rate; idle polls must not clear the stall by themselves.
-    window.stalled = false;
+    window.last_byte = Instant::now();
+    window.idle = None;
 }
 
-fn note_confirmed_stall(shared: &SharedMulti) {
+fn idle_pair(rate: IdleRate) -> (Option<u64>, Option<u64>) {
+    match rate {
+        IdleRate::Hold => (None, None),
+        // ETA 0 is what apply_tick can write. None would leave the old ETA
+        // on the row. format_eta(0) is "—".
+        IdleRate::SoftZero => (Some(0), Some(0)),
+        IdleRate::HardZero => (Some(0), Some(0)),
+    }
+}
+
+/// Latch a job-wide hard zero. Sibling bytes are cleared only here, when no
+/// segment has delivered a byte inside the idle window.
+fn latch_hard_zero(shared: &SharedMulti) {
     let mut window = shared
         .window
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     window.eta.clear();
     window.bytes = 0;
-    window.stalled = true;
+    window.idle = Some(IdleRate::HardZero);
 }
 
 fn take_due_sample(shared: &SharedMulti, remaining: u64) -> Option<(Option<u64>, Option<u64>)> {
@@ -590,18 +619,29 @@ fn take_due_sample(shared: &SharedMulti, remaining: u64) -> Option<(Option<u64>,
         return None;
     }
     let bytes = window.bytes;
-    let stalled = window.stalled;
     let elapsed = window.start.elapsed().as_secs_f64().max(0.001);
+    let idle_for = window.last_byte.elapsed();
     window.start = Instant::now();
     window.bytes = 0;
-    if bytes == 0 {
-        if stalled {
-            return Some((Some(0), Some(0)));
-        }
-        return Some(sample_live_speed(&mut window.eta, 0, remaining));
+    if bytes > 0 {
+        window.idle = None;
+        let raw = (bytes as f64 / elapsed) as u64;
+        return Some(sample_live_speed(&mut window.eta, raw, remaining));
     }
-    let raw = (bytes as f64 / elapsed) as u64;
-    Some(sample_live_speed(&mut window.eta, raw, remaining))
+    // Samples from this path are body polls. A closed body uses the
+    // reconnect clock instead, so body_open stays true here.
+    let decision = idle_rate(idle_for, true);
+    if decision == IdleRate::Hold {
+        if let Some(latched) = window.idle {
+            return Some(idle_pair(latched));
+        }
+        return Some((None, None));
+    }
+    if decision == IdleRate::HardZero {
+        window.eta.clear();
+    }
+    window.idle = Some(decision);
+    Some(idle_pair(decision))
 }
 
 fn last_smoothed(shared: &SharedMulti) -> (Option<u64>, Option<u64>) {
@@ -609,8 +649,8 @@ fn last_smoothed(shared: &SharedMulti) -> (Option<u64>, Option<u64>) {
         .window
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if window.stalled {
-        return (Some(0), Some(0));
+    if let Some(latched) = window.idle {
+        return idle_pair(latched);
     }
     (window.eta.last_speed(), window.eta.last_eta())
 }
@@ -646,13 +686,9 @@ async fn run_segment_workers(
         map: Mutex::new(map.clone()),
         synced_written: Mutex::new(map.segments.iter().map(|segment| segment.written).collect()),
         active: AtomicU32::new(0),
+        bodies: AtomicU32::new(0),
         reconnects: AtomicU32::new(ctx.job.reconnect_count),
-        window: Mutex::new(SpeedWindow {
-            start: Instant::now(),
-            bytes: 0,
-            eta: EtaSmoother::new(),
-            stalled: false,
-        }),
+        window: Mutex::new(fresh_speed_window(EtaSmoother::new())),
     });
 
     let mut set = tokio::task::JoinSet::new();
@@ -936,12 +972,22 @@ async fn fail_or_reconnect(
     Err(error)
 }
 
+struct BodiesOpen<'a>(&'a AtomicU32);
+
+impl Drop for BodiesOpen<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn stream_segment(
     response: reqwest::Response,
     task: &SegmentTask,
     offset: u64,
     end: u64,
 ) -> Result<bool, DownloadError> {
+    task.shared.bodies.fetch_add(1, Ordering::Relaxed);
+    let _open = BodiesOpen(&task.shared.bodies);
     let mut sink = PositionedSink::new(task.writer.clone(), offset, end);
     let mut last_progress = Instant::now();
     let mut written_at = offset;
@@ -985,6 +1031,69 @@ async fn stream_segment(
     }
 }
 
+/// Returns false when pause or cancel interrupts the backoff.
+async fn publish_idle_zero_before_backoff(
+    task: &SegmentTask,
+    stalled: bool,
+    backoff: Duration,
+) -> bool {
+    let bodies = task.shared.bodies.load(Ordering::Relaxed);
+    let idle = task
+        .shared
+        .window
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .last_byte
+        .elapsed();
+
+    // Every segment has been idle for the hard stall. A segment whose
+    // siblings just wrote does not enter this branch: its stall contributes 0
+    // by adding no bytes, and the sibling window stays intact.
+    if stalled && idle >= STALL_TIMEOUT {
+        publish_hard_zero(task);
+        return sleep_interruptible(&task.control, backoff).await.is_none();
+    }
+    if bodies > 0 {
+        return sleep_interruptible(&task.control, backoff).await.is_none();
+    }
+    if idle >= NO_PROGRESS_ZERO {
+        publish_hard_zero(task);
+        return sleep_interruptible(&task.control, backoff).await.is_none();
+    }
+
+    let until = NO_PROGRESS_ZERO.saturating_sub(idle);
+    if until >= backoff {
+        return sleep_interruptible(&task.control, backoff).await.is_none();
+    }
+    if sleep_interruptible(&task.control, until).await.is_some() {
+        return false;
+    }
+    let still_closed = task.shared.bodies.load(Ordering::Relaxed) == 0
+        && task
+            .shared
+            .window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_byte
+            .elapsed()
+            >= NO_PROGRESS_ZERO;
+    if still_closed {
+        publish_hard_zero(task);
+    }
+    sleep_interruptible(&task.control, backoff.saturating_sub(until))
+        .await
+        .is_none()
+}
+
+fn publish_hard_zero(task: &SegmentTask) {
+    latch_hard_zero(&task.shared);
+    (task.on_progress)(TransferEvent::Tick(ProgressTick {
+        speed: Some(0),
+        eta_secs: Some(0),
+        ..Default::default()
+    }));
+}
+
 async fn try_segment_reconnect(
     task: &SegmentTask,
     error: &DownloadError,
@@ -1002,28 +1111,23 @@ async fn try_segment_reconnect(
 
     let next = *short_reconnects + 1;
     let stalled = is_stall_error(error);
-    if stalled {
-        // Clear the shared EMA before the zero is visible. A sibling whose
-        // 400 ms window is not due otherwise republishes last_smoothed().
-        note_confirmed_stall(&task.shared);
-        (task.on_progress)(TransferEvent::Tick(ProgressTick {
-            speed: Some(0),
-            eta_secs: Some(0),
-            ..Default::default()
-        }));
-    }
-    if sleep_interruptible(&task.control, reconnect_backoff(next))
-        .await
-        .is_some()
-    {
+    let backoff = reconnect_backoff(next);
+    if !publish_idle_zero_before_backoff(task, stalled, backoff).await {
         return Ok(false);
     }
 
     *short_reconnects = next;
     let total = task.shared.reconnects.fetch_add(1, Ordering::Relaxed) + 1;
-    // A stall zero must survive this byte update. Other reconnects republish
-    // the last rate, which is the rate the job is still showing.
-    emit_progress_with_rate(task, false, !stalled);
+    // A latched zero must survive this byte update. A sibling that is still
+    // moving republishes its own rate, because this segment did not latch.
+    let latched = task
+        .shared
+        .window
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .idle
+        .is_some();
+    emit_progress_with_rate(task, false, !latched);
     (task.on_progress)(TransferEvent::Tick(reconnect_progress_tick(total)));
     Ok(true)
 }
@@ -1218,17 +1322,37 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_tick_keeps_live_speed() {
+    fn closed_body_clock_zeroes_and_bookkeeping_tick_does_not() {
+        // The Starting tick carries no rate, so it cannot zero a sibling that
+        // is still moving. The zero comes from the job clock, not this merge.
         let live = ProgressTick {
             speed: Some(1_140_000),
             eta_secs: Some(40),
             ..Default::default()
         };
-        let merged = live.merge(reconnect_progress_tick(3));
+        let merged = live.clone().merge(reconnect_progress_tick(3));
         assert_eq!(merged.speed, Some(1_140_000));
         assert_eq!(merged.eta_secs, Some(40));
         assert_eq!(merged.reconnect_count, Some(3));
         assert_eq!(merged.state_hint, Some(ProgressHint::Starting));
+
+        assert_eq!(
+            idle_rate(NO_PROGRESS_ZERO, false),
+            IdleRate::HardZero,
+            "NO_PROGRESS_ZERO on a closed body is speed 0 and ETA 0"
+        );
+        let just_under = NO_PROGRESS_ZERO
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap();
+        assert_eq!(idle_rate(just_under, false), IdleRate::Hold);
+        let zero = idle_pair(IdleRate::HardZero);
+        let replaced = live.merge(ProgressTick {
+            speed: zero.0,
+            eta_secs: zero.1,
+            ..Default::default()
+        });
+        assert_eq!(replaced.speed, Some(0));
+        assert_eq!(replaced.eta_secs, Some(0));
     }
 
     #[test]
@@ -1244,12 +1368,14 @@ mod tests {
             }),
             synced_written: Mutex::new(Vec::new()),
             active: AtomicU32::new(0),
+            bodies: AtomicU32::new(0),
             reconnects: AtomicU32::new(0),
             window: Mutex::new(SpeedWindow {
                 start: Instant::now() - Duration::from_millis(500),
                 bytes: 0,
                 eta,
-                stalled: false,
+                last_byte: Instant::now(),
+                idle: None,
             }),
         };
         let (speed, eta_secs) = take_due_sample(&shared, 20_000_000).expect("window due");
@@ -1261,6 +1387,103 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(window.eta.last_speed(), Some(80_000));
         assert_eq!(window.eta.last_eta(), Some(12));
+    }
+
+    #[test]
+    fn soft_stall_publishes_zero_speed_and_unset_eta_without_reconnecting() {
+        use crate::download::fetch::SOFT_STALL;
+
+        let mut eta = EtaSmoother::new();
+        assert_eq!(eta.observe(80_000, 1_000_000).0, 80_000);
+        let shared = SharedMulti {
+            map: Mutex::new(SegmentMap {
+                total_bytes: 1_000_000,
+                segment_count: 0,
+                segments: Vec::new(),
+                preallocated: false,
+            }),
+            synced_written: Mutex::new(Vec::new()),
+            active: AtomicU32::new(1),
+            bodies: AtomicU32::new(1),
+            reconnects: AtomicU32::new(0),
+            window: Mutex::new(SpeedWindow {
+                start: Instant::now() - Duration::from_millis(500),
+                bytes: 0,
+                eta,
+                last_byte: Instant::now() - SOFT_STALL,
+                idle: None,
+            }),
+        };
+        let (speed, eta_secs) = take_due_sample(&shared, 20_000_000).expect("window due");
+        assert_eq!(
+            speed,
+            Some(0),
+            "SOFT_STALL in take_due_sample publishes speed 0"
+        );
+        assert_eq!(
+            eta_secs,
+            Some(0),
+            "SOFT_STALL writes ETA 0 so the row shows —; it does not reconnect"
+        );
+        // The body loop reconnects only at STALL_TIMEOUT. This sample does not,
+        // and it keeps the EMA so the next real window blends.
+        assert_eq!(last_smoothed(&shared), (Some(0), Some(0)));
+        {
+            let window = shared
+                .window
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(window.eta.last_speed(), Some(80_000));
+        }
+        record_window_bytes(&shared, 0);
+        assert_eq!(
+            last_smoothed(&shared),
+            (Some(0), Some(0)),
+            "record_window_bytes(0) must not clear the SOFT_STALL latch"
+        );
+
+        {
+            let mut window = shared
+                .window
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            window.last_byte = Instant::now() - (SOFT_STALL - Duration::from_millis(1));
+            window.start = Instant::now() - Duration::from_millis(500);
+            window.bytes = 0;
+            window.idle = None;
+            window.eta = EtaSmoother::new();
+            assert_eq!(window.eta.observe(80_000, 1_000_000).0, 80_000);
+        }
+        let (speed, eta_secs) = take_due_sample(&shared, 20_000_000).expect("window due");
+        assert_eq!(speed, None, "just under SOFT_STALL holds the previous rate");
+        assert_eq!(eta_secs, None);
+
+        {
+            let mut window = shared
+                .window
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            window.last_byte = Instant::now() - STALL_TIMEOUT;
+            window.start = Instant::now() - Duration::from_millis(500);
+            window.bytes = 0;
+            window.idle = None;
+        }
+        let (speed, eta_secs) = take_due_sample(&shared, 20_000_000).expect("window due");
+        assert_eq!(speed, Some(0));
+        assert_eq!(
+            eta_secs,
+            Some(0),
+            "STALL_TIMEOUT still publishes ETA 0 from take_due_sample"
+        );
+        let window = shared
+            .window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            window.eta.last_speed(),
+            None,
+            "STALL_TIMEOUT clears the EMA; SOFT_STALL above kept 80_000"
+        );
     }
 
     #[tokio::test]
@@ -1309,12 +1532,14 @@ mod tests {
                     }),
                     synced_written: Mutex::new(Vec::new()),
                     active: AtomicU32::new(0),
+                    bodies: AtomicU32::new(0),
                     reconnects: AtomicU32::new(0),
                     window: Mutex::new(SpeedWindow {
                         start: Instant::now(),
                         bytes: 0,
                         eta,
-                        stalled: false,
+                        last_byte: Instant::now(),
+                        idle: None,
                     }),
                 }),
                 validators: ContentValidators::default(),
@@ -1328,14 +1553,29 @@ mod tests {
                     true,
                 )
             };
+            {
+                let mut window = task
+                    .shared
+                    .window
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // The body is already closed. Age the job clock to the
+                // threshold this error represents: hard stall, or one
+                // progress interval with no byte.
+                window.last_byte = Instant::now()
+                    - if stalled {
+                        STALL_TIMEOUT
+                    } else {
+                        NO_PROGRESS_ZERO
+                    };
+            }
             let mut shorts = 0u32;
             let _ = try_segment_reconnect(&task, &error, &mut shorts)
                 .await
                 .unwrap();
             if stalled {
-                // Not-due idle poll, same path a sibling uses after the zero.
-                // Speed stays Some(0) only while note_confirmed_stall left the
-                // shared rate stalled. None or the old EMA both fail below.
+                // Not-due idle poll. Speed stays Some(0) only while the job-wide
+                // hard latch is set. None or the old EMA both fail below.
                 {
                     let mut window = task
                         .shared
@@ -1371,8 +1611,10 @@ mod tests {
             "short close must publish at least one tick after backoff, got {closed:?}"
         );
         assert!(
-            closed_ticks.iter().all(|tick| tick.speed != Some(0)),
-            "a short close must not publish speed 0, got {closed_ticks:?}"
+            closed_ticks
+                .iter()
+                .any(|tick| tick.speed == Some(0) && tick.eta_secs == Some(0)),
+            "NO_PROGRESS_ZERO on a closed body publishes speed 0 and ETA 0, got {closed_ticks:?}"
         );
 
         let stalled = drive(true).await;
@@ -1463,11 +1705,12 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn staggered_stall_zero_is_not_replaced_by_a_sibling_poll() {
+    #[tokio::test]
+    async fn one_segment_stall_does_not_clear_sibling_window_bytes() {
         use crate::download::fetch::{stall_error, CONTROL_CONTINUE};
 
         const OLD_RATE: u64 = 887_294;
+        const SIBLING_BYTES: u64 = 100_000;
         let (map, plateau) = four_segment_plateau();
         assert_eq!(plateau, 2_424_832);
 
@@ -1482,21 +1725,8 @@ mod tests {
         let epoch = Arc::new(AtomicU64::new(3));
 
         let events = Arc::new(Mutex::new(Vec::new()));
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
         let events_cb = events.clone();
         let on_progress: TransferEventCallback = Arc::new(move |event| {
-            if let TransferEvent::Tick(tick) = &event {
-                if tick.speed == Some(0) {
-                    if let Some(tx) = ready_tx
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .take()
-                    {
-                        let _ = tx.send(());
-                    }
-                }
-            }
             events_cb
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1509,15 +1739,18 @@ mod tests {
             map: Mutex::new(map),
             synced_written: Mutex::new(vec![64 * 1024, 768 * 1024, 768 * 1024, 768 * 1024]),
             active: AtomicU32::new(4),
+            bodies: AtomicU32::new(3),
             reconnects: AtomicU32::new(0),
             window: Mutex::new(SpeedWindow {
                 start: Instant::now(),
                 bytes: 0,
                 eta,
-                stalled: false,
+                last_byte: Instant::now(),
+                idle: None,
             }),
         });
-        let mut tasks: Vec<_> = (0..4)
+        record_window_bytes(&shared, SIBLING_BYTES);
+        let tasks: Vec<_> = (0..4)
             .map(|index| {
                 segment_task(
                     index,
@@ -1529,108 +1762,68 @@ mod tests {
                 )
             })
             .collect();
-        let stalled_task = tasks.remove(0);
         let error = stall_error(Duration::from_secs(30));
-        let join = tokio::spawn(async move {
-            let mut shorts = 0u32;
-            try_segment_reconnect(&stalled_task, &error, &mut shorts)
-                .await
-                .unwrap();
-        });
-        tokio::time::timeout(Duration::from_secs(2), ready_rx)
+        let mut shorts = 0u32;
+        try_segment_reconnect(&tasks[0], &error, &mut shorts)
             .await
-            .expect("stall zero published")
             .unwrap();
 
-        // Idle siblings match the body loop: an empty wait calls
-        // record_window_bytes(0) and then emit_progress. That zero record
-        // must not clear the stall, so each poll stays Some(0).
-        let idle_from = events
+        let bytes_after = shared
+            .window
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len();
+            .bytes;
+        assert_eq!(
+            bytes_after, SIBLING_BYTES,
+            "one stalled segment must not clear sibling window bytes via latch_hard_zero"
+        );
+        let held = events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert!(
+            held.iter().all(|event| match event {
+                TransferEvent::Tick(tick) => tick.speed != Some(0),
+                TransferEvent::Toast(_) => true,
+            }),
+            "one stalled segment must not publish job speed 0, got {held:?}"
+        );
+        assert_eq!(last_smoothed(&shared).0, Some(OLD_RATE));
+
+        // Not-due sibling poll. An empty read must not publish 0 either.
         {
             let mut window = shared
                 .window
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             window.start = Instant::now();
-            window.bytes = 0;
-        }
-        for task in &tasks {
-            record_window_bytes(&shared, 0);
-            emit_progress(task, true);
-        }
-        {
-            let mut window = shared
-                .window
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            window.start = Instant::now() - Duration::from_millis(500);
-            window.bytes = 0;
         }
         record_window_bytes(&shared, 0);
-        emit_progress(&tasks[0], true);
-
-        let held = events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let stall_tick = match &held[0] {
-            TransferEvent::Tick(tick) => tick.clone(),
-            TransferEvent::Toast(message) => panic!("expected the stall tick, got {message}"),
-        };
-        assert_eq!(stall_tick.speed, Some(0));
-        assert_eq!(stall_tick.eta_secs, Some(0));
-        let idle_ticks: Vec<_> = held[idle_from..]
-            .iter()
-            .filter_map(|event| match event {
-                TransferEvent::Tick(tick) => Some(tick.clone()),
-                TransferEvent::Toast(_) => None,
-            })
-            .collect();
-        assert_eq!(
-            idle_ticks.len(),
-            4,
-            "three not-due sibling polls plus one due idle poll, got {idle_ticks:?}"
-        );
-        for tick in &idle_ticks {
-            assert_eq!(
-                tick.speed,
-                Some(0),
-                "idle poll must keep the stall zero until new bytes, got {tick:?}"
-            );
-            assert_eq!(tick.eta_secs, Some(0));
-            assert_eq!(tick.downloaded_bytes, Some(plateau));
-        }
-        assert_eq!(last_smoothed(&shared), (Some(0), Some(0)));
-
-        // Bytes that arrive after the zero are a new aggregate, not the old EMA.
-        record_window_bytes(&shared, 100_000);
-        {
-            let mut window = shared
-                .window
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            window.start = Instant::now() - Duration::from_millis(500);
-        }
         emit_progress(&tasks[1], true);
-        let resumed = events
+        let polled = events
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .rev()
             .find_map(|event| match event {
-                TransferEvent::Tick(tick) => tick.speed,
+                TransferEvent::Tick(tick) => Some(tick.speed),
                 TransferEvent::Toast(_) => None,
-            });
-        let resumed = resumed.expect("post-stall sample");
-        assert!(
-            (100_000..400_000).contains(&resumed),
-            "expected the fresh window near 200000 B/s, got {resumed}"
+            })
+            .expect("sibling poll");
+        assert_eq!(
+            polled,
+            Some(OLD_RATE),
+            "sibling poll keeps the pre-stall rate while its body is open"
+        );
+        assert_eq!(
+            shared
+                .window
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .bytes,
+            SIBLING_BYTES
         );
 
-        join.await.expect("stall reconnect");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1665,12 +1858,14 @@ mod tests {
                 map: Mutex::new(map),
                 synced_written: Mutex::new(vec![64 * 1024, 768 * 1024, 768 * 1024, 768 * 1024]),
                 active: AtomicU32::new(1),
+                bodies: AtomicU32::new(0),
                 reconnects: AtomicU32::new(0),
                 window: Mutex::new(SpeedWindow {
                     start: Instant::now(),
                     bytes: 0,
                     eta: EtaSmoother::new(),
-                    stalled: false,
+                    last_byte: Instant::now(),
+                    idle: None,
                 }),
             }),
             on_progress,
@@ -3034,12 +3229,14 @@ Content-Length: {}\r\n\
             map: Mutex::new(map),
             synced_written: Mutex::new(vec![0]),
             active: AtomicU32::new(0),
+            bodies: AtomicU32::new(0),
             reconnects: AtomicU32::new(0),
             window: Mutex::new(SpeedWindow {
                 start: Instant::now(),
                 bytes: 0,
                 eta: EtaSmoother::new(),
-                stalled: false,
+                last_byte: Instant::now(),
+                idle: None,
             }),
         });
         let task = SegmentTask {
