@@ -739,19 +739,30 @@ fn show_hwnd(hwnd_raw: isize, show: bool) {
         IsIconic, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
     };
 
-    // Publish intent before ShowWindow so a nested WM_DISPLAYCHANGE sees
-    // this show or hide, not the previous tray flag.
-    crate::resume_window::sync_tray_hidden(!show);
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-    unsafe {
-        if show {
+    if show {
+        // Sample iconic/zoomed before publishing "shown", then move an
+        // off-monitor restored window, and only then call ShowWindow.
+        // A nested WM_DISPLAYCHANGE during ShowWindow must already see the
+        // new tray flag. The replay is after the window is visible and is
+        // skipped while iconic or zoomed (SW_SHOWNORMAL would undo those).
+        crate::resume_window::remember_live_placement(hwnd_raw, false);
+        crate::resume_window::move_onto_nearest_monitor_if_normal(hwnd_raw);
+        unsafe {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             } else {
                 let _ = ShowWindow(hwnd, SW_SHOW);
             }
             let _ = SetForegroundWindow(hwnd);
-        } else {
+        }
+        crate::resume_window::remember_live_placement(hwnd_raw, false);
+        crate::resume_window::replay_stale_display_if_normal(hwnd_raw);
+        crate::resume_window::move_onto_nearest_monitor_if_normal(hwnd_raw);
+    } else {
+        // Publish hide before ShowWindow so a nested display change still skips.
+        crate::resume_window::sync_tray_hidden(true);
+        unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
@@ -1602,6 +1613,86 @@ mod windows_impl {
                     "tray-hidden HWND must be SW_HIDE after GPUI SW_SHOWNORMAL"
                 );
             }
+        }
+
+        /// `WM_SHOWWINDOW` is delivered inside `ShowWindow`, so the tray flag
+        /// observed there is the value published before the call. Fails if
+        /// `sync_tray_hidden` / `remember_live_placement` moves to after it.
+        static INTENT_HIDDEN_AT_SHOW: std::sync::atomic::AtomicU8 =
+            std::sync::atomic::AtomicU8::new(0);
+
+        unsafe extern "system" fn intent_probe_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == 0x0018 {
+                let hidden = crate::resume_window::shared_is_tray_hidden();
+                INTENT_HIDDEN_AT_SHOW.store(
+                    if hidden { 1 } else { 2 },
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        #[test]
+        fn show_hwnd_publishes_tray_intent_before_show_window() {
+            let _guard = crate::resume_window::lock_wake_tests();
+            crate::resume_window::reset_wake_state_shown();
+            let probe = unsafe {
+                let module = GetModuleHandleW(None).expect("GetModuleHandleW");
+                let hinstance = windows::Win32::Foundation::HINSTANCE(module.0);
+                let class = w!("RusticDLTrayIntentProbe");
+                let wc = WNDCLASSW {
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(intent_probe_wnd_proc),
+                    hInstance: hinstance,
+                    lpszClassName: class,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+                let hwnd = CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    class,
+                    w!("RusticDL Intent Probe"),
+                    WS_OVERLAPPEDWINDOW,
+                    40,
+                    40,
+                    320,
+                    200,
+                    None,
+                    None,
+                    Some(hinstance),
+                    None,
+                )
+                .expect("CreateWindowExW");
+                HideProbe {
+                    hwnd,
+                    class,
+                    hinstance,
+                }
+            };
+            unsafe {
+                let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+            }
+            crate::resume_window::sync_tray_hidden(false);
+            INTENT_HIDDEN_AT_SHOW.store(0, std::sync::atomic::Ordering::SeqCst);
+            super::super::show_hwnd(probe.hwnd.0 as isize, false);
+            assert_eq!(
+                INTENT_HIDDEN_AT_SHOW.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "tray intent was not hidden before ShowWindow(SW_HIDE)"
+            );
+
+            INTENT_HIDDEN_AT_SHOW.store(0, std::sync::atomic::Ordering::SeqCst);
+            super::super::show_hwnd(probe.hwnd.0 as isize, true);
+            assert_eq!(
+                INTENT_HIDDEN_AT_SHOW.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "tray intent was still hidden before ShowWindow(SW_SHOW)"
+            );
         }
     }
 }

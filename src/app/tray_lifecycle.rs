@@ -260,9 +260,9 @@ impl DownloadApp {
     /// often stops painting. Windows uses the cached HWND; Linux asks Hyprland
     /// to pull the window back and activates it through the stored GPUI handle.
     pub(crate) fn restore_main_window_now(&mut self, cx: &mut Context<Self>) {
-        // Clear tray intent before ShowWindow. A nested display change must
-        // not keep treating a window the user just asked to see as hidden.
-        crate::resume_window::sync_tray_hidden(false);
+        // show_hwnd samples iconic/zoomed and publishes tray intent before
+        // ShowWindow. Doing that here first would mark a zoomed window normal
+        // for a nested display change.
         if self.main_hwnd != 0 {
             show_main_window_hwnd(self.main_hwnd);
         }
@@ -314,7 +314,6 @@ impl DownloadApp {
         crate::resume_window::install_wake_hook(self.main_hwnd);
         if self.pending_tray_show {
             self.pending_tray_show = false;
-            crate::resume_window::sync_tray_hidden(false);
             if show_main_window(window) {
                 self.window_hidden_to_tray = false;
             } else {
@@ -326,6 +325,7 @@ impl DownloadApp {
         // Sample iconic/zoomed outside WM_DISPLAYCHANGE so wake uses the
         // placement from the last frame, not a minimize the OS just applied.
         crate::resume_window::remember_live_placement(self.main_hwnd, self.window_hidden_to_tray);
+        crate::resume_window::sync_shown_window_display(self.main_hwnd);
         if let Some(context_id) = self.pending_balloon_click.take() {
             self.handle_balloon_click(context_id, cx);
         }
