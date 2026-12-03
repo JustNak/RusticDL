@@ -206,7 +206,9 @@ async fn flush_writer_to_disk(writer: &Arc<SegmentFileWriter>) -> Result<(), Dow
     tokio::task::spawn_blocking(move || flush.flush_sync_data())
         .await
         .map_err(disk_flush)?
-        .map_err(disk_flush)
+        .map_err(disk_flush)?;
+    super::diag::note_synced();
+    Ok(())
 }
 
 /// Bytes observed before `flush_sync_data` are the only ones this sync can
@@ -676,6 +678,7 @@ async fn run_segment_workers(
     writer: Arc<SegmentFileWriter>,
     map: SegmentMap,
 ) -> Result<(DownloadOutcome, SegmentMap), (DownloadError, SegmentMap)> {
+    super::diag::announce(map.total_bytes, map.segment_count);
     let client = match download_client() {
         Ok(client) => client,
         Err(error) => return Err((error, map)),
@@ -691,6 +694,7 @@ async fn run_segment_workers(
         window: Mutex::new(fresh_speed_window(EtaSmoother::new())),
     });
 
+    let diag_counters = super::diag::current_counters();
     let mut set = tokio::task::JoinSet::new();
     for segment in &map.segments {
         if segment.written >= segment.length() {
@@ -712,7 +716,14 @@ async fn run_segment_workers(
             validators: ctx.job.validators.clone(),
         };
         let client = client.clone();
-        set.spawn(async move { run_segment(client, task).await });
+        let diag_counters = diag_counters.clone();
+        set.spawn(async move {
+            if let Some(counters) = diag_counters {
+                super::diag::enter(counters, task.index, run_segment(client, task)).await
+            } else {
+                run_segment(client, task).await
+            }
+        });
     }
 
     if set.is_empty() {
@@ -832,6 +843,7 @@ async fn run_segment_loop(
             mark_segment(&task.shared, task.index, |s| {
                 s.state = SegmentState::Completed;
             });
+            super::diag::note_state(super::diag::ConnState::Done);
             return Ok(());
         }
 
@@ -884,6 +896,7 @@ async fn run_segment_loop(
                 mark_segment(&task.shared, task.index, |segment| {
                     segment.state = SegmentState::Failed;
                 });
+                super::diag::note_state(super::diag::ConnState::Failed);
                 return Err(error);
             }
         }
@@ -904,6 +917,7 @@ async fn run_segment_loop(
             mark_segment(&task.shared, task.index, |s| {
                 s.state = SegmentState::Failed;
             });
+            super::diag::note_state(super::diag::ConnState::Failed);
             return Err(error);
         }
 
@@ -925,6 +939,7 @@ async fn run_segment_loop(
                     mark_segment(&task.shared, task.index, |s| {
                         s.state = SegmentState::Completed;
                     });
+                    super::diag::note_state(super::diag::ConnState::Done);
                     emit_progress(task, false);
                     return Ok(());
                 }
@@ -969,6 +984,7 @@ async fn fail_or_reconnect(
     mark_segment(&task.shared, task.index, |s| {
         s.state = SegmentState::Failed;
     });
+    super::diag::note_state(super::diag::ConnState::Failed);
     Err(error)
 }
 
@@ -1108,6 +1124,7 @@ async fn try_segment_reconnect(
     {
         return Ok(false);
     }
+    super::diag::note_state(super::diag::ConnState::Reconnecting);
 
     let next = *short_reconnects + 1;
     let stalled = is_stall_error(error);
@@ -1207,6 +1224,7 @@ async fn finalize_completed(
                 false,
             )
         })?;
+    super::diag::note_synced();
     drop(writer);
 
     if let Err(error) =

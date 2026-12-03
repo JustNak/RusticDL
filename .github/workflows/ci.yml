@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, cursor/diag-speed-disk-log]
   pull_request:
     branches: [master, main]
 
@@ -36,6 +36,15 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+      - name: Build rusticdl release
+        run: cargo build --release -p rusticdl
+
+      - name: Upload rusticdl artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rusticdl-windows-x64
+          path: target/release/rusticdl.exe
 
   rust-linux:
     name: Rust (Ubuntu)

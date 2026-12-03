@@ -427,6 +427,7 @@ pub(super) fn bump_jobs(guard: &mut EngineInner) {
 }
 
 pub(super) fn emit_jobs_locked(guard: &EngineInner) {
+    crate::download::diag::observe_jobs(&guard.jobs);
     let _ = guard
         .event_tx
         .send(EngineEvent::JobsChanged(Arc::new(guard.jobs.clone())));

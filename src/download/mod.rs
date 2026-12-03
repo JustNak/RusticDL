@@ -3,6 +3,7 @@ pub mod body;
 pub mod client;
 pub mod conn_budget;
 pub mod context;
+pub mod diag;
 pub mod drop_files;
 pub mod duplicates;
 pub mod engine;

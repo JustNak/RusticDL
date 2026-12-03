@@ -97,7 +97,9 @@ impl AppendSink {
             .get_ref()
             .sync_data()
             .await
-            .map_err(disk_write_error)
+            .map_err(disk_write_error)?;
+        super::diag::note_synced();
+        Ok(())
     }
 }
 
@@ -645,6 +647,7 @@ where
         let idle = last_byte.elapsed();
         if stall_speed_sample(idle, stall_timeout).is_some() {
             sink.flush().await?;
+            super::diag::note_state(super::diag::ConnState::Stalled);
             return Err(stall_error(stall_timeout));
         }
         let wait = stall_timeout.saturating_sub(idle).min(CONTROL_POLL);
@@ -676,6 +679,7 @@ where
 
                 let acquired = limiter.acquire(data.len(), Some(control)).await;
                 let n = sink.write_chunk(data).await?;
+                super::diag::note_bytes(data.len() as u64, n as u64);
                 last_byte = Instant::now();
                 if n > 0 {
                     on_chunk(n as u64);

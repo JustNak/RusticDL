@@ -592,6 +592,7 @@ fn classify_range_status(response: &reqwest::Response, range: RangeSpec) -> Rang
         RangeSpec::Open { .. } => None,
     };
     let status = response.status();
+    super::diag::note_http(status.as_u16());
     if status.is_redirection() {
         return RangeStatus::RedirectWhenPinned;
     }

@@ -56,15 +56,33 @@ pub(super) fn start_worker(inner: Arc<Mutex<EngineInner>>, job_id: String) {
             (job, control, limiter, auth)
         };
 
-        let final_result = run_attempts(
-            inner.clone(),
-            job_id.clone(),
-            job_snapshot,
-            control.clone(),
-            limiter,
-            handoff_auth,
-        )
-        .await;
+        let final_result = if crate::download::diag::diag_enabled() {
+            let id = job_snapshot.id.clone();
+            let url = job_snapshot.url.clone();
+            crate::download::diag::scope_download(
+                &id,
+                &url,
+                run_attempts(
+                    inner.clone(),
+                    job_id.clone(),
+                    job_snapshot,
+                    control.clone(),
+                    limiter,
+                    handoff_auth,
+                ),
+            )
+            .await
+        } else {
+            run_attempts(
+                inner.clone(),
+                job_id.clone(),
+                job_snapshot,
+                control.clone(),
+                limiter,
+                handoff_auth,
+            )
+            .await
+        };
 
         finalize_worker(&inner, &job_id, &control, final_result).await;
     });
@@ -81,7 +99,7 @@ async fn run_attempts(
     let mut attempt_job = job_snapshot;
     let mut retry_attempts = attempt_job.retry_attempts;
 
-    loop {
+    let result = loop {
         reconcile_for_attempt(&inner, &job_id, &mut attempt_job).await;
 
         if control.load(Ordering::Relaxed) == 0 {
@@ -228,7 +246,9 @@ async fn run_attempts(
                 break Err(error);
             }
         }
-    }
+    };
+    crate::download::diag::note_attempt_end(matches!(result, Ok(DownloadOutcome::Completed)));
+    result
 }
 
 fn apply_retry_backoff(
