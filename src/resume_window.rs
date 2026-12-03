@@ -1172,8 +1172,9 @@ mod wake_hook {
     pub(super) static SW_MINIMIZE_REPAIRS: AtomicU32 = AtomicU32::new(0);
 
     /// HWND currently subclassed. Not a wndproc cache: it only skips a repeat
-    /// install. Cleared from `WM_NCDESTROY`.
-    static INSTALLED_HWND: AtomicIsize = AtomicIsize::new(0);
+    /// install. Cleared from `WM_NCDESTROY`. `pub(super)` so the Windows test
+    /// helper can read it; production only touches it inside this module.
+    pub(super) static INSTALLED_HWND: AtomicIsize = AtomicIsize::new(0);
 
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
