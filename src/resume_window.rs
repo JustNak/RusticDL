@@ -30,12 +30,20 @@
 //! The subclass records `WM_SIZE` (`SIZE_MINIMIZED` / `SIZE_MAXIMIZED` /
 //! `SIZE_RESTORED`) itself, and reads `IsIconic` / `IsZoomed` /
 //! `IsWindowVisible` again at the display-change decision once the resume
-//! gap is closed. The gap opens on suspend or the first resume of a wake.
-//! A display change, a user command, or [`RESUME_GAP_TIMEOUT`] closes it,
-//! and a later resume in that same wake does not open it again. Size
-//! messages inside the gap are Windows moving the window. A repair
-//! (`SW_MINIMIZE` / `SW_MAXIMIZE` / `SW_RESTORE`) runs only when one of
-//! those messages was observed.
+//! gap is closed. The gap opens on suspend, or on a resume that is not
+//! part of a suspend already in progress. The fallback deadline is
+//! [`RESUME_GAP_TIMEOUT`], armed at the first resume of that wake.
+//! `Instant` (QPC) keeps running through sleep, so the deadline does not
+//! start at suspend: the gap stays open until that resume, then for the
+//! timeout. A display change or a user command closes it sooner. A later
+//! resume of the same suspend does not open it again. A resume with no
+//! suspend behind it, after the previous gap has closed, starts a new
+//! wake. Size messages inside the gap are Windows moving the window. A
+//! repair (`SW_MINIMIZE` / `SW_MAXIMIZE` / `SW_RESTORE`) runs only on the
+//! display change that closes a gap which is still open. Every close
+//! (timeout, display change, user command) clears those OS-change flags,
+//! and once the gap is closed the live `IsIconic` / `IsZoomed` sample wins.
+//! `SW_RESTORE` clamps `rcNormalPosition` onto a work area first.
 
 // Win32 ids and the message handler run from the Windows hook and from tests.
 // Linux release builds still link tray-flag sync and the frame sampler.
@@ -74,8 +82,15 @@ pub const SC_MINIMIZE: usize = 0xF020;
 pub const SC_MAXIMIZE: usize = 0xF030;
 /// `SC_RESTORE`.
 pub const SC_RESTORE: usize = 0xF120;
-/// How long a resume gap may stay open when no display change arrives.
-pub const RESUME_GAP_TIMEOUT_MS: u64 = 5_000;
+/// Resume broadcasts that still belong to one suspend: automatic, then
+/// user-present, then critical. A later resume had no suspend of its own
+/// and starts a wake. `WM_SIZE` does not spend or refill this budget.
+pub const SAME_WAKE_RESUME_BUDGET: u8 = 3;
+/// Fallback cap after the first resume, when no display change and no user
+/// command arrives. Sleep between suspend and that resume does not count:
+/// the deadline is armed at the resume, not at suspend, because
+/// [`std::time::Instant`] tracks QPC and QPC includes time asleep.
+pub const RESUME_GAP_TIMEOUT_MS: u64 = 30_000;
 /// [`RESUME_GAP_TIMEOUT_MS`] as a [`std::time::Duration`].
 pub const RESUME_GAP_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(RESUME_GAP_TIMEOUT_MS);
@@ -128,12 +143,18 @@ pub struct ResumeState {
     /// handler was skipped. Cleared only when that handler is forwarded.
     pub display_stale: bool,
     /// Suspend through the first post-resume display change, a user command,
-    /// or [`RESUME_GAP_TIMEOUT`]. Size messages in this window are the OS
-    /// re-enumerating monitors, not the user.
+    /// or [`RESUME_GAP_TIMEOUT`] after the first resume. Size messages in
+    /// this window are the OS re-enumerating monitors, not the user.
     pub resume_gap: bool,
-    /// Monotonic milliseconds when the current gap opened.
-    pub gap_opened_ms: u64,
-    /// Wake cycle. Suspend starts a new one. `0` means no wake yet.
+    /// Monotonic deadline for the fallback cap. `None` while a suspend gap
+    /// is waiting for its first resume, so time asleep cannot expire it.
+    pub gap_deadline_ms: Option<u64>,
+    /// Resume broadcasts still belonging to the suspend that opened this
+    /// cycle. `WM_SIZE` does not change it, so a user command's size message
+    /// cannot block the next resume from starting a wake.
+    pub same_wake_resumes_left: u8,
+    /// Wake cycle. Suspend starts a new one. A resume with no suspend behind
+    /// it starts one too. `0` means no wake yet.
     pub wake_cycle: u64,
     /// Cycle whose gap a display change, the timeout, or a user command
     /// already closed. A resume broadcast does not reopen that cycle.
@@ -164,7 +185,8 @@ impl ResumeState {
             gpui_show_calls: 0,
             display_stale: false,
             resume_gap: false,
-            gap_opened_ms: 0,
+            gap_deadline_ms: None,
+            same_wake_resumes_left: 0,
             wake_cycle: 0,
             gap_closed_cycle: 0,
             os_restored_iconic: false,
@@ -265,15 +287,30 @@ fn expire_resume_gap(state: &mut ResumeState) {
     if !state.resume_gap {
         return;
     }
-    let elapsed = monotonic_ms().saturating_sub(state.gap_opened_ms);
-    if elapsed >= RESUME_GAP_TIMEOUT.as_millis() as u64 {
+    // Unarmed until the first resume. Instant/QPC would otherwise treat the
+    // whole sleep as part of the 30s cap.
+    let Some(deadline) = state.gap_deadline_ms else {
+        return;
+    };
+    if monotonic_ms() >= deadline {
         close_resume_gap(state, "timeout");
     }
 }
 
-fn open_resume_gap(state: &mut ResumeState, reason: &'static str) {
+fn arm_resume_deadline(state: &mut ResumeState) {
+    if state.gap_deadline_ms.is_some() {
+        return;
+    }
+    state.gap_deadline_ms = Some(monotonic_ms().saturating_add(RESUME_GAP_TIMEOUT_MS));
+    push_token(state, "deadline-from-resume");
+}
+
+fn open_resume_gap(state: &mut ResumeState, reason: &'static str, arm_deadline: bool) {
     state.resume_gap = true;
-    state.gap_opened_ms = monotonic_ms();
+    state.gap_deadline_ms = None;
+    if arm_deadline {
+        arm_resume_deadline(state);
+    }
     state.os_restored_iconic = false;
     state.os_cleared_zoom = false;
     state.os_minimized_normal = false;
@@ -283,32 +320,79 @@ fn open_resume_gap(state: &mut ResumeState, reason: &'static str) {
 
 fn close_resume_gap(state: &mut ResumeState, reason: &'static str) {
     state.resume_gap = false;
+    state.gap_deadline_ms = None;
     state.gap_reason = reason;
     if state.wake_cycle != 0 {
         state.gap_closed_cycle = state.wake_cycle;
     }
-    if reason == "user" {
-        state.os_restored_iconic = false;
-        state.os_cleared_zoom = false;
-        state.os_minimized_normal = false;
-    }
+    // Timeout, display change, and a user command all drop the OS-change
+    // flags. A later WM_DISPLAYCHANGE must not repair from a flag left
+    // behind by a gap that already closed.
+    state.os_restored_iconic = false;
+    state.os_cleared_zoom = false;
+    state.os_minimized_normal = false;
 }
 
 fn begin_suspend(state: &mut ResumeState) {
     state.wake_cycle = state.wake_cycle.saturating_add(1);
-    open_resume_gap(state, "suspend");
+    state.same_wake_resumes_left = SAME_WAKE_RESUME_BUDGET;
+    open_resume_gap(state, "suspend", false);
 }
 
 fn note_resume_broadcast(state: &mut ResumeState) {
-    if state.wake_cycle == 0 {
-        state.wake_cycle = 1;
-    }
-    if state.gap_closed_cycle == state.wake_cycle {
-        push_token(state, "gap-stays-closed");
+    if state.same_wake_resumes_left > 0 {
+        state.same_wake_resumes_left -= 1;
+        if state.resume_gap {
+            arm_resume_deadline(state);
+        } else if state.gap_closed_cycle == state.wake_cycle {
+            push_token(state, "gap-stays-closed");
+        }
         return;
     }
-    if !state.resume_gap {
-        open_resume_gap(state, "resume");
+    if state.resume_gap {
+        arm_resume_deadline(state);
+        return;
+    }
+    // No suspend for this resume, and the previous gap is already closed.
+    // That is its own wake (a second PBT_APMRESUMECRITICAL, for example).
+    // An SC_* and its WM_SIZE do not refill same_wake_resumes_left.
+    state.wake_cycle = state.wake_cycle.saturating_add(1);
+    open_resume_gap(state, "resume", true);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PlacementRepair {
+    None,
+    Minimize,
+    Maximize,
+    Restore,
+}
+
+impl PlacementRepair {
+    fn action(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimize => "sw_minimize",
+            Self::Maximize => "sw_maximize",
+            Self::Restore => "sw_restore",
+        }
+    }
+}
+
+/// ShowWindow repair for a gap that is still open. A closed gap, including
+/// one a timeout just closed, does not repair: the live placement wins.
+fn placement_repair(state: &ResumeState) -> PlacementRepair {
+    if !state.resume_gap || state.hidden_to_tray {
+        return PlacementRepair::None;
+    }
+    if state.os_restored_iconic && state.iconic {
+        PlacementRepair::Minimize
+    } else if state.os_cleared_zoom && state.zoomed {
+        PlacementRepair::Maximize
+    } else if state.os_minimized_normal && !state.iconic && !state.zoomed {
+        PlacementRepair::Restore
+    } else {
+        PlacementRepair::None
     }
 }
 
@@ -1146,17 +1230,18 @@ pub(crate) fn sw_minimize_repairs() -> u32 {
 mod wake_hook {
     use super::{
         expire_resume_gap, gpui_display_change_action, handle_lifecycle_message,
-        handle_lifecycle_message_ex, shared, GpuiDisplayChange, ResumeState, SC_COMMAND_MASK,
-        SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_ACTIVATEAPP, WM_DISPLAYCHANGE,
-        WM_GPUI_GPU_DEVICE_LOST, WM_NCDESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SIZE,
-        WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
+        handle_lifecycle_message_ex, placement_repair, shared, GpuiDisplayChange, PlacementRepair,
+        ResumeState, SC_COMMAND_MASK, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_ACTIVATEAPP,
+        WM_DISPLAYCHANGE, WM_GPUI_GPU_DEVICE_LOST, WM_NCDESTROY, WM_POWERBROADCAST,
+        WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
     };
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, IsWindowVisible, IsZoomed, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+        IsIconic, IsWindowVisible, IsZoomed, ShowWindow, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+        SW_RESTORE,
     };
 
     /// Stable subclass id. A repeat `SetWindowSubclass` with this id succeeds
@@ -1175,6 +1260,22 @@ mod wake_hook {
     /// install. Cleared from `WM_NCDESTROY`. `pub(super)` so the Windows test
     /// helper can read it; production only touches it inside this module.
     pub(super) static INSTALLED_HWND: AtomicIsize = AtomicIsize::new(0);
+    /// Stops `SW_HIDE` from re-entering the tray rehide.
+    static REHIDE_GUARD: AtomicBool = AtomicBool::new(false);
+
+    fn rehide_tray_if_shown(hwnd: HWND) {
+        if REHIDE_GUARD.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let hidden = shared().hidden_to_tray;
+        if hidden && unsafe { IsWindowVisible(hwnd).as_bool() } {
+            // SAFETY: SW_HIDE re-enters this subclass. The guard above makes
+            // the nested call return. A tray window an outside ShowWindow
+            // just revealed is hidden again before that call returns.
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        }
+        REHIDE_GUARD.store(false, Ordering::SeqCst);
+    }
 
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
@@ -1261,19 +1362,15 @@ mod wake_hook {
             let (action, repair, forward_ok) = {
                 let mut state = shared();
                 expire_resume_gap(&mut state);
-                let preserve =
-                    state.os_restored_iconic || state.os_cleared_zoom || state.os_minimized_normal;
-                let recorded_iconic = state.iconic;
-                let recorded_zoomed = state.zoomed;
                 let hidden = state.hidden_to_tray;
-                let os_restored = state.os_restored_iconic;
-                let os_zoom = state.os_cleared_zoom;
-                let os_min = state.os_minimized_normal;
-                // Live placement wins once the gap is closed, unless we still
-                // owe a repair for a change Windows made during the gap.
-                if !state.resume_gap && !hidden && !preserve {
+                // Decided before the live sample, and only when this display
+                // change is closing a gap that is still open. A timeout that
+                // just closed it, or a later display change, does not repair.
+                let repair = placement_repair(&state);
+                if !state.resume_gap && !hidden {
                     // SAFETY: queries on the window we are subclassing. They
-                    // do not dispatch WM_DISPLAYCHANGE.
+                    // do not dispatch WM_DISPLAYCHANGE. After the gap is
+                    // closed the live placement wins over any OS-change flag.
                     let iconic = unsafe { IsIconic(hwnd).as_bool() };
                     let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
                     let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
@@ -1281,48 +1378,39 @@ mod wake_hook {
                     state.zoomed = zoomed && !iconic;
                     state.visible = visible || iconic;
                 }
-                let repair = if hidden {
-                    Repair::None
-                } else if os_restored && recorded_iconic {
-                    Repair::Minimize
-                } else if os_zoom && recorded_zoomed {
-                    Repair::Maximize
-                } else if os_min && !recorded_iconic && !recorded_zoomed {
-                    Repair::Restore
-                } else {
-                    Repair::None
-                };
-                if repair != Repair::None {
-                    state.os_restored_iconic = false;
-                    state.os_cleared_zoom = false;
-                    state.os_minimized_normal = false;
-                }
                 let action = gpui_display_change_action(&state);
-                let forward_ok =
-                    action == GpuiDisplayChange::Forward && repair == Repair::None && monitor_live;
+                let forward_ok = action == GpuiDisplayChange::Forward
+                    && repair == PlacementRepair::None
+                    && monitor_live;
                 handle_lifecycle_message_ex(&mut state, msg, wp, forward_ok);
                 (action, repair, forward_ok)
             };
-            if repair != Repair::None {
+            if repair != PlacementRepair::None {
                 // SAFETY: putting back the placement recorded before the gap.
                 // These ShowWindow calls do not forward WM_DISPLAYCHANGE.
                 let _ = unsafe {
                     match repair {
-                        Repair::Minimize => {
+                        PlacementRepair::Minimize => {
                             #[cfg(test)]
                             SW_MINIMIZE_REPAIRS.fetch_add(1, Ordering::SeqCst);
                             ShowWindow(hwnd, SW_MINIMIZE)
                         }
-                        Repair::Maximize => ShowWindow(hwnd, SW_MAXIMIZE),
-                        Repair::Restore => ShowWindow(hwnd, SW_RESTORE),
-                        Repair::None => ShowWindow(hwnd, SW_RESTORE),
+                        PlacementRepair::Maximize => ShowWindow(hwnd, SW_MAXIMIZE),
+                        PlacementRepair::Restore => {
+                            super::clamp_normal_position_before_restore(hwnd.0 as isize);
+                            super::note_placement_before_show(hwnd.0 as isize);
+                            ShowWindow(hwnd, SW_RESTORE)
+                        }
+                        PlacementRepair::None => ShowWindow(hwnd, SW_RESTORE),
                     }
                 };
                 log_event(hwnd, msg, wp, repair.action());
+                rehide_tray_if_shown(hwnd);
                 return LRESULT(0);
             }
             if action == GpuiDisplayChange::SkipShow || !forward_ok {
                 log_event(hwnd, msg, wp, "skip");
+                rehide_tray_if_shown(hwnd);
                 return LRESULT(0);
             }
             // events.rs:843 runs in the next procedure only when the monitor
@@ -1335,6 +1423,7 @@ mod wake_hook {
             }
             super::move_onto_nearest_monitor_if_normal(hwnd.0 as isize);
             log_event(hwnd, msg, wp, "forward");
+            rehide_tray_if_shown(hwnd);
             return result;
         }
         if msg == WM_SIZE
@@ -1352,26 +1441,9 @@ mod wake_hook {
             log_event(hwnd, msg, wp, action);
         }
         // SAFETY: every message we do not consume continues down the chain.
-        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Repair {
-        None,
-        Minimize,
-        Maximize,
-        Restore,
-    }
-
-    impl Repair {
-        fn action(self) -> &'static str {
-            match self {
-                Self::None => "none",
-                Self::Minimize => "sw_minimize",
-                Self::Maximize => "sw_maximize",
-                Self::Restore => "sw_restore",
-            }
-        }
+        let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        rehide_tray_if_shown(hwnd);
+        result
     }
 
     fn log_event(hwnd: HWND, msg: u32, wparam: usize, action: &'static str) {
@@ -1984,9 +2056,10 @@ mod tests {
         }
     }
 
-    /// Display-change-first closes the gap for that wake. A later resume,
-    /// including `PBT_APMRESUMECRITICAL`, does not open it again. With no
-    /// display change the gap still ends at [`RESUME_GAP_TIMEOUT`].
+    /// Display-change-first closes the gap for that wake. The three resume
+    /// broadcasts that belong to the suspend do not open it again. With no
+    /// display change the gap stays open across sleep and ends
+    /// [`RESUME_GAP_TIMEOUT`] after the first resume.
     #[test]
     fn gap_closes_for_display_change_first_and_times_out_without_display_change() {
         set_test_monotonic_ms(Some(0));
@@ -1995,7 +2068,7 @@ mod tests {
         handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMSUSPEND);
         assert!(state.resume_gap, "suspend did not open the resume gap");
         handle_lifecycle_message(&mut state, WM_DISPLAYCHANGE, 32);
-        assert!(!state.resume_gap, "gap closed before RESUME_GAP_TIMEOUT");
+        assert!(!state.resume_gap, "display change left the resume gap open");
         for wparam in [
             PBT_APMRESUMEAUTOMATIC,
             PBT_APMRESUMESUSPEND,
@@ -2019,9 +2092,11 @@ mod tests {
         );
         handle_lifecycle_message(&mut quiet, WM_POWERBROADCAST, PBT_APMSUSPEND);
         assert!(quiet.resume_gap, "suspend did not open the resume gap");
-        set_test_monotonic_ms(Some(RESUME_GAP_TIMEOUT_MS - 1));
+        // An hour of Instant time is still before the resume, so the cap
+        // has not started.
+        set_test_monotonic_ms(Some(3_600_000));
         handle_lifecycle_message(&mut quiet, WM_SETTINGCHANGE, 0);
-        assert!(quiet.resume_gap, "gap closed before RESUME_GAP_TIMEOUT");
+        assert!(quiet.resume_gap, "suspend gap closed before the resume");
         assert_eq!(
             (
                 quiet.iconic,
@@ -2037,11 +2112,19 @@ mod tests {
             quiet.trace.iter().any(|token| token == "WM_SETTINGCHANGE"),
             "WM_SETTINGCHANGE was not recorded"
         );
-        set_test_monotonic_ms(Some(RESUME_GAP_TIMEOUT_MS));
+        handle_lifecycle_message(&mut quiet, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        assert!(quiet.resume_gap, "first resume closed the gap");
+        set_test_monotonic_ms(Some(3_600_000 + RESUME_GAP_TIMEOUT_MS - 1));
+        handle_lifecycle_message(&mut quiet, WM_ACTIVATEAPP, 1);
+        assert!(
+            quiet.resume_gap,
+            "gap closed before the post-resume deadline"
+        );
+        set_test_monotonic_ms(Some(3_600_000 + RESUME_GAP_TIMEOUT_MS));
         handle_lifecycle_message(&mut quiet, WM_ACTIVATEAPP, 1);
         assert!(
             !quiet.resume_gap,
-            "gap stayed open after RESUME_GAP_TIMEOUT with no display change"
+            "gap stayed open after the post-resume deadline with no display change"
         );
 
         set_test_monotonic_ms(Some(0));
@@ -2096,6 +2179,307 @@ mod tests {
         assert!(
             !state.resume_gap,
             "resume reopened a gap a user command closed"
+        );
+    }
+
+    fn sleep_gap_keeps_user_state_and_repairs(sleep_ms: u64) {
+        set_test_monotonic_ms(Some(0));
+        let _clock = ClockGuard;
+        let mut problems = Vec::new();
+
+        let mut open = ResumeState::shown();
+        handle_lifecycle_message(&mut open, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        set_test_monotonic_ms(Some(sleep_ms));
+        handle_lifecycle_message(&mut open, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        if !open.resume_gap {
+            problems.push(format!(
+                "gap closed across a {sleep_ms} ms sleep before resume"
+            ));
+        }
+        handle_lifecycle_message(&mut open, WM_SIZE, SIZE_MINIMIZED);
+        if open.iconic {
+            problems.push("OS minimize during the gap was recorded as the user's".to_string());
+        }
+        if !open.os_minimized_normal || open.iconic || open.zoomed {
+            problems.push("open window was not repaired with SW_RESTORE".to_string());
+        }
+
+        set_test_monotonic_ms(Some(0));
+        let mut minimized = ResumeState::shown();
+        note_size(minimized.as_mut_parts(), SIZE_MINIMIZED);
+        assert!(minimized.iconic, "precondition: window starts minimized");
+        handle_lifecycle_message(&mut minimized, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        set_test_monotonic_ms(Some(sleep_ms));
+        handle_lifecycle_message(&mut minimized, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        if !minimized.resume_gap {
+            problems.push(format!(
+                "minimized gap closed across a {sleep_ms} ms sleep before resume"
+            ));
+        }
+        handle_lifecycle_message(&mut minimized, WM_SIZE, SIZE_RESTORED);
+        if !minimized.iconic {
+            problems.push("OS restore during the gap was recorded as the user's".to_string());
+        }
+        if !minimized.os_restored_iconic || !minimized.iconic {
+            problems.push("minimized window was not repaired with SW_MINIMIZE".to_string());
+        }
+
+        assert!(problems.is_empty(), "{}", problems.join("; "));
+    }
+
+    /// Suspend at t=0, resume at t=1h. The OS minimize of an open window and
+    /// the OS restore of a minimized window stay inside the gap. Fails on
+    /// 01e351db and 3b982254 at `gap closed across a 3600000 ms sleep`.
+    #[test]
+    fn hour_sleep_does_not_close_the_gap_before_resume() {
+        sleep_gap_keeps_user_state_and_repairs(3_600_000);
+    }
+
+    /// Same contract for a 60s sleep, which is longer than the old 5s cap
+    /// and the 30s fallback.
+    #[test]
+    fn sixty_second_sleep_does_not_close_the_gap_before_resume() {
+        sleep_gap_keeps_user_state_and_repairs(60_000);
+    }
+
+    /// A second `PBT_APMRESUMECRITICAL` has no `PBT_APMSUSPEND`. After the
+    /// previous gap closed, that resume starts a new wake. Fails on
+    /// 01e351db and 3b982254 at `did not open a new gap`.
+    #[test]
+    fn resume_without_suspend_opens_a_new_gap_after_the_previous_one_closed() {
+        set_test_monotonic_ms(Some(0));
+        let _clock = ClockGuard;
+        let mut state = ResumeState::shown();
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMECRITICAL);
+        assert!(
+            state.resume_gap,
+            "PBT_APMRESUMECRITICAL did not open the resume gap"
+        );
+        let cycle = state.wake_cycle;
+        handle_lifecycle_message(&mut state, WM_DISPLAYCHANGE, 32);
+        assert!(!state.resume_gap, "display change left the gap open");
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMECRITICAL);
+        assert!(
+            state.resume_gap,
+            "resume after the previous gap closed did not open a new gap"
+        );
+        assert!(
+            state.wake_cycle > cycle,
+            "resume without suspend did not advance the wake counter"
+        );
+    }
+
+    /// The three resume broadcasts that belong to one suspend stay closed.
+    /// The next resume had no suspend of its own and opens a gap.
+    #[test]
+    fn resume_after_the_suspend_budget_opens_a_new_gap() {
+        set_test_monotonic_ms(Some(0));
+        let _clock = ClockGuard;
+        let mut state = ResumeState::shown();
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        handle_lifecycle_message(&mut state, WM_DISPLAYCHANGE, 32);
+        for wparam in [
+            PBT_APMRESUMEAUTOMATIC,
+            PBT_APMRESUMESUSPEND,
+            PBT_APMRESUMECRITICAL,
+        ] {
+            handle_lifecycle_message(&mut state, WM_POWERBROADCAST, wparam);
+            assert!(
+                !state.resume_gap,
+                "resume reopened a gap the display change closed"
+            );
+        }
+        let cycle = state.wake_cycle;
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMECRITICAL);
+        assert!(
+            state.resume_gap,
+            "resume after the suspend budget did not open a new gap"
+        );
+        assert!(
+            state.wake_cycle > cycle,
+            "resume without suspend did not advance the wake counter"
+        );
+    }
+
+    /// `SC_*` closes the gap and its `WM_SIZE` is the user's. That size must
+    /// not keep the next resume, which had no suspend, from opening a gap.
+    #[test]
+    fn sc_size_does_not_lock_out_the_next_resume_gap() {
+        set_test_monotonic_ms(Some(0));
+        let _clock = ClockGuard;
+        let mut state = ResumeState::shown();
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMECRITICAL);
+        let cycle = state.wake_cycle;
+        handle_lifecycle_message(&mut state, WM_SYSCOMMAND, SC_MINIMIZE);
+        assert!(!state.resume_gap, "user minimize left the resume gap open");
+        handle_lifecycle_message(&mut state, WM_SIZE, SIZE_MINIMIZED);
+        assert!(state.iconic, "SC size was not recorded as the user's");
+        assert!(
+            !state.os_minimized_normal,
+            "user SC left os_minimized_normal set"
+        );
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMECRITICAL);
+        assert!(state.resume_gap, "SC size locked out the next resume gap");
+        assert!(
+            state.wake_cycle > cycle,
+            "resume without suspend did not advance the wake counter"
+        );
+    }
+
+    #[test]
+    fn observe_os_size_records_an_os_minimize_and_restore() {
+        set_test_monotonic_ms(Some(0));
+        let _clock = ClockGuard;
+        let mut open = ResumeState::shown();
+        handle_lifecycle_message(&mut open, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        handle_lifecycle_message(&mut open, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        handle_lifecycle_message(&mut open, WM_SIZE, SIZE_MINIMIZED);
+        assert!(
+            open.os_minimized_normal,
+            "observe_os_size recorded no OS minimize"
+        );
+        assert!(
+            !open.iconic,
+            "OS minimize during the gap was recorded as the user's"
+        );
+
+        let mut minimized = ResumeState::shown();
+        note_size(minimized.as_mut_parts(), SIZE_MINIMIZED);
+        handle_lifecycle_message(&mut minimized, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        handle_lifecycle_message(&mut minimized, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        handle_lifecycle_message(&mut minimized, WM_SIZE, SIZE_RESTORED);
+        assert!(
+            minimized.os_restored_iconic,
+            "observe_os_size recorded no OS restore"
+        );
+        assert!(
+            minimized.iconic,
+            "OS restore during the gap was recorded as the user's"
+        );
+    }
+
+    #[test]
+    fn display_change_clears_os_flags() {
+        set_test_monotonic_ms(Some(0));
+        let _clock = ClockGuard;
+        let mut state = ResumeState::shown();
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        handle_lifecycle_message(&mut state, WM_SIZE, SIZE_MINIMIZED);
+        assert!(
+            state.os_minimized_normal,
+            "observe_os_size recorded no OS minimize"
+        );
+        handle_lifecycle_message(&mut state, WM_DISPLAYCHANGE, 32);
+        assert!(!state.resume_gap, "display change left the resume gap open");
+        assert!(
+            !state.os_minimized_normal && !state.os_restored_iconic && !state.os_cleared_zoom,
+            "display change left os_minimized_normal set"
+        );
+    }
+
+    #[test]
+    fn open_gap_repairs_an_os_minimize() {
+        set_test_monotonic_ms(Some(0));
+        let _clock = ClockGuard;
+        let mut state = ResumeState::shown();
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        handle_lifecycle_message(&mut state, WM_SIZE, SIZE_MINIMIZED);
+        assert_eq!(
+            placement_repair(&state).action(),
+            "sw_restore",
+            "open gap did not repair SW_RESTORE"
+        );
+    }
+
+    /// Gap timeout with `os_*` set, then a later display change. The live
+    /// minimize is kept. Fails if the timeout leaves the flag set, and fails
+    /// if a closed gap still repairs.
+    #[test]
+    fn later_display_change_keeps_the_live_minimize() {
+        set_test_monotonic_ms(Some(0));
+        let _clock = ClockGuard;
+        let mut state = ResumeState::shown();
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        handle_lifecycle_message(&mut state, WM_SIZE, SIZE_MINIMIZED);
+        assert!(
+            state.os_minimized_normal,
+            "observe_os_size recorded no OS minimize"
+        );
+        set_test_monotonic_ms(Some(RESUME_GAP_TIMEOUT_MS));
+        handle_lifecycle_message(&mut state, WM_ACTIVATEAPP, 1);
+        assert!(!state.resume_gap, "gap stayed open after the timeout");
+        assert!(
+            !state.os_minimized_normal && !state.os_restored_iconic && !state.os_cleared_zoom,
+            "timeout left os_minimized_normal set"
+        );
+        handle_lifecycle_message(&mut state, WM_SIZE, SIZE_MINIMIZED);
+        assert!(
+            state.iconic,
+            "live minimize was not recorded after the timeout"
+        );
+        assert_eq!(
+            placement_repair(&state),
+            PlacementRepair::None,
+            "later display change repaired away the live minimize"
+        );
+        handle_lifecycle_message(&mut state, WM_DISPLAYCHANGE, 32);
+        assert!(
+            state.iconic,
+            "later display change repaired away the live minimize"
+        );
+
+        let mut stuck = ResumeState::shown();
+        stuck.resume_gap = false;
+        stuck.os_minimized_normal = true;
+        assert_eq!(
+            placement_repair(&stuck),
+            PlacementRepair::None,
+            "later display change repaired away the live minimize"
+        );
+    }
+
+    /// A restore that did not arrive as `SC_RESTORE`, then the gap times out.
+    /// A later display change must not `SW_MINIMIZE` it back.
+    #[test]
+    fn non_sc_restore_is_not_reminimized_after_gap_timeout() {
+        set_test_monotonic_ms(Some(0));
+        let _clock = ClockGuard;
+        let mut state = ResumeState::shown();
+        note_size(state.as_mut_parts(), SIZE_MINIMIZED);
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        handle_lifecycle_message(&mut state, WM_SIZE, SIZE_RESTORED);
+        assert!(
+            state.os_restored_iconic,
+            "observe_os_size recorded no OS restore"
+        );
+        assert!(
+            state.iconic,
+            "OS restore during the gap was recorded as the user's"
+        );
+        set_test_monotonic_ms(Some(RESUME_GAP_TIMEOUT_MS));
+        handle_lifecycle_message(&mut state, WM_ACTIVATEAPP, 1);
+        assert!(
+            !state.os_restored_iconic && !state.os_cleared_zoom && !state.os_minimized_normal,
+            "timeout left os_restored_iconic set"
+        );
+        assert_eq!(
+            placement_repair(&state),
+            PlacementRepair::None,
+            "display change after timeout re-minimized a non-SC restore"
+        );
+
+        let mut stuck = ResumeState::shown();
+        note_size(stuck.as_mut_parts(), SIZE_MINIMIZED);
+        stuck.resume_gap = false;
+        stuck.os_restored_iconic = true;
+        assert_eq!(
+            placement_repair(&stuck),
+            PlacementRepair::None,
+            "display change after timeout re-minimized a non-SC restore"
         );
     }
 }
@@ -3041,21 +3425,30 @@ mod hwnd_wake {
         assert!(snap(probe.hwnd).iconic, "probe did not minimize");
         {
             let mut state = super::shared();
+            assert!(
+                state.os_minimized_normal,
+                "observe_os_size recorded no OS minimize"
+            );
             state.iconic = false;
             state.zoomed = false;
             state.visible = true;
             state.hidden_to_tray = false;
-            state.os_restored_iconic = false;
-            state.os_cleared_zoom = false;
-            state.os_minimized_normal = false;
+            // The minimize above set os_*. The timeout has to clear it.
             state.resume_gap = true;
-            state.gap_opened_ms = 0;
+            state.gap_deadline_ms = Some(0);
             state.wake_cycle = 1;
             state.gap_closed_cycle = 0;
         }
         set_test_monotonic_ms(Some(RESUME_GAP_TIMEOUT_MS));
         GPUI_SHOWS.store(0, Ordering::SeqCst);
         send_without_resample(probe.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        {
+            let state = super::shared();
+            assert!(
+                !state.os_minimized_normal && !state.os_restored_iconic && !state.os_cleared_zoom,
+                "timeout left os_minimized_normal set"
+            );
+        }
         let shows = GPUI_SHOWS.load(Ordering::SeqCst);
         assert!(
             snap(probe.hwnd).iconic,
@@ -3064,6 +3457,158 @@ mod hwnd_wake {
         assert_eq!(
             shows, 0,
             "stale normal cache forwarded a minimized window after the gap timed out; gpui_shows={shows}"
+        );
+    }
+
+    /// `SW_RESTORE` from the gap repair clamps `rcNormalPosition` first.
+    /// Deleting that clamp leaves the parked left edge in the pre-show sample.
+    #[test]
+    fn hwnd_gap_restore_clamps_off_monitor_normal_position() {
+        let _guard = test_lock();
+        set_test_monotonic_ms(Some(0));
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_test_monotonic_ms(None);
+            }
+        }
+        let _clock = Guard;
+        let probe = create_probe();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+        }
+        prepare(probe.hwnd, false);
+        clear_placement_before_show();
+        send_without_resample(probe.hwnd, &[(WM_POWERBROADCAST, PBT_APMSUSPEND)]);
+        let parked = RECT {
+            left: -12000,
+            top: -8000,
+            right: -11600,
+            bottom: -7800,
+        };
+        unsafe {
+            let mut place = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..WINDOWPLACEMENT::default()
+            };
+            GetWindowPlacement(probe.hwnd, &mut place).expect("GetWindowPlacement");
+            place.rcNormalPosition = parked;
+            SetWindowPlacement(probe.hwnd, &place).expect("SetWindowPlacement");
+            let _ = ShowWindow(probe.hwnd, SW_MINIMIZE);
+        }
+        assert!(
+            super::shared().os_minimized_normal,
+            "observe_os_size recorded no OS minimize"
+        );
+        send_without_resample(probe.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        let before_show =
+            placement_before_show().expect("placement was not sampled before ShowWindow");
+        assert_ne!(
+            before_show.0, parked.left,
+            "gap SW_RESTORE kept the off-monitor left edge"
+        );
+        let shown = snap(probe.hwnd);
+        assert!(shown.visible, "gap restore left the window hidden");
+        assert!(!shown.iconic, "gap restore left the window minimized");
+        assert!(
+            rect_inside_work_area(probe.hwnd),
+            "gap SW_RESTORE kept the off-monitor left edge; rect={:?}",
+            shown.rect
+        );
+    }
+
+    #[test]
+    fn hwnd_later_display_change_keeps_the_live_minimize() {
+        let _guard = test_lock();
+        set_test_monotonic_ms(Some(0));
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_test_monotonic_ms(None);
+            }
+        }
+        let _clock = Guard;
+        let probe = create_probe();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+        }
+        prepare(probe.hwnd, false);
+        send_without_resample(
+            probe.hwnd,
+            &[
+                (WM_POWERBROADCAST, PBT_APMSUSPEND),
+                (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC),
+            ],
+        );
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_MINIMIZE);
+        }
+        assert!(
+            super::shared().os_minimized_normal,
+            "observe_os_size recorded no OS minimize"
+        );
+        assert!(snap(probe.hwnd).iconic, "probe did not minimize");
+        set_test_monotonic_ms(Some(RESUME_GAP_TIMEOUT_MS));
+        send_without_resample(probe.hwnd, &[(WM_ACTIVATEAPP, 1)]);
+        assert!(
+            !super::shared().os_minimized_normal,
+            "timeout left os_minimized_normal set"
+        );
+        send_without_resample(probe.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        assert!(
+            snap(probe.hwnd).iconic,
+            "later display change repaired away the live minimize"
+        );
+    }
+
+    #[test]
+    fn hwnd_non_sc_restore_is_not_reminimized_after_timeout() {
+        let _guard = test_lock();
+        set_test_monotonic_ms(Some(0));
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_test_monotonic_ms(None);
+            }
+        }
+        let _clock = Guard;
+        let probe = create_probe();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+        }
+        prepare(probe.hwnd, false);
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_MINIMIZE);
+        }
+        assert!(snap(probe.hwnd).iconic, "probe did not minimize");
+        send_without_resample(
+            probe.hwnd,
+            &[
+                (WM_POWERBROADCAST, PBT_APMSUSPEND),
+                (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC),
+            ],
+        );
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_RESTORE);
+        }
+        assert!(
+            !snap(probe.hwnd).iconic,
+            "non-SC restore left the window iconic"
+        );
+        assert!(
+            super::shared().os_restored_iconic,
+            "observe_os_size recorded no OS restore"
+        );
+        set_test_monotonic_ms(Some(RESUME_GAP_TIMEOUT_MS));
+        send_without_resample(probe.hwnd, &[(WM_ACTIVATEAPP, 1)]);
+        assert!(
+            !super::shared().os_restored_iconic,
+            "timeout left os_restored_iconic set"
+        );
+        send_without_resample(probe.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        assert!(
+            !snap(probe.hwnd).iconic,
+            "display change after timeout re-minimized a non-SC restore"
         );
     }
 

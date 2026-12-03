@@ -16,78 +16,122 @@ param(
 $ErrorActionPreference = "Stop"
 $utf8 = New-Object System.Text.UTF8Encoding $false
 
-function Test-WakeCsv([string]$Path, [string]$ExpectedSha) {
+function Get-WakeCsvResult([string]$Path, [string]$ExpectedSha) {
     if (-not (Test-Path -LiteralPath $Path)) {
-        throw "missing file: $Path"
+        return "missing file"
     }
     $bytes = [System.IO.File]::ReadAllBytes($Path)
     if ($bytes.Length -eq 0) {
-        throw "empty file: $Path"
+        return "empty file"
     }
     $text = [System.IO.File]::ReadAllText($Path)
     $lines = @($text -split "`r?`n" | Where-Object { $_ -ne "" })
     if ($lines.Count -eq 0) {
-        throw "empty file: $Path"
+        return "empty file"
     }
-    $expected = "# sha=$ExpectedSha"
-    if ($lines[0] -ne $expected) {
-        throw "wrong or missing sha line: $($lines[0])"
+    foreach ($line in $lines) {
+        if ($line.StartsWith("# error=")) {
+            return "trailing error line"
+        }
+    }
+    if ($lines[0] -ne "# sha=$ExpectedSha") {
+        return "wrong or missing sha line"
     }
     $header = $lines | Where-Object { $_ -like "t_ms,*" } | Select-Object -First 1
     if (-not $header) {
-        throw "missing t_ms header: $Path"
+        return "missing t_ms header"
     }
-    $data = @($lines | Where-Object { $_ -notlike "#*" -and $_ -notlike "t_ms,*" })
+    $data = @($lines | Where-Object { -not $_.StartsWith("#") -and $_ -notlike "t_ms,*" })
     if ($data.Count -eq 0) {
-        throw "header-only file: $Path"
+        return "header-only file"
     }
+    $rows = New-Object System.Collections.Generic.List[object]
     foreach ($row in $data) {
         $cols = $row.Split(",")
-        if ($cols.Count -lt 8) {
-            throw "missing state row: $row"
+        if ($cols.Count -ne 9) {
+            return "wrong column count"
         }
+        $rows.Add([pscustomobject]@{
+                Phase   = $cols[1]
+                Visible = $cols[2]
+                Iconic  = $cols[3]
+                Zoomed  = $cols[4]
+            })
+    }
+    $wake = @($rows | Where-Object { $_.Phase -eq "wake" })
+    if ($wake.Count -eq 0) {
+        return "no wake rows"
+    }
+    $baseline = @($rows | Where-Object { $_.Phase -eq "baseline" })
+    $settled = @($rows | Where-Object { $_.Phase -eq "settled" })
+    if ($baseline.Count -eq 0 -or $settled.Count -eq 0) {
+        return "missing expected row"
+    }
+    $leaf = [System.IO.Path]::GetFileName($Path)
+    if ($leaf.StartsWith("tray-hidden")) {
+        foreach ($row in $rows) {
+            if ($row.Visible -ne "0") {
+                return "extra show row on tray-hidden"
+            }
+        }
+    }
+    if ($leaf.StartsWith("minimized") -and $baseline[0].Iconic -eq "1") {
+        foreach ($row in $wake) {
+            if ($row.Iconic -eq "0") {
+                return "unfixed min-to-normal flip"
+            }
+        }
+    }
+    if ($leaf.StartsWith("maximized") -and $settled[-1].Zoomed -eq "0") {
+        return "maximized ends normal"
+    }
+    return "pass"
+}
+
+function Test-WakeCsv([string]$Path, [string]$ExpectedSha) {
+    $result = Get-WakeCsvResult $Path $ExpectedSha
+    if ($result -ne "pass") {
+        throw $result
     }
 }
 
 if ($SelfTest) {
-    $dir = Join-Path $env:TEMP "pr198-csv-selftest"
+    $dir = Join-Path ([System.IO.Path]::GetTempPath()) "pr198-csv-selftest"
+    if (Test-Path -LiteralPath $dir) {
+        Remove-Item -LiteralPath $dir -Recurse -Force
+    }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $expect = "abc123"
     $header = "t_ms,phase,visible,iconic,zoomed,left,top,right,bottom"
-    $good = Join-Path $dir "good.csv"
-    $empty = Join-Path $dir "empty.csv"
-    $headerOnly = Join-Path $dir "header-only.csv"
-    $badSha = Join-Path $dir "bad-sha.csv"
-    $short = Join-Path $dir "short.csv"
-    [System.IO.File]::WriteAllText($good, "# sha=$expect`r`n$header`r`n0,wake,1,0,0,0,0,10,10`r`n", $utf8)
-    [System.IO.File]::WriteAllBytes($empty, [byte[]]@())
-    [System.IO.File]::WriteAllText($headerOnly, "# sha=$expect`r`n$header`r`n", $utf8)
-    [System.IO.File]::WriteAllText($badSha, "# sha=nope`r`n$header`r`n0,wake,1,0,0,0,0,10,10`r`n", $utf8)
-    [System.IO.File]::WriteAllText($short, "# sha=$expect`r`n$header`r`n1,wake,1`r`n", $utf8)
-    try {
-        Test-WakeCsv $good $expect
-        Write-Host "SELFTEST good file passed"
-    } catch {
-        Write-Host "SELFTEST good file was rejected: $($_.Exception.Message)"
-        exit 1
-    }
-    $failed = 0
-    foreach ($case in @(
-            @{ Name = "empty"; Path = $empty },
-            @{ Name = "header-only"; Path = $headerOnly },
-            @{ Name = "wrong-sha"; Path = $badSha },
-            @{ Name = "missing-state-row"; Path = $short }
-        )) {
-        try {
-            Test-WakeCsv $case.Path $expect
-            Write-Host "SELFTEST unexpected pass $($case.Name)"
-        } catch {
-            $failed++
-            Write-Host "SELFTEST fail-as-required $($case.Name): $($_.Exception.Message)"
+    $goodBody = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,0,0,0,10,10`r`n0,wake,1,0,0,0,0,10,10`r`n100,settled,1,0,0,0,0,10,10`r`n"
+    $cases = @(
+        @{ File = "good.csv"; Result = "pass"; Body = $goodBody },
+        @{ File = "missing-expected-row.csv"; Result = "missing expected row"; Body = "# sha=$expect`r`n$header`r`n0,wake,1,0,0,0,0,10,10`r`n100,settled,1,0,0,0,0,10,10`r`n" },
+        @{ File = "minimized-unfixed-flip.csv"; Result = "unfixed min-to-normal flip"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,1,0,0,0,10,10`r`n0,wake,1,0,0,0,0,10,10`r`n100,settled,1,1,0,0,0,10,10`r`n" },
+        @{ File = "tray-hidden-extra-show.csv"; Result = "extra show row on tray-hidden"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,0,0,0,0,0,10,10`r`n0,wake,1,0,0,0,0,10,10`r`n100,settled,0,0,0,0,0,10,10`r`n" },
+        @{ File = "trailing-error.csv"; Result = "trailing error line"; Body = "$goodBody# error=state did not follow the user restore`r`n" },
+        @{ File = "wrong-column-count.csv"; Result = "wrong column count"; Body = "# sha=$expect`r`n$header`r`n1,wake,1`r`n" },
+        @{ File = "no-wake-rows.csv"; Result = "no wake rows"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,0,0,0,10,10`r`n100,settled,1,0,0,0,0,10,10`r`n" },
+        @{ File = "empty.csv"; Result = "empty file"; Body = $null },
+        @{ File = "header-only.csv"; Result = "header-only file"; Body = "# sha=$expect`r`n$header`r`n" },
+        @{ File = "maximized-ends-normal.csv"; Result = "maximized ends normal"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,1,-8,-8,1032,728`r`n0,wake,1,0,1,-8,-8,1032,728`r`n100,settled,1,0,0,0,0,10,10`r`n" }
+    )
+    $mismatches = 0
+    foreach ($case in $cases) {
+        $path = Join-Path $dir $case.File
+        if ($null -eq $case.Body) {
+            [System.IO.File]::WriteAllBytes($path, [byte[]]@())
+        } else {
+            [System.IO.File]::WriteAllText($path, $case.Body, $utf8)
+        }
+        $got = Get-WakeCsvResult $path $expect
+        Write-Host "SELFTEST $($case.File) => $got"
+        if ($got -ne $case.Result) {
+            Write-Host "SELFTEST $($case.File) expected $($case.Result)"
+            $mismatches++
         }
     }
-    if ($failed -ne 4) {
-        Write-Host "SELFTEST expected 4 rejected files, got $failed"
+    if ($mismatches -ne 0) {
         exit 1
     }
     exit 0
@@ -334,13 +378,17 @@ foreach ($state in @("tray-hidden", "open", "minimized", "maximized")) {
         Send-ClassicWake $hwnd
         Start-Sleep -Milliseconds 300
         $gate.Phase = "user"
-        [void][WakeEvidence]::ShowWindow($hwnd, $SW_MINIMIZE)
-        Start-Sleep -Milliseconds 250
-        # SW_RESTORE of a window that was minimized while zoomed returns it
-        # to maximized. A normal or iconic-normal window returns to normal.
-        [void][WakeEvidence]::ShowWindow($hwnd, $SW_RESTORE)
-        Start-Sleep -Milliseconds 250
-        Send-Display $hwnd
+        # A tray-hidden capture must not call ShowWindow. Any visible row
+        # fails Test-WakeCsv, including a user-phase flash.
+        if ($state -ne "tray-hidden") {
+            [void][WakeEvidence]::ShowWindow($hwnd, $SW_MINIMIZE)
+            Start-Sleep -Milliseconds 250
+            # SW_RESTORE of a window that was minimized while zoomed returns it
+            # to maximized. A normal or iconic-normal window returns to normal.
+            [void][WakeEvidence]::ShowWindow($hwnd, $SW_RESTORE)
+            Start-Sleep -Milliseconds 250
+            Send-Display $hwnd
+        }
         $gate.Phase = "settled"
         Start-Sleep -Milliseconds 1500
         $gate.Stop = $true
