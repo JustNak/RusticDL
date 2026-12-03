@@ -1164,7 +1164,7 @@ mod tests {
     use crate::download::job::Job;
     use crate::download::progress::{
         apply_commit_identity, stamp_unsampled_epoch, suppress_stale_sample, IdentityCommit,
-        MemoryIdentity, NoopIdentity, TestProgress,
+        MemoryIdentity, NoopIdentity, ProgressHint, TestProgress,
     };
     use crate::download::segment::{Segment, MIN_SEGMENT_SIZE};
     use crate::download::transfer::run_transfer;
@@ -1332,6 +1332,21 @@ mod tests {
             let _ = try_segment_reconnect(&task, &error, &mut shorts)
                 .await
                 .unwrap();
+            if stalled {
+                // Not-due idle poll, same path a sibling uses after the zero.
+                // Speed stays Some(0) only while note_confirmed_stall left the
+                // shared rate stalled. None or the old EMA both fail below.
+                {
+                    let mut window = task
+                        .shared
+                        .window
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    window.start = Instant::now();
+                    window.bytes = 0;
+                }
+                emit_progress(&task, true);
+            }
             let held = events
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1361,20 +1376,40 @@ mod tests {
         );
 
         let stalled = drive(true).await;
-        let TransferEvent::Tick(first) = &stalled[0] else {
-            panic!("expected a stall tick, got {stalled:?}");
-        };
-        assert_eq!(first.speed, Some(0));
-        assert_eq!(first.eta_secs, Some(0));
-        for event in stalled.iter().skip(1) {
-            if let TransferEvent::Tick(tick) = event {
-                assert_ne!(
-                    tick.speed,
-                    Some(80_000),
-                    "stall zero was replaced by the held rate"
-                );
-            }
-        }
+        let stalled_ticks: Vec<_> = stalled
+            .iter()
+            .filter_map(|event| match event {
+                TransferEvent::Tick(tick) => Some(tick),
+                TransferEvent::Toast(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            stalled_ticks.len(),
+            4,
+            "stall zero, post-backoff byte tick, Starting tick, idle poll: {stalled_ticks:?}"
+        );
+        // Confirmed stall, before backoff. Explicit zero.
+        assert_eq!(stalled_ticks[0].speed, Some(0));
+        assert_eq!(stalled_ticks[0].eta_secs, Some(0));
+        assert!(
+            stalled_ticks[0].downloaded_bytes.is_none(),
+            "the stall zero is rate-only, got {:?}",
+            stalled_ticks[0]
+        );
+        // Post-backoff byte update. publish_rate is false for a stall, so
+        // speed and ETA stay unset. None is required here: this tick must
+        // not attach a rate at all.
+        assert_eq!(stalled_ticks[1].speed, None);
+        assert_eq!(stalled_ticks[1].eta_secs, None);
+        assert_eq!(stalled_ticks[1].downloaded_bytes, Some(0));
+        // Reconnect bookkeeping. No rate fields.
+        assert_eq!(stalled_ticks[2].speed, None);
+        assert_eq!(stalled_ticks[2].eta_secs, None);
+        assert_eq!(stalled_ticks[2].reconnect_count, Some(1));
+        assert_eq!(stalled_ticks[2].state_hint, Some(ProgressHint::Starting));
+        // Idle poll after the zero. Some(0), not None and not 80_000.
+        assert_eq!(stalled_ticks[3].speed, Some(0));
+        assert_eq!(stalled_ticks[3].eta_secs, Some(0));
     }
 
     fn four_segment_plateau() -> (SegmentMap, u64) {
@@ -1428,7 +1463,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn staggered_stall_zero_is_not_replaced_by_a_sibling_poll() {
         use crate::download::fetch::{stall_error, CONTROL_CONTINUE};
 
@@ -1507,9 +1542,13 @@ mod tests {
             .expect("stall zero published")
             .unwrap();
 
-        // Idle siblings poll on their own 400 ms clock. The shared window is
-        // not due, and no new bytes have arrived, so they must not republish
-        // the pre-stall EMA.
+        // Idle siblings match the body loop: an empty wait calls
+        // record_window_bytes(0) and then emit_progress. That zero record
+        // must not clear the stall, so each poll stays Some(0).
+        let idle_from = events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
         {
             let mut window = shared
                 .window
@@ -1519,6 +1558,7 @@ mod tests {
             window.bytes = 0;
         }
         for task in &tasks {
+            record_window_bytes(&shared, 0);
             emit_progress(task, true);
         }
         {
@@ -1529,36 +1569,39 @@ mod tests {
             window.start = Instant::now() - Duration::from_millis(500);
             window.bytes = 0;
         }
+        record_window_bytes(&shared, 0);
         emit_progress(&tasks[0], true);
 
         let held = events
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let ticks: Vec<_> = held
+        let stall_tick = match &held[0] {
+            TransferEvent::Tick(tick) => tick.clone(),
+            TransferEvent::Toast(message) => panic!("expected the stall tick, got {message}"),
+        };
+        assert_eq!(stall_tick.speed, Some(0));
+        assert_eq!(stall_tick.eta_secs, Some(0));
+        let idle_ticks: Vec<_> = held[idle_from..]
             .iter()
             .filter_map(|event| match event {
                 TransferEvent::Tick(tick) => Some(tick.clone()),
                 TransferEvent::Toast(_) => None,
             })
             .collect();
-        assert!(
-            ticks.len() >= 4,
-            "stall tick plus one poll from each sibling, got {ticks:?}"
+        assert_eq!(
+            idle_ticks.len(),
+            4,
+            "three not-due sibling polls plus one due idle poll, got {idle_ticks:?}"
         );
-        assert!(ticks.iter().any(|tick| tick.speed == Some(0)));
-        for tick in &ticks {
-            assert_ne!(
+        for tick in &idle_ticks {
+            assert_eq!(
                 tick.speed,
-                Some(OLD_RATE),
-                "sibling republished the pre-stall EMA"
+                Some(0),
+                "idle poll must keep the stall zero until new bytes, got {tick:?}"
             );
-            if let Some(speed) = tick.speed {
-                assert_eq!(speed, 0, "rate moved without new bytes: {tick:?}");
-            }
-            if let Some(bytes) = tick.downloaded_bytes {
-                assert_eq!(bytes, plateau);
-            }
+            assert_eq!(tick.eta_secs, Some(0));
+            assert_eq!(tick.downloaded_bytes, Some(plateau));
         }
         assert_eq!(last_smoothed(&shared), (Some(0), Some(0)));
 
