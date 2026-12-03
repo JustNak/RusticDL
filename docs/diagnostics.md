@@ -26,7 +26,7 @@ $env:RUSTICDL_DIAG=1; & "<path>\rusticdl.exe"
 Command Prompt (`cmd.exe`):
 
 ```bat
-set RUSTICDL_DIAG=1 && "<path>\rusticdl.exe"
+set "RUSTICDL_DIAG=1" && "<path>\rusticdl.exe"
 ```
 
 Leave that window open while you download. Starting the app from the Start menu or a desktop shortcut does not turn the log on.
@@ -65,7 +65,7 @@ Remove-Item Env:RUSTICDL_DIAG
 Command Prompt (`cmd.exe`):
 
 ```bat
-set RUSTICDL_DIAG=
+set "RUSTICDL_DIAG="
 "<path>\rusticdl.exe"
 ```
 

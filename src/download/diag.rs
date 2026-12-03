@@ -122,7 +122,8 @@ pub(crate) fn diag_requested(
     env_value: Option<&str>,
     args: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> bool {
-    env_value == Some("1") || args.into_iter().any(|arg| arg.as_ref() == "--diag-log")
+    env_value.map(str::trim) == Some("1")
+        || args.into_iter().any(|arg| arg.as_ref() == "--diag-log")
 }
 
 /// One CSV for this download, including retries. No file and no task when off.
@@ -937,6 +938,14 @@ mod tests {
             .ip
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = "203.0.113.9".to_string();
+    }
+
+    #[test]
+    fn diag_requested_accepts_a_trailing_space_from_cmd() {
+        assert!(diag_requested(Some("1 "), ["rusticdl"]));
+        assert!(!diag_requested(Some("0"), ["rusticdl"]));
+        assert!(!diag_requested(Some(""), ["rusticdl"]));
+        assert!(!diag_requested(None, ["rusticdl"]));
     }
 
     #[tokio::test]
