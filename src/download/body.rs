@@ -11,7 +11,8 @@ use tokio::time::{sleep, timeout};
 
 use super::bandwidth::GlobalBandwidthLimiter;
 use super::fetch::{
-    control_outcome, format_reqwest_error, reqwest_failure_is_retryable, CONTROL_POLL,
+    control_outcome, format_reqwest_error, reqwest_failure_is_retryable, stall_speed_sample,
+    CONTROL_POLL,
 };
 use super::job::{download_error, DownloadError, DownloadOutcome, FailureCategory};
 use super::segment_io::SegmentFileWriter;
@@ -642,7 +643,7 @@ where
         }
 
         let idle = last_byte.elapsed();
-        if idle >= stall_timeout {
+        if stall_speed_sample(idle, stall_timeout).is_some() {
             sink.flush().await?;
             return Err(stall_error(stall_timeout));
         }
@@ -1632,7 +1633,7 @@ mod tests {
         );
         assert!(
             ticks.iter().any(|&n| n == 0),
-            "idle polls must emit zero-byte ticks so UI speed can drop, got {ticks:?}"
+            "idle polls must emit zero-byte ticks before the stall, got {ticks:?}"
         );
         drop(hold);
         let _ = tokio::fs::remove_dir_all(&dir).await;

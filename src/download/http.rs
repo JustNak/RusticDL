@@ -13,10 +13,11 @@ use super::body::{
 use super::client::download_client;
 use super::conn_budget::{host_key_for_budget, ConnectionBudget};
 use super::engine::EngineRuntimeConfig;
-use super::eta::EtaSmoother;
+use super::eta::{sample_live_speed, EtaSmoother};
 use super::fetch::{
-    content_range_size_mismatch, fetch_range, missing_content_range_error, sleep_interruptible,
-    FetchRequest, RangeSpec, RangeStatus, STALL_TIMEOUT,
+    content_range_size_mismatch, fetch_range, idle_rate, is_stall_error,
+    missing_content_range_error, sleep_interruptible, FetchRequest, IdleRate, RangeSpec,
+    RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{
     clear_rejected_partial, ensure_parent_directory, metadata_len, move_to_final_path,
@@ -729,8 +730,6 @@ pub async fn run_http_download_with_ctx(
         let mut starting = ProgressTick {
             downloaded_bytes: Some(existing_bytes),
             total_bytes: Some(total_bytes),
-            speed: Some(0),
-            eta_secs: Some(0),
             progress: Some(progress_percent(existing_bytes, total_bytes)),
             state_hint: Some(ProgressHint::Starting),
             active_connections: Some(1),
@@ -796,37 +795,44 @@ pub async fn run_http_download_with_ctx(
         let mut last_progress = Instant::now();
         let mut window_start = Instant::now();
         let mut window_bytes: u64 = 0;
+        let mut last_byte = Instant::now();
         let mut eta_smoother = EtaSmoother::new();
 
-        on_progress(TransferEvent::Tick(ProgressTick::downloading(
-            downloaded,
-            total_bytes,
-            0,
-            0,
-            progress_percent(downloaded, total_bytes),
-        )));
+        on_progress(TransferEvent::Tick(ProgressTick {
+            downloaded_bytes: Some(downloaded),
+            total_bytes: Some(total_bytes),
+            progress: Some(progress_percent(downloaded, total_bytes)),
+            state_hint: Some(ProgressHint::Downloading),
+            ..Default::default()
+        }));
 
         let body_result = stream_body(response, &mut sink, &control, limiter.as_ref(), |n| {
-            downloaded = downloaded.saturating_add(n);
-            window_bytes = window_bytes.saturating_add(n);
+            if n > 0 {
+                downloaded = downloaded.saturating_add(n);
+                window_bytes = window_bytes.saturating_add(n);
+                last_byte = Instant::now();
+            }
             if last_progress.elapsed() >= PROGRESS_INTERVAL {
                 let elapsed = window_start.elapsed().as_secs_f64().max(0.001);
-                let speed = (window_bytes as f64 / elapsed) as u64;
+                let raw = if window_bytes == 0 {
+                    0
+                } else {
+                    (window_bytes as f64 / elapsed) as u64
+                };
                 window_start = Instant::now();
                 window_bytes = 0;
                 let remaining = total_bytes.saturating_sub(downloaded);
-                let eta_secs = if speed == 0 {
-                    0
-                } else {
-                    eta_smoother.observe(speed, remaining).1
-                };
-                on_progress(TransferEvent::Tick(ProgressTick::downloading(
-                    downloaded,
-                    total_bytes,
+                let (speed, eta_secs) =
+                    live_window_rate(&mut eta_smoother, raw, remaining, last_byte.elapsed());
+                on_progress(TransferEvent::Tick(ProgressTick {
+                    downloaded_bytes: Some(downloaded),
+                    total_bytes: Some(total_bytes),
                     speed,
                     eta_secs,
-                    progress_percent(downloaded, total_bytes),
-                )));
+                    progress: Some(progress_percent(downloaded, total_bytes)),
+                    state_hint: Some(ProgressHint::Downloading),
+                    ..Default::default()
+                }));
                 last_progress = Instant::now();
             }
         })
@@ -971,6 +977,7 @@ pub async fn run_http_download_with_ctx(
     }
 }
 
+#[derive(Debug)]
 enum ReconnectAction {
     Retry { offset: u64 },
     Control(DownloadOutcome),
@@ -995,6 +1002,17 @@ async fn prepare_reconnect(
 
     *cumulative_reconnects = cumulative_reconnects.saturating_add(1);
     let next_short = short_reconnects + 1;
+
+    // The body is already closed, so the stall timer is not running. Base
+    // published speed 0 and ETA 0 on this tick for every reconnect, including
+    // a non-stall error (refused, timeout, 503, rejected resume, short close).
+    if is_stall_error(error) {
+        on_progress(TransferEvent::Tick(ProgressTick {
+            speed: Some(0),
+            eta_secs: Some(0),
+            ..Default::default()
+        }));
+    }
 
     on_progress(TransferEvent::Tick(ProgressTick {
         downloaded_bytes: Some(existing_bytes),
@@ -1686,18 +1704,45 @@ pub(crate) async fn remove_and_forget_produced(
     committer.clear_produced_file(job_id).await;
 }
 
+/// Open-body window. Empty gaps hold the rate until [`SOFT_STALL`], which
+/// publishes speed 0 and ETA 0 without clearing the smoother.
+/// [`STALL_TIMEOUT`] publishes the same pair and clears it. A positive
+/// window still feeds the smoother.
+fn live_window_rate(
+    smoother: &mut EtaSmoother,
+    raw_bps: u64,
+    remaining: u64,
+    idle: Duration,
+) -> (Option<u64>, Option<u64>) {
+    if raw_bps > 0 {
+        return sample_live_speed(smoother, raw_bps, remaining);
+    }
+    match idle_rate(idle, true) {
+        IdleRate::Hold => (None, None),
+        // Some(0) is the only value apply_tick will write, and format_eta(0)
+        // is "—". None would leave the previous countdown on the row.
+        IdleRate::SoftZero => (Some(0), Some(0)),
+        IdleRate::HardZero => {
+            smoother.clear();
+            (Some(0), Some(0))
+        }
+    }
+}
+
 fn emit_control_exit_progress(
     on_progress: &TransferEventCallback,
     downloaded: u64,
     total_bytes: u64,
 ) {
-    on_progress(TransferEvent::Tick(ProgressTick::downloading(
-        downloaded,
-        total_bytes,
-        0,
-        0,
-        progress_percent(downloaded, total_bytes),
-    )));
+    // The row is still Downloading here. Speed and ETA are cleared when the
+    // worker commits Paused or Canceled, not on this in-flight tick.
+    on_progress(TransferEvent::Tick(ProgressTick {
+        downloaded_bytes: Some(downloaded),
+        total_bytes: Some(total_bytes),
+        progress: Some(progress_percent(downloaded, total_bytes)),
+        state_hint: Some(ProgressHint::Downloading),
+        ..Default::default()
+    }));
 }
 
 fn filename_from_url_fallback(url: &str) -> Option<String> {
@@ -2303,7 +2348,140 @@ mod tests {
         assert_eq!(tick.reconnect_count, Some(4));
         assert_eq!(tick.downloaded_bytes, Some(64));
         assert_eq!(tick.state_hint, Some(ProgressHint::Starting));
+        assert_eq!(
+            tick.speed,
+            Some(0),
+            "NO_PROGRESS_ZERO: a closed body publishes speed 0 on the reconnect tick"
+        );
+        assert_eq!(tick.eta_secs, Some(0));
 
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn control_exit_leaves_speed_unset_while_downloading() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_cb = events.clone();
+        let on_progress: TransferEventCallback =
+            Arc::new(move |event| events_cb.lock().unwrap().push(event));
+        emit_control_exit_progress(&on_progress, 100, 1_000);
+        let held = events.lock().unwrap();
+        assert_eq!(held.len(), 1);
+        let TransferEvent::Tick(tick) = &held[0] else {
+            panic!("expected Tick, got {:?}", held[0]);
+        };
+        assert_eq!(tick.speed, None);
+        assert_eq!(tick.eta_secs, None);
+        assert_eq!(tick.downloaded_bytes, Some(100));
+        assert_eq!(tick.total_bytes, Some(1_000));
+        assert_eq!(tick.state_hint, Some(ProgressHint::Downloading));
+        // Pause still omits the rate. A closed-body no-progress tick does not:
+        // merging it replaces the live speed. That is prepare_reconnect, not
+        // this control-exit tick.
+        let live = ProgressTick {
+            speed: Some(50_000),
+            eta_secs: Some(4),
+            ..Default::default()
+        };
+        let paused = live.clone().merge(tick.clone());
+        assert_eq!(paused.speed, Some(50_000));
+        assert_eq!(paused.eta_secs, Some(4));
+        let closed = live.merge(ProgressTick {
+            speed: Some(0),
+            eta_secs: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(closed.speed, Some(0));
+        assert_eq!(closed.eta_secs, Some(0));
+    }
+
+    #[test]
+    fn soft_stall_zeroes_speed_and_leaves_eta_unset_before_reconnect() {
+        use super::super::fetch::SOFT_STALL;
+
+        let mut smoother = EtaSmoother::new();
+        assert_eq!(smoother.observe(50_000_000, 80_000_000).0, 50_000_000);
+        let just_under = SOFT_STALL.checked_sub(Duration::from_millis(1)).unwrap();
+        assert_eq!(
+            live_window_rate(&mut smoother, 0, 80_000_000, just_under),
+            (None, None),
+            "just under SOFT_STALL holds the live rate"
+        );
+        assert_eq!(smoother.last_speed(), Some(50_000_000));
+        assert_eq!(
+            live_window_rate(&mut smoother, 0, 80_000_000, SOFT_STALL),
+            (Some(0), Some(0)),
+            "SOFT_STALL in live_window_rate is speed 0 and ETA 0, with no reconnect"
+        );
+        assert_eq!(
+            smoother.last_speed(),
+            Some(50_000_000),
+            "SOFT_STALL does not clear the EMA"
+        );
+        assert_eq!(
+            live_window_rate(&mut smoother, 0, 80_000_000, STALL_TIMEOUT),
+            (Some(0), Some(0)),
+            "STALL_TIMEOUT in live_window_rate is speed 0 and ETA 0"
+        );
+        assert_eq!(smoother.last_speed(), None, "STALL_TIMEOUT clears the EMA");
+        let (speed, _) = live_window_rate(&mut smoother, 40_000_000, 40_000_000, SOFT_STALL);
+        assert!(speed.is_some_and(|rate| rate > 0));
+    }
+
+    #[tokio::test]
+    async fn stall_publishes_speed_zero_before_reconnect_backoff() {
+        use super::super::fetch::{stall_error, stall_speed_sample, CONTROL_PAUSED, STALL_TIMEOUT};
+        use std::sync::atomic::Ordering;
+
+        let timeout = STALL_TIMEOUT;
+        let just_under = timeout.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert_eq!(stall_speed_sample(just_under, timeout), None);
+        assert_eq!(stall_speed_sample(timeout, timeout), Some((0, 0)));
+
+        let dir =
+            std::env::temp_dir().join(format!("rusticdl-stall-reconnect-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let part = dir.join("f.bin.part");
+        tokio::fs::write(&part, vec![1u8; 64]).await.unwrap();
+
+        let control = Arc::new(AtomicU8::new(CONTROL_CONTINUE));
+        let control_cb = control.clone();
+        let patches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let patches_cb = patches.clone();
+        let on_progress: TransferEventCallback = Arc::new(move |event: TransferEvent| {
+            if let TransferEvent::Tick(tick) = &event {
+                if tick.speed == Some(0) {
+                    control_cb.store(CONTROL_PAUSED, Ordering::Relaxed);
+                }
+            }
+            patches_cb.lock().unwrap().push(event);
+        });
+
+        let mut cumulative = 0u32;
+        let action = prepare_reconnect(
+            &stall_error(timeout),
+            0,
+            64,
+            true,
+            0,
+            true,
+            &part,
+            control.as_ref(),
+            &on_progress,
+            &mut cumulative,
+        )
+        .await;
+        assert!(
+            matches!(action, ReconnectAction::Control(DownloadOutcome::Paused)),
+            "the stall tick must be published before backoff, got {action:?}"
+        );
+        let held = patches.lock().unwrap().clone();
+        assert!(!held.is_empty());
+        let TransferEvent::Tick(first) = &held[0] else {
+            panic!("expected Tick, got {:?}", held[0]);
+        };
+        assert_eq!(first.speed, Some(0));
+        assert_eq!(first.eta_secs, Some(0));
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
