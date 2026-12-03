@@ -29,16 +29,20 @@
 //! (`events.rs:175-177`), so a frame-only sample never sees that minimize.
 //! The subclass records `WM_SIZE` (`SIZE_MINIMIZED` / `SIZE_MAXIMIZED` /
 //! `SIZE_RESTORED`) itself, and reads `IsIconic` / `IsZoomed` /
-//! `IsWindowVisible` again at the display-change decision. From
-//! `PBT_APMSUSPEND` or a resume broadcast until that first display change,
-//! size messages are Windows moving the window, not the user, and they do
-//! not replace the placement recorded before suspend.
+//! `IsWindowVisible` again at the display-change decision once the resume
+//! gap is closed. The gap opens on suspend or the first resume of a wake.
+//! A display change, a user command, or [`RESUME_GAP_TIMEOUT`] closes it,
+//! and a later resume in that same wake does not open it again. Size
+//! messages inside the gap are Windows moving the window. A repair
+//! (`SW_MINIMIZE` / `SW_MAXIMIZE` / `SW_RESTORE`) runs only when one of
+//! those messages was observed.
 
 // Win32 ids and the message handler run from the Windows hook and from tests.
 // Linux release builds still link tray-flag sync and the frame sampler.
 #![cfg_attr(not(any(windows, test)), allow(dead_code))]
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 /// `WM_DISPLAYCHANGE`.
 pub const WM_DISPLAYCHANGE: u32 = 0x007E;
@@ -54,6 +58,30 @@ pub const PBT_APMRESUMESUSPEND: usize = 0x0007;
 pub const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 /// `PBT_APMSUSPEND` (system is suspending). Placement freezes here.
 pub const PBT_APMSUSPEND: usize = 0x0004;
+/// `PBT_APMRESUMECRITICAL` (resume after a critical suspend). Same gap rules
+/// as the other resume broadcasts.
+pub const PBT_APMRESUMECRITICAL: usize = 0x0006;
+/// `WM_SYSCOMMAND`.
+pub const WM_SYSCOMMAND: u32 = 0x0112;
+/// `WM_SETTINGCHANGE`. GPUI updates theme and frame insets
+/// (`events.rs:1106`); it does not call `ShowWindow`.
+pub const WM_SETTINGCHANGE: u32 = 0x001A;
+/// Low bits of `WM_SYSCOMMAND` wParam are reserved by Windows.
+pub const SC_COMMAND_MASK: usize = 0xFFF0;
+/// `SC_MINIMIZE`.
+pub const SC_MINIMIZE: usize = 0xF020;
+/// `SC_MAXIMIZE`.
+pub const SC_MAXIMIZE: usize = 0xF030;
+/// `SC_RESTORE`.
+pub const SC_RESTORE: usize = 0xF120;
+/// How long a resume gap may stay open when no display change arrives.
+pub const RESUME_GAP_TIMEOUT_MS: u64 = 5_000;
+/// [`RESUME_GAP_TIMEOUT_MS`] as a [`std::time::Duration`].
+pub const RESUME_GAP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(RESUME_GAP_TIMEOUT_MS);
+/// A window with less than this much of itself on a monitor, or whose title
+/// bar misses every work area, is off-screen.
+pub const MIN_VISIBLE_ON_MONITOR_PX: i32 = 32;
 /// `WM_SIZE`.
 pub const WM_SIZE: u32 = 0x0005;
 /// `WM_WINDOWPOSCHANGED`.
@@ -99,9 +127,25 @@ pub struct ResumeState {
     /// GPUI's cached monitor was not refreshed because the display-change
     /// handler was skipped. Cleared only when that handler is forwarded.
     pub display_stale: bool,
-    /// Suspend through the first post-resume display change. Size messages in
-    /// this window are the OS re-enumerating monitors, not the user.
+    /// Suspend through the first post-resume display change, a user command,
+    /// or [`RESUME_GAP_TIMEOUT`]. Size messages in this window are the OS
+    /// re-enumerating monitors, not the user.
     pub resume_gap: bool,
+    /// Monotonic milliseconds when the current gap opened.
+    pub gap_opened_ms: u64,
+    /// Wake cycle. Suspend starts a new one. `0` means no wake yet.
+    pub wake_cycle: u64,
+    /// Cycle whose gap a display change, the timeout, or a user command
+    /// already closed. A resume broadcast does not reopen that cycle.
+    pub gap_closed_cycle: u64,
+    /// `WM_SIZE`/`SIZE_RESTORED` while iconic, during the gap.
+    pub os_restored_iconic: bool,
+    /// `WM_SIZE` cleared zoom during the gap.
+    pub os_cleared_zoom: bool,
+    /// `WM_SIZE`/`SIZE_MINIMIZED` of a normal window during the gap.
+    pub os_minimized_normal: bool,
+    /// Why the gap is open, or why it last closed.
+    pub gap_reason: &'static str,
     pub rect: (i32, i32, i32, i32),
     /// Wake tokens. Empty in release builds: [`push_token`] records only when
     /// tests or debug assertions are on, so a release process does not keep
@@ -120,6 +164,13 @@ impl ResumeState {
             gpui_show_calls: 0,
             display_stale: false,
             resume_gap: false,
+            gap_opened_ms: 0,
+            wake_cycle: 0,
+            gap_closed_cycle: 0,
+            os_restored_iconic: false,
+            os_cleared_zoom: false,
+            os_minimized_normal: false,
+            gap_reason: "none",
             rect: (0, 0, 0, 0),
             #[cfg(any(test, debug_assertions))]
             trace: Vec::new(),
@@ -189,6 +240,94 @@ fn push_token(state: &mut ResumeState, token: &str) {
     }
 }
 
+fn monotonic_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = TEST_CLOCK.with(|cell| cell.get()) {
+        return ms;
+    }
+    MONO_BASE.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+static MONO_BASE: OnceLock<Instant> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test clock for [`RESUME_GAP_TIMEOUT`]. `None` uses [`Instant`].
+#[cfg(test)]
+pub fn set_test_monotonic_ms(ms: Option<u64>) {
+    TEST_CLOCK.with(|cell| cell.set(ms));
+}
+
+fn expire_resume_gap(state: &mut ResumeState) {
+    if !state.resume_gap {
+        return;
+    }
+    let elapsed = monotonic_ms().saturating_sub(state.gap_opened_ms);
+    if elapsed >= RESUME_GAP_TIMEOUT.as_millis() as u64 {
+        close_resume_gap(state, "timeout");
+    }
+}
+
+fn open_resume_gap(state: &mut ResumeState, reason: &'static str) {
+    state.resume_gap = true;
+    state.gap_opened_ms = monotonic_ms();
+    state.os_restored_iconic = false;
+    state.os_cleared_zoom = false;
+    state.os_minimized_normal = false;
+    state.gap_reason = reason;
+    push_token(state, "placement-frozen");
+}
+
+fn close_resume_gap(state: &mut ResumeState, reason: &'static str) {
+    state.resume_gap = false;
+    state.gap_reason = reason;
+    if state.wake_cycle != 0 {
+        state.gap_closed_cycle = state.wake_cycle;
+    }
+    if reason == "user" {
+        state.os_restored_iconic = false;
+        state.os_cleared_zoom = false;
+        state.os_minimized_normal = false;
+    }
+}
+
+fn begin_suspend(state: &mut ResumeState) {
+    state.wake_cycle = state.wake_cycle.saturating_add(1);
+    open_resume_gap(state, "suspend");
+}
+
+fn note_resume_broadcast(state: &mut ResumeState) {
+    if state.wake_cycle == 0 {
+        state.wake_cycle = 1;
+    }
+    if state.gap_closed_cycle == state.wake_cycle {
+        push_token(state, "gap-stays-closed");
+        return;
+    }
+    if !state.resume_gap {
+        open_resume_gap(state, "resume");
+    }
+}
+
+fn observe_os_size(state: &mut ResumeState, kind: usize) {
+    if !state.resume_gap || state.hidden_to_tray {
+        return;
+    }
+    if kind == SIZE_RESTORED && state.iconic {
+        state.os_restored_iconic = true;
+        push_token(state, "os-restored-during-gap");
+    } else if state.zoomed && (kind == SIZE_RESTORED || kind == SIZE_MINIMIZED) {
+        state.os_cleared_zoom = true;
+        push_token(state, "os-cleared-zoom-during-gap");
+    } else if kind == SIZE_MINIMIZED && !state.iconic && !state.zoomed {
+        state.os_minimized_normal = true;
+        push_token(state, "os-minimized-during-gap");
+    }
+}
+
 /// Apply one `WM_SIZE` kind. No-op while tray-hidden or inside the resume gap,
 /// so an OS minimize between suspend and the first display change cannot
 /// replace the user's placement.
@@ -225,30 +364,46 @@ pub fn gpui_display_change_action(state: &ResumeState) -> GpuiDisplayChange {
     }
 }
 
-/// Record one Win32 message. Display-change visibility follows
-/// [`gpui_display_change_action`]; power, activate, and device-lost do not
-/// change placement.
+/// Record one Win32 message. The monitor is assumed live, which is what the
+/// model tests simulate. The hook passes the real check to
+/// [`handle_lifecycle_message_ex`].
 pub fn handle_lifecycle_message(state: &mut ResumeState, msg: u32, wparam: usize) {
+    handle_lifecycle_message_ex(state, msg, wparam, true);
+}
+
+/// `forward_ok` is false when the window's monitor is missing from
+/// `EnumDisplayMonitors` or a gap repair is about to run `ShowWindow` itself.
+/// A forward then keeps `display_stale` set and does not count a GPUI show,
+/// so a later replay is not lost if GPUI would bail in `new_with_handle`.
+pub fn handle_lifecycle_message_ex(
+    state: &mut ResumeState,
+    msg: u32,
+    wparam: usize,
+    forward_ok: bool,
+) {
+    expire_resume_gap(state);
     match (msg, wparam) {
         (WM_POWERBROADCAST, PBT_APMSUSPEND) => {
-            state.resume_gap = true;
+            begin_suspend(state);
             push_token(state, "WM_POWERBROADCAST PBT_APMSUSPEND");
-            push_token(state, "placement-frozen");
         }
         (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) => {
-            state.resume_gap = true;
+            note_resume_broadcast(state);
             push_token(state, "WM_POWERBROADCAST PBT_APMRESUMEAUTOMATIC");
-            push_token(state, "placement-frozen");
         }
         (WM_POWERBROADCAST, PBT_APMRESUMESUSPEND) => {
-            state.resume_gap = true;
+            note_resume_broadcast(state);
             push_token(state, "WM_POWERBROADCAST PBT_APMRESUMESUSPEND");
-            push_token(state, "placement-frozen");
+        }
+        (WM_POWERBROADCAST, PBT_APMRESUMECRITICAL) => {
+            note_resume_broadcast(state);
+            push_token(state, "WM_POWERBROADCAST PBT_APMRESUMECRITICAL");
         }
         (WM_POWERBROADCAST, other) => {
             push_token(state, &format!("WM_POWERBROADCAST {other:#06x}"));
         }
         (WM_SIZE, kind) => {
+            observe_os_size(state, kind);
             let frozen = state.hidden_to_tray || state.resume_gap;
             note_size(state.as_mut_parts(), kind);
             if frozen {
@@ -261,6 +416,18 @@ pub fn handle_lifecycle_message(state: &mut ResumeState, msg: u32, wparam: usize
                 push_token(state, "size-restored");
             }
         }
+        (WM_SYSCOMMAND, wparam) => {
+            let cmd = wparam & SC_COMMAND_MASK;
+            if cmd == SC_MINIMIZE || cmd == SC_RESTORE || cmd == SC_MAXIMIZE {
+                close_resume_gap(state, "user");
+                push_token(state, "user-command");
+            }
+        }
+        (WM_SETTINGCHANGE, _) => {
+            // events.rs:1106 updates theme and non-client insets. It does not
+            // show, hide, minimize, or move the placement we recorded.
+            push_token(state, "WM_SETTINGCHANGE");
+        }
         (WM_ACTIVATEAPP, active) => {
             push_token(state, &format!("WM_ACTIVATEAPP {active}"));
         }
@@ -271,8 +438,9 @@ pub fn handle_lifecycle_message(state: &mut ResumeState, msg: u32, wparam: usize
             push_token(state, "WM_DISPLAYCHANGE");
             let action = gpui_display_change_action(state);
             // The freeze covers messages before this one. Later user input,
-            // including a restore, is the user's again.
-            state.resume_gap = false;
+            // including a restore, is the user's again. This also marks the
+            // wake cycle closed so a following resume does not reopen it.
+            close_resume_gap(state, "display-change");
             match action {
                 GpuiDisplayChange::SkipShow => {
                     // events.rs:852 does not run, so the cached HMONITOR is stale.
@@ -289,16 +457,19 @@ pub fn handle_lifecycle_message(state: &mut ResumeState, msg: u32, wparam: usize
                     );
                 }
                 GpuiDisplayChange::Forward => {
-                    // gpui 0.2.2 events.rs:843. Only a normal open window
-                    // reaches here. SW_SHOWNORMAL keeps that window shown and
-                    // does not change its restored rect. Forwarding is also
-                    // the resync: events.rs:835-852 runs and the bit clears.
-                    state.display_stale = false;
-                    push_token(state, "forward-gpui-display-change");
-                    push_token(state, "gpui-sw-shownormal");
-                    state.gpui_show_calls = state.gpui_show_calls.saturating_add(1);
-                    state.visible = true;
-                    push_token(state, "visible=true");
+                    if forward_ok {
+                        // Cleared only when the caller has a live enumerated
+                        // monitor. The hook re-checks after DefSubclassProc.
+                        state.display_stale = false;
+                        push_token(state, "forward-gpui-display-change");
+                        push_token(state, "gpui-sw-shownormal");
+                        state.gpui_show_calls = state.gpui_show_calls.saturating_add(1);
+                        state.visible = true;
+                        push_token(state, "visible=true");
+                    } else {
+                        state.display_stale = true;
+                        push_token(state, "display-deferred-monitor");
+                    }
                 }
             }
         }
@@ -308,8 +479,9 @@ pub fn handle_lifecycle_message(state: &mut ResumeState, msg: u32, wparam: usize
 
 /// Messages for one simulated wake, in the order Windows delivers them.
 #[cfg(test)]
-pub fn simulated_wake_messages() -> [(u32, usize); 5] {
+pub fn simulated_wake_messages() -> [(u32, usize); 6] {
     [
+        (WM_POWERBROADCAST, PBT_APMSUSPEND),
         (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC),
         (WM_POWERBROADCAST, PBT_APMRESUMESUSPEND),
         (WM_DISPLAYCHANGE, 32),
@@ -478,6 +650,35 @@ pub fn remember_live_placement(hwnd: isize, tray_hidden: bool) {
     }
 }
 
+fn overlap_size(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> (i32, i32) {
+    let left = a.0.max(b.0);
+    let top = a.1.max(b.1);
+    let right = a.2.min(b.2);
+    let bottom = a.3.min(b.3);
+    if right <= left || bottom <= top {
+        (0, 0)
+    } else {
+        (right - left, bottom - top)
+    }
+}
+
+/// True when at least [`MIN_VISIBLE_ON_MONITOR_PX`] of `window` lies on
+/// `monitor` and the title-bar band intersects `work`.
+pub fn placement_is_on_screen(
+    window: (i32, i32, i32, i32),
+    monitor: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+) -> bool {
+    let (width, height) = overlap_size(window, monitor);
+    if width < MIN_VISIBLE_ON_MONITOR_PX || height < MIN_VISIBLE_ON_MONITOR_PX {
+        return false;
+    }
+    let band = MIN_VISIBLE_ON_MONITOR_PX.min(window.3.saturating_sub(window.1).max(1));
+    let title = (window.0, window.1, window.2, window.1.saturating_add(band));
+    let (title_w, title_h) = overlap_size(title, work);
+    title_w > 0 && title_h > 0
+}
+
 /// If a normal restored window lies on no live monitor, move it onto the
 /// nearest monitor's work area. Does not show the window.
 #[cfg(windows)]
@@ -488,7 +689,6 @@ pub fn move_onto_nearest_monitor_if_normal(hwnd_raw: isize) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-        MONITOR_DEFAULTTONULL,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
@@ -502,13 +702,7 @@ pub fn move_onto_nearest_monitor_if_normal(hwnd_raw: isize) {
         return;
     }
     let current = (rect.left, rect.top, rect.right, rect.bottom);
-    // SAFETY: `rect` is the window rectangle just read. DEFAULTTONULL returns
-    // an invalid monitor when that rectangle hits none.
-    if unsafe { !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_invalid() } {
-        return;
-    }
-    // SAFETY: same rectangle. DEFAULTTONEAREST always yields a monitor when
-    // any display is attached.
+    // SAFETY: DEFAULTTONEAREST yields a monitor when any display is attached.
     let nearest = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
     if nearest.is_invalid() {
         return;
@@ -517,12 +711,23 @@ pub fn move_onto_nearest_monitor_if_normal(hwnd_raw: isize) {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..MONITORINFO::default()
     };
-    // SAFETY: `info.cbSize` is set. GetMonitorInfoW fills `rcWork`.
+    // SAFETY: `info.cbSize` is set. GetMonitorInfoW fills `rcMonitor` and `rcWork`.
     if unsafe { !GetMonitorInfoW(nearest, &mut info).as_bool() } {
         return;
     }
+    let monitor_rect = info.rcMonitor;
     let work = info.rcWork;
-    let clamped = clamp_rect_to_work_area(current, (work.left, work.top, work.right, work.bottom));
+    let monitor = (
+        monitor_rect.left,
+        monitor_rect.top,
+        monitor_rect.right,
+        monitor_rect.bottom,
+    );
+    let work_rect = (work.left, work.top, work.right, work.bottom);
+    if placement_is_on_screen(current, monitor, work_rect) {
+        return;
+    }
+    let clamped = clamp_rect_to_work_area(current, work_rect);
     if clamped == current {
         return;
     }
@@ -563,7 +768,6 @@ pub fn clamp_normal_position_before_restore(hwnd_raw: isize) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-        MONITOR_DEFAULTTONULL,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowPlacement, SetWindowPlacement, WINDOWPLACEMENT,
@@ -592,11 +796,7 @@ pub fn clamp_normal_position_before_restore(hwnd_raw: isize) {
         right: screen.2,
         bottom: screen.3,
     };
-    // SAFETY: `screen_rect` is a local copy of the restored position.
-    if unsafe { !MonitorFromRect(&screen_rect, MONITOR_DEFAULTTONULL).is_invalid() } {
-        return;
-    }
-    // SAFETY: same local rectangle. DEFAULTTONEAREST picks a monitor when one exists.
+    // SAFETY: DEFAULTTONEAREST picks a monitor when one exists.
     let nearest = unsafe { MonitorFromRect(&screen_rect, MONITOR_DEFAULTTONEAREST) };
     if nearest.is_invalid() {
         return;
@@ -609,7 +809,20 @@ pub fn clamp_normal_position_before_restore(hwnd_raw: isize) {
     if unsafe { !GetMonitorInfoW(nearest, &mut info).as_bool() } {
         return;
     }
+    let monitor_rect = info.rcMonitor;
     let work = info.rcWork;
+    if placement_is_on_screen(
+        screen,
+        (
+            monitor_rect.left,
+            monitor_rect.top,
+            monitor_rect.right,
+            monitor_rect.bottom,
+        ),
+        (work.left, work.top, work.right, work.bottom),
+    ) {
+        return;
+    }
     let clamped = clamp_rect_to_work_area(screen, (work.left, work.top, work.right, work.bottom));
     place.rcNormalPosition = RECT {
         left: clamped.0.saturating_sub(origin.0),
@@ -646,15 +859,100 @@ fn primary_work_origin() -> (i32, i32) {
     (info.rcWork.left, info.rcWork.top)
 }
 
+/// `MonitorFromWindow` is non-null and that handle is in `EnumDisplayMonitors`.
+/// GPUI `WindowsDisplay::new_with_handle` (`display.rs:66-75`) unwraps both
+/// the monitor info and the position in that list.
+#[cfg(windows)]
+pub fn monitor_from_window_is_enumerated(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, MonitorFromWindow, HDC, HMONITOR, MONITOR_DEFAULTTONULL,
+    };
+
+    let hwnd = hwnd_from_raw(hwnd_raw);
+    // SAFETY: the HWND is the caller's window. DEFAULTTONULL does not invent one.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+    if monitor.is_invalid() {
+        return false;
+    }
+    struct Found {
+        target: *mut core::ffi::c_void,
+        hit: bool,
+    }
+    unsafe extern "system" fn each(
+        candidate: HMONITOR,
+        _dc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `data` is the `Found` we pass below and only for this call.
+        let found = unsafe { &mut *(data.0 as *mut Found) };
+        if candidate.0 == found.target {
+            found.hit = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut found = Found {
+        target: monitor.0,
+        hit: false,
+    };
+    // SAFETY: `each` only writes `found`, which lives until EnumDisplayMonitors returns.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(each),
+            LPARAM(&mut found as *mut Found as isize),
+        )
+    };
+    found.hit
+}
+
+#[cfg(windows)]
+fn enumerated_monitor_count() -> u32 {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+
+    unsafe extern "system" fn each(
+        _monitor: HMONITOR,
+        _dc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `data` is the `u32` counter for this enumeration only.
+        unsafe {
+            *(data.0 as *mut u32) = (*(data.0 as *mut u32)).saturating_add(1);
+        }
+        BOOL(1)
+    }
+    let mut count = 0u32;
+    // SAFETY: `each` only increments `count`, which lives until the call returns.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(each),
+            LPARAM(&mut count as *mut u32 as isize),
+        )
+    };
+    count
+}
+
 /// Forward one `WM_DISPLAYCHANGE` so GPUI runs `events.rs:835-852`.
-/// No-op unless [`display_resync_ready`].
+/// No-op unless [`display_resync_ready`] and the window's monitor is enumerated.
 #[cfg(windows)]
 pub fn replay_stale_display_if_normal(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
     let ready = display_resync_ready(&shared());
-    if !ready {
+    if !ready || !monitor_from_window_is_enumerated(hwnd_raw) {
         return;
     }
     use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -707,12 +1005,19 @@ fn take_shared_render_decision(app_hidden_to_tray: bool) -> RenderTrayDecision {
 }
 
 /// One production frame after the optional user show: rehide a tray window
-/// that became visible, sample placement outside the resume gap, then resync
-/// a stale display only when the window is already normal.
+/// that is actually visible, sample placement outside the resume gap, then
+/// resync a stale display only when the window is already normal.
 pub fn apply_wake_frame(hwnd: isize, tray_hidden: bool) -> RenderTrayDecision {
-    install_wake_hook(hwnd);
+    {
+        let mut state = shared();
+        expire_resume_gap(&mut state);
+    }
+    let _installed = install_wake_hook(hwnd);
     let decision = take_shared_render_decision(tray_hidden);
-    if decision == RenderTrayDecision::Rehide {
+    // Master's per-frame rehide. The subclass is not the only way a tray
+    // window gets shown: `SetWindowSubclass` can fail, and `ShowWindow` from
+    // outside the hook does not clear `hidden_to_tray`.
+    if tray_hidden && (decision == RenderTrayDecision::Rehide || window_is_visible(hwnd)) {
         crate::tray::reassert_tray_hide(hwnd);
     }
     remember_live_placement(hwnd, tray_hidden);
@@ -720,10 +1025,76 @@ pub fn apply_wake_frame(hwnd: isize, tray_hidden: bool) -> RenderTrayDecision {
     decision
 }
 
-/// A user show or hide ends the resume freeze so the action is recorded.
+fn window_is_visible(hwnd_raw: isize) -> bool {
+    #[cfg(windows)]
+    {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        // SAFETY: visibility query. It does not dispatch WM_DISPLAYCHANGE.
+        unsafe { IsWindowVisible(hwnd_from_raw(hwnd_raw)).as_bool() }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        false
+    }
+}
+
+/// A user show or hide ends the resume freeze so the action is recorded,
+/// and a later resume in this wake does not open the gap again.
 #[cfg(windows)]
 pub fn end_resume_gap() {
-    shared().resume_gap = false;
+    let mut state = shared();
+    close_resume_gap(&mut state, "user");
+}
+
+/// Test seam: `rcNormalPosition` after the pre-restore clamp and before
+/// `ShowWindow` / `DefSubclassProc(SC_RESTORE)`.
+#[cfg(all(test, windows))]
+static PLACEMENT_BEFORE_SHOW: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn note_placement_before_show(hwnd_raw: isize) {
+    #[cfg(all(test, windows))]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+        if hwnd_raw == 0 {
+            return;
+        }
+        let mut place = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..WINDOWPLACEMENT::default()
+        };
+        // SAFETY: `place.length` is set. The read is the test seam only.
+        if unsafe { GetWindowPlacement(hwnd_from_raw(hwnd_raw), &mut place) }.is_err() {
+            return;
+        }
+        let normal = place.rcNormalPosition;
+        *PLACEMENT_BEFORE_SHOW
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) =
+            Some((normal.left, normal.top, normal.right, normal.bottom));
+    }
+    #[cfg(not(all(test, windows)))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn placement_before_show() -> Option<(i32, i32, i32, i32)> {
+    *PLACEMENT_BEFORE_SHOW
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn clear_placement_before_show() {
+    *PLACEMENT_BEFORE_SHOW
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = None;
 }
 
 /// Subclass the main HWND so display-change reaches [`handle_lifecycle_message`]
@@ -741,24 +1112,64 @@ pub fn install_wake_hook(hwnd: isize) -> bool {
     }
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn reset_subclass_installs() {
+    wake_hook::SUBCLASS_INSTALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn subclass_installs() -> u32 {
+    wake_hook::SUBCLASS_INSTALLS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn force_subclass_failure(fail: bool) {
+    wake_hook::FORCE_SUBCLASS_FAIL.store(fail, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn installed_hwnd_for_test() -> isize {
+    wake_hook::INSTALLED_HWND.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn reset_sw_minimize_repairs() {
+    wake_hook::SW_MINIMIZE_REPAIRS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn sw_minimize_repairs() -> u32 {
+    wake_hook::SW_MINIMIZE_REPAIRS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[cfg(windows)]
 mod wake_hook {
     use super::{
-        gpui_display_change_action, handle_lifecycle_message, shared, GpuiDisplayChange,
-        WM_ACTIVATEAPP, WM_DISPLAYCHANGE, WM_GPUI_GPU_DEVICE_LOST, WM_NCDESTROY, WM_POWERBROADCAST,
-        WM_SIZE, WM_WINDOWPOSCHANGED,
+        expire_resume_gap, gpui_display_change_action, handle_lifecycle_message,
+        handle_lifecycle_message_ex, shared, GpuiDisplayChange, ResumeState, SC_COMMAND_MASK,
+        SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_ACTIVATEAPP, WM_DISPLAYCHANGE,
+        WM_GPUI_GPU_DEVICE_LOST, WM_NCDESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SIZE,
+        WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
     };
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, IsWindowVisible, IsZoomed, ShowWindow, SW_MINIMIZE,
+        IsIconic, IsWindowVisible, IsZoomed, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     };
 
-    /// Stable subclass id. A second `SetWindowSubclass` with this id fails,
-    /// which is how "installed once" is enforced.
+    /// Stable subclass id. A repeat `SetWindowSubclass` with this id succeeds
+    /// and replaces the procedure, so the HWND guard below is what keeps the
+    /// install at one call.
     const SUBCLASS_ID: usize = 0x5253_5443;
+
+    #[cfg(test)]
+    pub(super) static SUBCLASS_INSTALLS: AtomicU32 = AtomicU32::new(0);
+    #[cfg(test)]
+    pub(super) static FORCE_SUBCLASS_FAIL: AtomicBool = AtomicBool::new(false);
+    #[cfg(test)]
+    pub(super) static SW_MINIMIZE_REPAIRS: AtomicU32 = AtomicU32::new(0);
 
     /// HWND currently subclassed. Not a wndproc cache: it only skips a repeat
     /// install. Cleared from `WM_NCDESTROY`.
@@ -785,16 +1196,26 @@ mod wake_hook {
         if INSTALLED_HWND.load(Ordering::SeqCst) == hwnd_raw {
             return true;
         }
+        #[cfg(test)]
+        let forced = FORCE_SUBCLASS_FAIL.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let forced = false;
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         // SAFETY: `wake_subclass_proc` matches SUBCLASSPROC and outlives the
-        // window. The id is unique to this hook. Failure means this id is
-        // already attached, which we treat as installed.
-        let ok =
-            unsafe { SetWindowSubclass(hwnd, Some(wake_subclass_proc), SUBCLASS_ID, 0).as_bool() };
+        // window. A repeat call with this id would succeed and replace the
+        // procedure; the HWND check above is what skips that call. Failure
+        // leaves the atomic unset so the next frame tries again.
+        let ok = if forced {
+            false
+        } else {
+            #[cfg(test)]
+            SUBCLASS_INSTALLS.fetch_add(1, Ordering::SeqCst);
+            unsafe { SetWindowSubclass(hwnd, Some(wake_subclass_proc), SUBCLASS_ID, 0).as_bool() }
+        };
         if ok {
             INSTALLED_HWND.store(hwnd_raw, Ordering::SeqCst);
         }
-        ok || INSTALLED_HWND.load(Ordering::SeqCst) == hwnd_raw
+        ok
     }
 
     unsafe extern "system" fn wake_subclass_proc(
@@ -819,20 +1240,37 @@ mod wake_hook {
             || msg == WM_POWERBROADCAST
             || msg == WM_ACTIVATEAPP
             || msg == WM_GPUI_GPU_DEVICE_LOST
+            || msg == WM_SYSCOMMAND
+            || msg == WM_SETTINGCHANGE
         {
             let mut state = shared();
             handle_lifecycle_message(&mut state, msg, wp);
         }
-        if msg == WM_WINDOWPOSCHANGED {
-            note_window_pos(lparam);
+        if msg == WM_SYSCOMMAND && (wp & SC_COMMAND_MASK) == SC_RESTORE {
+            super::clamp_normal_position_before_restore(hwnd.0 as isize);
+            super::note_placement_before_show(hwnd.0 as isize);
+        }
+        if msg == WM_WINDOWPOSCHANGED && note_window_pos(lparam) {
+            log_event(hwnd, msg, wp, "none");
         }
         if msg == WM_DISPLAYCHANGE {
-            let (action, reminimize) = {
+            // Queried before the state lock. EnumDisplayMonitors must not run
+            // while that mutex is held.
+            let monitor_live = super::monitor_from_window_is_enumerated(hwnd.0 as isize);
+            let (action, repair, forward_ok) = {
                 let mut state = shared();
-                // Live placement wins outside the resume gap. Inside the gap
-                // the cache is the user's pre-sleep placement; Windows may
-                // already have minimized or restored the HWND.
-                if !state.resume_gap && !state.hidden_to_tray {
+                expire_resume_gap(&mut state);
+                let preserve =
+                    state.os_restored_iconic || state.os_cleared_zoom || state.os_minimized_normal;
+                let recorded_iconic = state.iconic;
+                let recorded_zoomed = state.zoomed;
+                let hidden = state.hidden_to_tray;
+                let os_restored = state.os_restored_iconic;
+                let os_zoom = state.os_cleared_zoom;
+                let os_min = state.os_minimized_normal;
+                // Live placement wins once the gap is closed, unless we still
+                // owe a repair for a change Windows made during the gap.
+                if !state.resume_gap && !hidden && !preserve {
                     // SAFETY: queries on the window we are subclassing. They
                     // do not dispatch WM_DISPLAYCHANGE.
                     let iconic = unsafe { IsIconic(hwnd).as_bool() };
@@ -842,51 +1280,176 @@ mod wake_hook {
                     state.zoomed = zoomed && !iconic;
                     state.visible = visible || iconic;
                 }
-                let action = gpui_display_change_action(&state);
-                // SAFETY: same window. Used only to see if Windows already
-                // undid a minimized placement during the resume gap.
-                let live_iconic = unsafe { IsIconic(hwnd).as_bool() };
-                let reminimize = action == GpuiDisplayChange::SkipShow
-                    && state.iconic
-                    && !state.hidden_to_tray
-                    && !live_iconic;
-                handle_lifecycle_message(&mut state, msg, wp);
-                (action, reminimize)
-            };
-            if action == GpuiDisplayChange::SkipShow {
-                if reminimize {
-                    // SAFETY: the user minimized before suspend and Windows
-                    // restored the HWND during the gap. SW_MINIMIZE puts that
-                    // placement back without GPUI's SW_SHOWNORMAL.
-                    let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+                let repair = if hidden {
+                    Repair::None
+                } else if os_restored && recorded_iconic {
+                    Repair::Minimize
+                } else if os_zoom && recorded_zoomed {
+                    Repair::Maximize
+                } else if os_min && !recorded_iconic && !recorded_zoomed {
+                    Repair::Restore
+                } else {
+                    Repair::None
+                };
+                if repair != Repair::None {
+                    state.os_restored_iconic = false;
+                    state.os_cleared_zoom = false;
+                    state.os_minimized_normal = false;
                 }
+                let action = gpui_display_change_action(&state);
+                let forward_ok =
+                    action == GpuiDisplayChange::Forward && repair == Repair::None && monitor_live;
+                handle_lifecycle_message_ex(&mut state, msg, wp, forward_ok);
+                (action, repair, forward_ok)
+            };
+            if repair != Repair::None {
+                // SAFETY: putting back the placement recorded before the gap.
+                // These ShowWindow calls do not forward WM_DISPLAYCHANGE.
+                let _ = unsafe {
+                    match repair {
+                        Repair::Minimize => {
+                            #[cfg(test)]
+                            SW_MINIMIZE_REPAIRS.fetch_add(1, Ordering::SeqCst);
+                            ShowWindow(hwnd, SW_MINIMIZE)
+                        }
+                        Repair::Maximize => ShowWindow(hwnd, SW_MAXIMIZE),
+                        Repair::Restore => ShowWindow(hwnd, SW_RESTORE),
+                        Repair::None => ShowWindow(hwnd, SW_RESTORE),
+                    }
+                };
+                log_event(hwnd, msg, wp, repair.action());
                 return LRESULT(0);
             }
-            // events.rs:843 runs in the next procedure. SW_SHOWNORMAL can
-            // leave the restored rect off the monitor GPUI just attached.
+            if action == GpuiDisplayChange::SkipShow || !forward_ok {
+                log_event(hwnd, msg, wp, "skip");
+                return LRESULT(0);
+            }
+            // events.rs:843 runs in the next procedure only when the monitor
+            // is in EnumDisplayMonitors. Otherwise new_with_handle panics.
             // SAFETY: DefSubclassProc is the required way to forward a
             // subclassed message. It does not call this procedure again.
             let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            if !super::monitor_from_window_is_enumerated(hwnd.0 as isize) {
+                shared().display_stale = true;
+            }
             super::move_onto_nearest_monitor_if_normal(hwnd.0 as isize);
+            log_event(hwnd, msg, wp, "forward");
             return result;
+        }
+        if msg == WM_SIZE
+            || msg == WM_POWERBROADCAST
+            || msg == WM_SYSCOMMAND
+            || msg == WM_SETTINGCHANGE
+            || msg == WM_ACTIVATEAPP
+            || msg == WM_GPUI_GPU_DEVICE_LOST
+        {
+            let action = if msg == WM_SYSCOMMAND && (wp & SC_COMMAND_MASK) == SC_RESTORE {
+                "clamp"
+            } else {
+                "none"
+            };
+            log_event(hwnd, msg, wp, action);
         }
         // SAFETY: every message we do not consume continues down the chain.
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
 
-    fn note_window_pos(lparam: LPARAM) {
-        if lparam.0 == 0 {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Repair {
+        None,
+        Minimize,
+        Maximize,
+        Restore,
+    }
+
+    impl Repair {
+        fn action(self) -> &'static str {
+            match self {
+                Self::None => "none",
+                Self::Minimize => "sw_minimize",
+                Self::Maximize => "sw_maximize",
+                Self::Restore => "sw_restore",
+            }
+        }
+    }
+
+    fn log_event(hwnd: HWND, msg: u32, wparam: usize, action: &'static str) {
+        if !crate::wake_diag::enabled() {
             return;
+        }
+        let (gap_open, gap_reason, recorded, rect) = {
+            let state = shared();
+            (
+                state.resume_gap,
+                state.gap_reason,
+                recorded_label(&state),
+                state.rect,
+            )
+        };
+        // SAFETY: queries for the diag row only. Diag is off in normal runs,
+        // so this block is not on the release path.
+        let (live_visible, live_iconic, live_zoomed) = unsafe {
+            (
+                u8::from(IsWindowVisible(hwnd).as_bool()),
+                u8::from(IsIconic(hwnd).as_bool()),
+                u8::from(IsZoomed(hwnd).as_bool()),
+            )
+        };
+        crate::wake_diag::record(&crate::wake_diag::WakeDiagRow {
+            t_ms: super::monotonic_ms(),
+            msg: msg_name(msg),
+            wparam,
+            gap_open,
+            gap_reason,
+            recorded,
+            live_visible,
+            live_iconic,
+            live_zoomed,
+            rect,
+            monitor_count: super::enumerated_monitor_count(),
+            action,
+        });
+    }
+
+    fn recorded_label(state: &ResumeState) -> &'static str {
+        if state.hidden_to_tray {
+            "hidden"
+        } else if state.iconic {
+            "min"
+        } else if state.zoomed {
+            "max"
+        } else {
+            "normal"
+        }
+    }
+
+    fn msg_name(msg: u32) -> &'static str {
+        match msg {
+            WM_DISPLAYCHANGE => "WM_DISPLAYCHANGE",
+            WM_POWERBROADCAST => "WM_POWERBROADCAST",
+            WM_SIZE => "WM_SIZE",
+            WM_SYSCOMMAND => "WM_SYSCOMMAND",
+            WM_SETTINGCHANGE => "WM_SETTINGCHANGE",
+            WM_ACTIVATEAPP => "WM_ACTIVATEAPP",
+            WM_GPUI_GPU_DEVICE_LOST => "WM_GPUI_GPU_DEVICE_LOST",
+            WM_WINDOWPOSCHANGED => "WM_WINDOWPOSCHANGED",
+            _ => "WM_OTHER",
+        }
+    }
+
+    fn note_window_pos(lparam: LPARAM) -> bool {
+        if lparam.0 == 0 {
+            return false;
         }
         let mut state = shared();
         if state.resume_gap || state.hidden_to_tray {
-            return;
+            return false;
         }
         // SAFETY: for WM_WINDOWPOSCHANGED, lparam is a pointer to WINDOWPOS
         // that stays valid for this call.
         let pos = unsafe { &*(lparam.0 as *const WindowPos) };
         if (pos.flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE) {
-            return;
+            return false;
         }
         state.rect = (
             pos.x,
@@ -894,6 +1457,7 @@ mod wake_hook {
             pos.x.saturating_add(pos.cx),
             pos.y.saturating_add(pos.cy),
         );
+        true
     }
 }
 
@@ -906,9 +1470,11 @@ mod tests {
             (
                 "display-change-first",
                 vec![
+                    (WM_POWERBROADCAST, PBT_APMSUSPEND),
                     (WM_DISPLAYCHANGE, 32),
                     (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC),
                     (WM_POWERBROADCAST, PBT_APMRESUMESUSPEND),
+                    (WM_POWERBROADCAST, PBT_APMRESUMECRITICAL),
                     (WM_GPUI_GPU_DEVICE_LOST, 0),
                     (WM_ACTIVATEAPP, 1),
                 ],
@@ -1409,6 +1975,128 @@ mod tests {
             .iter()
             .all(|token| token != "reassert_tray_hide"));
     }
+
+    struct ClockGuard;
+    impl Drop for ClockGuard {
+        fn drop(&mut self) {
+            set_test_monotonic_ms(None);
+        }
+    }
+
+    /// Display-change-first closes the gap for that wake. A later resume,
+    /// including `PBT_APMRESUMECRITICAL`, does not open it again. With no
+    /// display change the gap still ends at [`RESUME_GAP_TIMEOUT`].
+    #[test]
+    fn gap_closes_for_display_change_first_and_times_out_without_display_change() {
+        set_test_monotonic_ms(Some(0));
+        let _clock = ClockGuard;
+        let mut state = ResumeState::shown();
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        assert!(state.resume_gap, "suspend did not open the resume gap");
+        handle_lifecycle_message(&mut state, WM_DISPLAYCHANGE, 32);
+        assert!(!state.resume_gap, "gap closed before RESUME_GAP_TIMEOUT");
+        for wparam in [
+            PBT_APMRESUMEAUTOMATIC,
+            PBT_APMRESUMESUSPEND,
+            PBT_APMRESUMECRITICAL,
+        ] {
+            handle_lifecycle_message(&mut state, WM_POWERBROADCAST, wparam);
+            assert!(
+                !state.resume_gap,
+                "resume reopened a gap the display change closed"
+            );
+        }
+
+        set_test_monotonic_ms(Some(0));
+        let mut quiet = ResumeState::shown();
+        let before = (
+            quiet.iconic,
+            quiet.zoomed,
+            quiet.visible,
+            quiet.rect,
+            quiet.gpui_show_calls,
+        );
+        handle_lifecycle_message(&mut quiet, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        assert!(quiet.resume_gap, "suspend did not open the resume gap");
+        set_test_monotonic_ms(Some(RESUME_GAP_TIMEOUT_MS - 1));
+        handle_lifecycle_message(&mut quiet, WM_SETTINGCHANGE, 0);
+        assert!(quiet.resume_gap, "gap closed before RESUME_GAP_TIMEOUT");
+        assert_eq!(
+            (
+                quiet.iconic,
+                quiet.zoomed,
+                quiet.visible,
+                quiet.rect,
+                quiet.gpui_show_calls,
+            ),
+            before,
+            "WM_SETTINGCHANGE changed placement"
+        );
+        assert!(
+            quiet.trace.iter().any(|token| token == "WM_SETTINGCHANGE"),
+            "WM_SETTINGCHANGE was not recorded"
+        );
+        set_test_monotonic_ms(Some(RESUME_GAP_TIMEOUT_MS));
+        handle_lifecycle_message(&mut quiet, WM_ACTIVATEAPP, 1);
+        assert!(
+            !quiet.resume_gap,
+            "gap stayed open after RESUME_GAP_TIMEOUT with no display change"
+        );
+
+        set_test_monotonic_ms(Some(0));
+        let mut critical = ResumeState::shown();
+        handle_lifecycle_message(&mut critical, WM_POWERBROADCAST, PBT_APMRESUMECRITICAL);
+        assert!(
+            critical.resume_gap,
+            "PBT_APMRESUMECRITICAL did not open the resume gap"
+        );
+    }
+
+    #[test]
+    fn forward_keeps_display_stale_when_monitor_is_not_live() {
+        let mut state = ResumeState::shown();
+        state.display_stale = true;
+        handle_lifecycle_message_ex(&mut state, WM_DISPLAYCHANGE, 32, false);
+        assert!(
+            state.display_stale,
+            "forward cleared display_stale before a live monitor was confirmed"
+        );
+        assert_eq!(state.gpui_show_calls, 0);
+        assert!(state
+            .trace
+            .iter()
+            .all(|token| token != "gpui-sw-shownormal"));
+    }
+
+    #[test]
+    fn sliver_or_missing_title_bar_is_off_screen() {
+        let monitor = (0, 0, 1920, 1080);
+        let work = (0, 40, 1920, 1040);
+        assert!(placement_is_on_screen((100, 100, 500, 400), monitor, work));
+        assert!(
+            !placement_is_on_screen((1900, 100, 2300, 400), monitor, work),
+            "20px sliver counted as on screen"
+        );
+        assert!(
+            !placement_is_on_screen((100, -40, 500, 400), monitor, work),
+            "title bar above the work area counted as on screen"
+        );
+    }
+
+    #[test]
+    fn user_command_closes_the_gap_for_the_rest_of_the_wake() {
+        set_test_monotonic_ms(Some(0));
+        let _clock = ClockGuard;
+        let mut state = ResumeState::shown();
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        handle_lifecycle_message(&mut state, WM_SYSCOMMAND, SC_MINIMIZE);
+        assert!(!state.resume_gap, "user minimize left the resume gap open");
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        assert!(
+            !state.resume_gap,
+            "resume reopened a gap a user command closed"
+        );
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -1429,8 +2117,8 @@ mod hwnd_wake {
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowPlacement, GetWindowRect,
         IsIconic, IsWindowVisible, IsZoomed, RegisterClassW, SendMessageW, SetWindowPlacement,
         SetWindowPos, ShowWindow, UnregisterClassW, CS_HREDRAW, CS_VREDRAW, SWP_NOACTIVATE,
-        SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWNORMAL, WINDOWPLACEMENT, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW,
+        SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
+        WINDOWPLACEMENT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     static GPUI_SHOWS: AtomicU32 = AtomicU32::new(0);
@@ -1531,6 +2219,9 @@ mod hwnd_wake {
     }
 
     fn prepare(hwnd: HWND, tray_hidden: bool) {
+        // Resets trace and the tray flag. A multi-step scenario must call this
+        // once at the start: a later call would wipe the placement the next
+        // message is judging.
         GPUI_SHOWS.store(0, Ordering::SeqCst);
         {
             let mut state = super::shared();
@@ -2068,6 +2759,7 @@ mod hwnd_wake {
             let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
         }
         prepare(probe.hwnd, false);
+        clear_placement_before_show();
         let parked = RECT {
             left: -12000,
             top: -8000,
@@ -2101,6 +2793,12 @@ mod hwnd_wake {
         assert_ne!(
             shown.rect.0, parked.left,
             "restore kept the off-monitor left edge"
+        );
+        let before_show =
+            placement_before_show().expect("placement was not sampled before ShowWindow");
+        assert_ne!(
+            before_show.0, parked.left,
+            "pre-restore rcNormalPosition kept the off-monitor left edge"
         );
     }
 
@@ -2159,6 +2857,249 @@ mod hwnd_wake {
         assert_eq!(
             shows, 1,
             "forwarded display change did not reach GPUI once; gpui_shows={shows} calls={calls}"
+        );
+    }
+
+    #[test]
+    fn hwnd_user_restore_after_display_change_first_is_not_reminimized() {
+        let _guard = test_lock();
+        let probe = create_probe();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+        }
+        prepare(probe.hwnd, false);
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_MINIMIZE);
+        }
+        assert!(snap(probe.hwnd).iconic, "probe did not minimize");
+        let wake = [
+            (WM_POWERBROADCAST, PBT_APMSUSPEND),
+            (WM_DISPLAYCHANGE, 32),
+            (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC),
+            (WM_POWERBROADCAST, PBT_APMRESUMESUSPEND),
+            (WM_POWERBROADCAST, PBT_APMRESUMECRITICAL),
+        ];
+        send_without_resample(probe.hwnd, &wake);
+        reset_sw_minimize_repairs();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_RESTORE);
+        }
+        send_without_resample(probe.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        let after = snap(probe.hwnd);
+        let repairs = sw_minimize_repairs();
+        assert!(
+            !after.iconic,
+            "user restore was re-minimized; sw_minimize={repairs}"
+        );
+        assert_eq!(
+            repairs, 0,
+            "user restore was re-minimized; sw_minimize={repairs}"
+        );
+    }
+
+    #[test]
+    fn hwnd_user_minimize_after_wake_stays_iconic() {
+        let _guard = test_lock();
+        let probe = create_probe();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+        }
+        prepare(probe.hwnd, false);
+        let wake = [
+            (WM_POWERBROADCAST, PBT_APMSUSPEND),
+            (WM_DISPLAYCHANGE, 32),
+            (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC),
+            (WM_POWERBROADCAST, PBT_APMRESUMESUSPEND),
+        ];
+        send_without_resample(probe.hwnd, &wake);
+        GPUI_SHOWS.store(0, Ordering::SeqCst);
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_MINIMIZE);
+        }
+        assert!(snap(probe.hwnd).iconic, "user minimize did not stick");
+        send_without_resample(probe.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        let shows = GPUI_SHOWS.load(Ordering::SeqCst);
+        assert!(
+            snap(probe.hwnd).iconic,
+            "user minimize after wake was restored; gpui_shows={shows}"
+        );
+        assert_eq!(
+            shows, 0,
+            "user minimize after wake was restored; gpui_shows={shows}"
+        );
+    }
+
+    #[test]
+    fn hwnd_os_clear_zoom_during_gap_is_maximized_again() {
+        let _guard = test_lock();
+        let probe = create_probe();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_MAXIMIZE);
+        }
+        prepare(probe.hwnd, false);
+        assert!(snap(probe.hwnd).zoomed, "probe did not maximize");
+        send_without_resample(probe.hwnd, &[(WM_POWERBROADCAST, PBT_APMSUSPEND)]);
+        assert!(super::shared().resume_gap, "suspend did not open the gap");
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+        }
+        assert!(
+            !snap(probe.hwnd).zoomed,
+            "zoom was not cleared under the hook"
+        );
+        send_without_resample(probe.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        assert!(snap(probe.hwnd).zoomed, "wake left the window unzoomed");
+    }
+
+    #[test]
+    fn hwnd_taskbar_restore_clamps_off_monitor_normal_position() {
+        let _guard = test_lock();
+        let probe = create_probe();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+        }
+        prepare(probe.hwnd, false);
+        clear_placement_before_show();
+        let parked = RECT {
+            left: -12000,
+            top: -8000,
+            right: -11600,
+            bottom: -7800,
+        };
+        unsafe {
+            let mut place = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..WINDOWPLACEMENT::default()
+            };
+            GetWindowPlacement(probe.hwnd, &mut place).expect("GetWindowPlacement");
+            place.rcNormalPosition = parked;
+            SetWindowPlacement(probe.hwnd, &place).expect("SetWindowPlacement");
+            let _ = ShowWindow(probe.hwnd, SW_MINIMIZE);
+            let _ = SendMessageW(
+                probe.hwnd,
+                WM_SYSCOMMAND,
+                Some(WPARAM(SC_RESTORE)),
+                Some(LPARAM(0)),
+            );
+        }
+        let before_show =
+            placement_before_show().expect("placement was not sampled before ShowWindow");
+        assert_ne!(
+            before_show.0, parked.left,
+            "taskbar restore kept the off-monitor left edge"
+        );
+        let shown = snap(probe.hwnd);
+        assert!(shown.visible, "taskbar restore left the window hidden");
+        assert!(!shown.iconic, "taskbar restore left the window minimized");
+        assert!(
+            rect_inside_work_area(probe.hwnd),
+            "taskbar restore kept the off-monitor left edge; rect={:?}",
+            shown.rect
+        );
+    }
+
+    #[test]
+    fn hwnd_subclass_installs_once() {
+        let _guard = test_lock();
+        let probe = create_probe();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+        }
+        reset_subclass_installs();
+        prepare(probe.hwnd, false);
+        for _ in 0..8 {
+            let _ = apply_wake_frame(probe.hwnd.0 as isize, false);
+        }
+        assert_eq!(
+            subclass_installs(),
+            1,
+            "SetWindowSubclass ran more than once across frames"
+        );
+    }
+
+    #[test]
+    fn hwnd_live_iconic_wins_after_gap_timeout() {
+        let _guard = test_lock();
+        set_test_monotonic_ms(Some(0));
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_test_monotonic_ms(None);
+            }
+        }
+        let _clock = Guard;
+        let probe = create_probe();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+        }
+        prepare(probe.hwnd, false);
+        send_without_resample(probe.hwnd, &[(WM_POWERBROADCAST, PBT_APMSUSPEND)]);
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_MINIMIZE);
+        }
+        assert!(snap(probe.hwnd).iconic, "probe did not minimize");
+        {
+            let mut state = super::shared();
+            state.iconic = false;
+            state.zoomed = false;
+            state.visible = true;
+            state.hidden_to_tray = false;
+            state.os_restored_iconic = false;
+            state.os_cleared_zoom = false;
+            state.os_minimized_normal = false;
+            state.resume_gap = true;
+            state.gap_opened_ms = 0;
+            state.wake_cycle = 1;
+            state.gap_closed_cycle = 0;
+        }
+        set_test_monotonic_ms(Some(RESUME_GAP_TIMEOUT_MS));
+        GPUI_SHOWS.store(0, Ordering::SeqCst);
+        send_without_resample(probe.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        let shows = GPUI_SHOWS.load(Ordering::SeqCst);
+        assert!(
+            snap(probe.hwnd).iconic,
+            "live check did not keep the window iconic after the gap timed out; gpui_shows={shows}"
+        );
+        assert_eq!(
+            shows, 0,
+            "stale normal cache forwarded a minimized window after the gap timed out; gpui_shows={shows}"
+        );
+    }
+
+    #[test]
+    fn hwnd_failed_subclass_still_rehides_tray_window() {
+        let _guard = test_lock();
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                force_subclass_failure(false);
+            }
+        }
+        let _fail = Guard;
+        let probe = create_probe();
+        force_subclass_failure(true);
+        let raw = probe.hwnd.0 as isize;
+        assert!(
+            !install_wake_hook(raw),
+            "forced subclass failure was reported as installed"
+        );
+        assert_ne!(
+            installed_hwnd_for_test(),
+            raw,
+            "failed SetWindowSubclass was stored as installed"
+        );
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+        }
+        assert!(snap(probe.hwnd).visible, "probe did not show");
+        {
+            let mut state = super::shared();
+            *state = ResumeState::tray_hidden();
+        }
+        let _ = apply_wake_frame(raw, true);
+        assert!(
+            !snap(probe.hwnd).visible,
+            "failed subclass left a tray-hidden window visible"
         );
     }
 }

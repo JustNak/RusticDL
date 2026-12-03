@@ -756,6 +756,7 @@ fn show_hwnd(hwnd_raw: isize, show: bool) {
         let iconic = unsafe { IsIconic(hwnd).as_bool() };
         if iconic {
             crate::resume_window::clamp_normal_position_before_restore(hwnd_raw);
+            crate::resume_window::note_placement_before_show(hwnd_raw);
         }
         unsafe {
             if iconic {

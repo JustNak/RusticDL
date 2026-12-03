@@ -1,13 +1,101 @@
-# Launch the release rusticdl.exe once per placement, broadcast a wake, and
-# sample the real HWND for 2 seconds. CSVs start with `# sha=<HEAD>`.
+# Smoke test of the release rusticdl.exe. This runner has no real monitor
+# removal, so a connected monitor means GPUI returns before SW_SHOWNORMAL.
+# A pass here does not prove the display-change skip. The HWND test whose
+# previous procedure always calls SW_SHOWNORMAL is the lock for that.
+#
+# CSVs start with `# sha=<HEAD>`. The sampler thread is running before the
+# wake messages are sent, so a show that exists only during SendMessageTimeout
+# is still recorded.
 param(
-    [Parameter(Mandatory = $true)][string]$Exe,
-    [Parameter(Mandatory = $true)][string]$OutDir,
-    [Parameter(Mandatory = $true)][string]$Sha
+    [switch]$SelfTest,
+    [string]$Exe,
+    [string]$OutDir,
+    [string]$Sha
 )
 
 $ErrorActionPreference = "Stop"
 $utf8 = New-Object System.Text.UTF8Encoding $false
+
+function Test-WakeCsv([string]$Path, [string]$ExpectedSha) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "missing file: $Path"
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -eq 0) {
+        throw "empty file: $Path"
+    }
+    $text = [System.IO.File]::ReadAllText($Path)
+    $lines = @($text -split "`r?`n" | Where-Object { $_ -ne "" })
+    if ($lines.Count -eq 0) {
+        throw "empty file: $Path"
+    }
+    $expected = "# sha=$ExpectedSha"
+    if ($lines[0] -ne $expected) {
+        throw "wrong or missing sha line: $($lines[0])"
+    }
+    $header = $lines | Where-Object { $_ -like "t_ms,*" } | Select-Object -First 1
+    if (-not $header) {
+        throw "missing t_ms header: $Path"
+    }
+    $data = @($lines | Where-Object { $_ -notlike "#*" -and $_ -notlike "t_ms,*" })
+    if ($data.Count -eq 0) {
+        throw "header-only file: $Path"
+    }
+    foreach ($row in $data) {
+        $cols = $row.Split(",")
+        if ($cols.Count -lt 8) {
+            throw "missing state row: $row"
+        }
+    }
+}
+
+if ($SelfTest) {
+    $dir = Join-Path $env:TEMP "pr198-csv-selftest"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $expect = "abc123"
+    $header = "t_ms,phase,visible,iconic,zoomed,left,top,right,bottom"
+    $good = Join-Path $dir "good.csv"
+    $empty = Join-Path $dir "empty.csv"
+    $headerOnly = Join-Path $dir "header-only.csv"
+    $badSha = Join-Path $dir "bad-sha.csv"
+    $short = Join-Path $dir "short.csv"
+    [System.IO.File]::WriteAllText($good, "# sha=$expect`r`n$header`r`n0,wake,1,0,0,0,0,10,10`r`n", $utf8)
+    [System.IO.File]::WriteAllBytes($empty, [byte[]]@())
+    [System.IO.File]::WriteAllText($headerOnly, "# sha=$expect`r`n$header`r`n", $utf8)
+    [System.IO.File]::WriteAllText($badSha, "# sha=nope`r`n$header`r`n0,wake,1,0,0,0,0,10,10`r`n", $utf8)
+    [System.IO.File]::WriteAllText($short, "# sha=$expect`r`n$header`r`n1,wake,1`r`n", $utf8)
+    try {
+        Test-WakeCsv $good $expect
+        Write-Host "SELFTEST good file passed"
+    } catch {
+        Write-Host "SELFTEST good file was rejected: $($_.Exception.Message)"
+        exit 1
+    }
+    $failed = 0
+    foreach ($case in @(
+            @{ Name = "empty"; Path = $empty },
+            @{ Name = "header-only"; Path = $headerOnly },
+            @{ Name = "wrong-sha"; Path = $badSha },
+            @{ Name = "missing-state-row"; Path = $short }
+        )) {
+        try {
+            Test-WakeCsv $case.Path $expect
+            Write-Host "SELFTEST unexpected pass $($case.Name)"
+        } catch {
+            $failed++
+            Write-Host "SELFTEST fail-as-required $($case.Name): $($_.Exception.Message)"
+        }
+    }
+    if ($failed -ne 4) {
+        Write-Host "SELFTEST expected 4 rejected files, got $failed"
+        exit 1
+    }
+    exit 0
+}
+
+if ([string]::IsNullOrWhiteSpace($Exe) -or [string]::IsNullOrWhiteSpace($OutDir) -or [string]::IsNullOrWhiteSpace($Sha)) {
+    throw "Exe, OutDir, and Sha are required unless -SelfTest is set"
+}
 
 if (-not (Test-Path -LiteralPath $Exe)) {
     throw "release binary not found: $Exe"
@@ -16,12 +104,19 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 Add-Type -TypeDefinition @"
 using System;
+using System.Collections;
+using System.Diagnostics;
 using System.Text;
+using System.Threading;
 using System.Runtime.InteropServices;
 public static class WakeEvidence {
     public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
+    public class SampleGate {
+        public volatile bool Stop;
+        public string Phase = "wake";
+    }
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
     [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
@@ -32,6 +127,26 @@ public static class WakeEvidence {
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+    public static string Sample(IntPtr hWnd, long t, string phase) {
+        RECT r;
+        GetWindowRect(hWnd, out r);
+        int visible = IsWindowVisible(hWnd) ? 1 : 0;
+        int iconic = IsIconic(hWnd) ? 1 : 0;
+        int zoomed = IsZoomed(hWnd) ? 1 : 0;
+        return t + "," + phase + "," + visible + "," + iconic + "," + zoomed + "," + r.Left + "," + r.Top + "," + r.Right + "," + r.Bottom;
+    }
+    public static Thread StartSampler(IntPtr hwnd, SampleGate gate, IList rows) {
+        var thread = new Thread(() => {
+            var clock = Stopwatch.StartNew();
+            while (!gate.Stop) {
+                rows.Add(Sample(hwnd, clock.ElapsedMilliseconds, gate.Phase ?? "wake"));
+                Thread.Sleep(16);
+            }
+        });
+        thread.IsBackground = true;
+        thread.Start();
+        return thread;
+    }
     public static IntPtr FindMain(uint pid) {
         IntPtr best = IntPtr.Zero;
         int bestArea = -1;
@@ -59,9 +174,13 @@ public static class WakeEvidence {
 $WM_CLOSE = 0x0010
 $WM_POWER = 0x0218
 $WM_DISPLAY = 0x007E
+$PBT_SUSPEND = [IntPtr]0x0004
+$PBT_CRITICAL = [IntPtr]0x0006
+$PBT_RESUMESUSPEND = [IntPtr]0x0007
 $PBT_AUTO = [IntPtr]0x0012
-$PBT_SUSPEND = [IntPtr]0x0007
 $SMTO_ABORTIFHUNG = 2
+$SW_MINIMIZE = 6
+$SW_RESTORE = 9
 
 function Stop-App($proc) {
     if ($null -eq $proc) { return }
@@ -79,32 +198,46 @@ function Write-Evidence($path, $lines) {
     [System.IO.File]::WriteAllText($path, $text, $utf8)
 }
 
-function Get-Sample($hwnd) {
-    $visible = [WakeEvidence]::IsWindowVisible($hwnd)
-    $iconic = [WakeEvidence]::IsIconic($hwnd)
-    $zoomed = [WakeEvidence]::IsZoomed($hwnd)
-    $rect = New-Object WakeEvidence+RECT
-    [void][WakeEvidence]::GetWindowRect($hwnd, [ref]$rect)
-    return [pscustomobject]@{
-        Visible = [int]$visible
-        Iconic  = [int]$iconic
-        Zoomed  = [int]$zoomed
-        Left    = $rect.Left
-        Top     = $rect.Top
-        Right   = $rect.Right
-        Bottom  = $rect.Bottom
-    }
-}
-
-function Format-Sample($t, $s) {
-    "{0},{1},{2},{3},{4},{5},{6},{7}" -f $t, $s.Visible, $s.Iconic, $s.Zoomed, $s.Left, $s.Top, $s.Right, $s.Bottom
-}
-
-function Send-Wake($hwnd) {
+function Send-Power($hwnd, $code) {
     $result = [IntPtr]::Zero
-    [void][WakeEvidence]::SendMessageTimeout($hwnd, $WM_POWER, $PBT_AUTO, [IntPtr]::Zero, $SMTO_ABORTIFHUNG, 5000, [ref]$result)
-    [void][WakeEvidence]::SendMessageTimeout($hwnd, $WM_POWER, $PBT_SUSPEND, [IntPtr]::Zero, $SMTO_ABORTIFHUNG, 5000, [ref]$result)
+    [void][WakeEvidence]::SendMessageTimeout($hwnd, $WM_POWER, $code, [IntPtr]::Zero, $SMTO_ABORTIFHUNG, 5000, [ref]$result)
+}
+
+function Send-Display($hwnd) {
+    $result = [IntPtr]::Zero
     [void][WakeEvidence]::SendMessageTimeout($hwnd, $WM_DISPLAY, [IntPtr]32, [IntPtr]::Zero, $SMTO_ABORTIFHUNG, 5000, [ref]$result)
+}
+
+function Send-DisplayChangeFirst($hwnd) {
+    Send-Power $hwnd $PBT_SUSPEND
+    Send-Display $hwnd
+    Send-Power $hwnd $PBT_AUTO
+    Send-Power $hwnd $PBT_RESUMESUSPEND
+    Send-Power $hwnd $PBT_CRITICAL
+}
+
+function Send-ClassicWake($hwnd) {
+    Send-Power $hwnd $PBT_SUSPEND
+    Send-Power $hwnd $PBT_AUTO
+    Send-Power $hwnd $PBT_RESUMESUSPEND
+    Send-Power $hwnd $PBT_CRITICAL
+    Send-Display $hwnd
+}
+
+function Convert-Row($line) {
+    $parts = $line.Split(",")
+    if ($parts.Count -lt 9) { return $null }
+    [pscustomobject]@{
+        T       = [int64]$parts[0]
+        Phase   = $parts[1]
+        Visible = [int]$parts[2]
+        Iconic  = [int]$parts[3]
+        Zoomed  = [int]$parts[4]
+        Left    = [int]$parts[5]
+        Top     = [int]$parts[6]
+        Right   = [int]$parts[7]
+        Bottom  = [int]$parts[8]
+    }
 }
 
 $savedAppData = $env:APPDATA
@@ -116,9 +249,11 @@ foreach ($state in @("tray-hidden", "open", "minimized", "maximized")) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $csv = Join-Path $OutDir "$state.csv"
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add("t_ms,visible,iconic,zoomed,left,top,right,bottom")
+    $lines.Add("t_ms,phase,visible,iconic,zoomed,left,top,right,bottom")
     $proc = $null
     $note = ""
+    $gate = $null
+    $thread = $null
     try {
         $env:APPDATA = Join-Path $dir "appdata"
         $env:LOCALAPPDATA = Join-Path $dir "localappdata"
@@ -158,7 +293,7 @@ foreach ($state in @("tray-hidden", "open", "minimized", "maximized")) {
                 throw $note
             }
         } elseif ($state -eq "minimized") {
-            [void][WakeEvidence]::ShowWindow($hwnd, 6) # SW_MINIMIZE from the open window
+            [void][WakeEvidence]::ShowWindow($hwnd, $SW_MINIMIZE)
             $until = (Get-Date).AddSeconds(3)
             while ((Get-Date) -lt $until -and -not [WakeEvidence]::IsIconic($hwnd)) {
                 Start-Sleep -Milliseconds 50
@@ -168,7 +303,7 @@ foreach ($state in @("tray-hidden", "open", "minimized", "maximized")) {
                 throw $note
             }
         } elseif ($state -eq "maximized") {
-            [void][WakeEvidence]::ShowWindow($hwnd, 3) # SW_MAXIMIZE
+            [void][WakeEvidence]::ShowWindow($hwnd, 3)
             $until = (Get-Date).AddSeconds(3)
             while ((Get-Date) -lt $until -and -not [WakeEvidence]::IsZoomed($hwnd)) {
                 Start-Sleep -Milliseconds 50
@@ -180,36 +315,76 @@ foreach ($state in @("tray-hidden", "open", "minimized", "maximized")) {
         }
 
         Start-Sleep -Milliseconds 200
-        $baseline = Get-Sample $hwnd
-        $lines.Add((Format-Sample (-1) $baseline))
-        Send-Wake $hwnd
-        $clock = [Diagnostics.Stopwatch]::StartNew()
-        while ($clock.ElapsedMilliseconds -lt 2000) {
-            if ($proc.HasExited) {
-                $note = "process exited during sampling; exit=$($proc.ExitCode)"
-                throw $note
-            }
-            if (-not [WakeEvidence]::IsWindow($hwnd)) {
-                $note = "main HWND was destroyed during sampling"
-                throw $note
-            }
-            $sample = Get-Sample $hwnd
-            $lines.Add((Format-Sample $clock.ElapsedMilliseconds $sample))
+        $baselineLine = [WakeEvidence]::Sample($hwnd, -1, "baseline")
+        $lines.Add($baselineLine)
+        $baseline = Convert-Row $baselineLine
+        $rows = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+        $gate = New-Object WakeEvidence+SampleGate
+        $gate.Phase = "wake"
+        $thread = [WakeEvidence]::StartSampler($hwnd, $gate, $rows)
+        $samplerReady = (Get-Date).AddMilliseconds(500)
+        while ($rows.Count -eq 0 -and (Get-Date) -lt $samplerReady) {
+            Start-Sleep -Milliseconds 5
+        }
+        if ($rows.Count -eq 0) {
+            $note = "sampler did not start before Send-Wake"
+            throw $note
+        }
+        Send-DisplayChangeFirst $hwnd
+        Send-ClassicWake $hwnd
+        Start-Sleep -Milliseconds 300
+        $gate.Phase = "user"
+        [void][WakeEvidence]::ShowWindow($hwnd, $SW_MINIMIZE)
+        Start-Sleep -Milliseconds 250
+        [void][WakeEvidence]::ShowWindow($hwnd, $SW_RESTORE)
+        Start-Sleep -Milliseconds 250
+        Send-Display $hwnd
+        $gate.Phase = "settled"
+        Start-Sleep -Milliseconds 1500
+        $gate.Stop = $true
+        [void]$thread.Join(3000)
+        foreach ($row in @($rows)) {
+            $lines.Add([string]$row)
+        }
+        $parsed = @($rows | ForEach-Object { Convert-Row ([string]$_) } | Where-Object { $_ -ne $null })
+        $wakeRows = @($parsed | Where-Object { $_.Phase -eq "wake" })
+        $settledRows = @($parsed | Where-Object { $_.Phase -eq "settled" })
+        if ($wakeRows.Count -eq 0) {
+            $note = "no wake-phase samples"
+            throw $note
+        }
+        if ($settledRows.Count -eq 0) {
+            $note = "no settled samples after the user restore"
+            throw $note
+        }
+        foreach ($sample in $wakeRows) {
             if ($state -eq "tray-hidden") {
                 if ($sample.Visible -ne 0) {
-                    $note = "tray-hidden window became visible at t=$($clock.ElapsedMilliseconds)"
+                    $note = "tray-hidden window became visible during wake at t=$($sample.T)"
                     throw $note
                 }
             } else {
                 $same = $sample.Visible -eq $baseline.Visible -and $sample.Iconic -eq $baseline.Iconic -and $sample.Zoomed -eq $baseline.Zoomed -and $sample.Left -eq $baseline.Left -and $sample.Top -eq $baseline.Top -and $sample.Right -eq $baseline.Right -and $sample.Bottom -eq $baseline.Bottom
                 if (-not $same) {
-                    $note = "state changed at t=$($clock.ElapsedMilliseconds); baseline visible=$($baseline.Visible) iconic=$($baseline.Iconic) zoomed=$($baseline.Zoomed) rect=$($baseline.Left),$($baseline.Top),$($baseline.Right),$($baseline.Bottom); now visible=$($sample.Visible) iconic=$($sample.Iconic) zoomed=$($sample.Zoomed) rect=$($sample.Left),$($sample.Top),$($sample.Right),$($sample.Bottom)"
+                    $note = "wake changed state at t=$($sample.T); baseline visible=$($baseline.Visible) iconic=$($baseline.Iconic) zoomed=$($baseline.Zoomed) rect=$($baseline.Left),$($baseline.Top),$($baseline.Right),$($baseline.Bottom); now visible=$($sample.Visible) iconic=$($sample.Iconic) zoomed=$($sample.Zoomed) rect=$($sample.Left),$($sample.Top),$($sample.Right),$($sample.Bottom)"
                     throw $note
                 }
             }
-            Start-Sleep -Milliseconds 16
+        }
+        $end = $settledRows[-1]
+        if ($state -eq "tray-hidden") {
+            if ($end.Visible -ne 0) {
+                $note = "tray-hidden window was still visible after the user restore; visible=$($end.Visible) iconic=$($end.Iconic)"
+                throw $note
+            }
+        } else {
+            if ($end.Visible -eq 0 -or $end.Iconic -ne 0 -or $end.Zoomed -ne 0) {
+                $note = "state did not follow the user restore; visible=$($end.Visible) iconic=$($end.Iconic) zoomed=$($end.Zoomed)"
+                throw $note
+            }
         }
         Write-Evidence $csv $lines
+        Test-WakeCsv $csv $Sha
         Write-Host "PASS $state samples=$($lines.Count - 1)"
     } catch {
         $failures += "${state}: $($_.Exception.Message)"
@@ -218,6 +393,8 @@ foreach ($state in @("tray-hidden", "open", "minimized", "maximized")) {
         Write-Evidence $csv $lines
         Write-Host "FAIL $state $note"
     } finally {
+        if ($null -ne $gate) { $gate.Stop = $true }
+        if ($null -ne $thread) { [void]$thread.Join(1000) }
         Stop-App $proc
         Start-Sleep -Milliseconds 400
     }
@@ -225,6 +402,17 @@ foreach ($state in @("tray-hidden", "open", "minimized", "maximized")) {
 
 $env:APPDATA = $savedAppData
 $env:LOCALAPPDATA = $savedLocal
+
+foreach ($state in @("tray-hidden", "open", "minimized", "maximized")) {
+    $csv = Join-Path $OutDir "$state.csv"
+    if (Test-Path -LiteralPath $csv) {
+        try {
+            Test-WakeCsv $csv $Sha
+        } catch {
+            $failures += "${state} csv: $($_.Exception.Message)"
+        }
+    }
+}
 
 if ($failures.Count -gt 0) {
     Write-Host ($failures -join "`n")

@@ -22,6 +22,7 @@ mod single_instance;
 mod startup;
 mod tray;
 mod updater;
+mod wake_diag;
 mod window_icon;
 mod window_placement;
 
@@ -44,6 +45,7 @@ use window_icon::apply_app_icon;
 use window_placement::center_window;
 
 fn main() {
+    wake_diag::init();
     set_app_user_model_id();
 
     // Second launch: activate the existing window and exit (no duplicate UI).
