@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -26,6 +27,10 @@ pub struct ProgressTick {
     /// Commit generation this sample was sent under. Older than the latest
     /// byte-count commit means the sample must not overwrite that commit.
     pub observed_epoch: u64,
+    /// The sender loaded `observed_epoch` before reading the byte counter.
+    /// A later stamp must not replace it: that would label a stale count
+    /// with the generation the commit just published.
+    pub epoch_sampled: bool,
 }
 
 impl ProgressTick {
@@ -63,8 +68,22 @@ impl ProgressTick {
             reconnect_count: later.reconnect_count.or(self.reconnect_count),
             segment_written: later.segment_written.or(self.segment_written),
             observed_epoch: self.observed_epoch,
+            epoch_sampled: self.epoch_sampled || later.epoch_sampled,
         }
     }
+}
+
+/// Fill in the commit generation for a tick that did not sample one.
+///
+/// A tick that already loaded the epoch before its byte counter keeps that
+/// generation. Reloading here would run after a concurrent commit and stamp
+/// the new epoch onto the old count.
+pub fn stamp_unsampled_epoch(tick: &mut ProgressTick, epoch: &AtomicU64) {
+    if tick.epoch_sampled {
+        return;
+    }
+    tick.observed_epoch = epoch.load(Ordering::Acquire);
+    tick.epoch_sampled = true;
 }
 
 /// Drop byte, percent, and rate fields sampled before `current_epoch`.
@@ -361,6 +380,33 @@ mod tests {
         assert_eq!(merged.progress, Some(50.0));
         assert_eq!(merged.state_hint, Some(ProgressHint::Downloading));
         assert_eq!(merged.segment_written.as_deref(), Some(&[9, 8][..]));
+    }
+
+    #[test]
+    fn stamp_keeps_an_epoch_sampled_before_the_byte_read() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let epoch = AtomicU64::new(3);
+        let sampled = epoch.load(Ordering::Acquire);
+        epoch.fetch_add(1, Ordering::Release);
+        let mut early = ProgressTick {
+            downloaded_bytes: Some(1_000),
+            observed_epoch: sampled,
+            epoch_sampled: true,
+            ..Default::default()
+        };
+        stamp_unsampled_epoch(&mut early, &epoch);
+        assert_eq!(early.observed_epoch, 3);
+        let suppressed = suppress_stale_sample(early, epoch.load(Ordering::Acquire));
+        assert_eq!(suppressed.downloaded_bytes, None);
+
+        let mut late = ProgressTick {
+            downloaded_bytes: Some(1_000),
+            ..Default::default()
+        };
+        stamp_unsampled_epoch(&mut late, &epoch);
+        assert_eq!(late.observed_epoch, 4);
+        assert!(late.epoch_sampled);
     }
 
     #[test]

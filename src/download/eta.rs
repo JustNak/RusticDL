@@ -44,6 +44,15 @@ impl EtaSmoother {
         self.shown_eta
     }
 
+    /// Drop the displayed rate so the next real sample starts clean.
+    ///
+    /// A confirmed stall uses this. Leaving the old EMA in place lets another
+    /// segment republish it on the next progress tick.
+    pub fn clear(&mut self) {
+        self.ema_bps = None;
+        self.shown_eta = None;
+    }
+
     fn push_speed(&mut self, instant_bps: u64) -> u64 {
         if instant_bps == 0 {
             return self.ema_bps.map(|s| s.round() as u64).unwrap_or(0);

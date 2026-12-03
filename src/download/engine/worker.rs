@@ -12,7 +12,7 @@ use super::super::filesystem::{
 };
 use super::super::handoff::HandoffAuth;
 use super::super::job::{DownloadError, DownloadOutcome, Job, JobState, WorkerControl};
-use super::super::progress::{TransferEvent, TransferEventCallback};
+use super::super::progress::{stamp_unsampled_epoch, TransferEvent, TransferEventCallback};
 use super::super::resume::{resume_oracle, ResumeOracle};
 use super::super::transfer::run_transfer;
 use super::persist::persist_live_jobs;
@@ -97,10 +97,14 @@ async fn run_attempts(
             progress_epoch.clone(),
         );
         let epoch_for_ticks = progress_epoch.clone();
+        let epoch_for_samples = progress_epoch.clone();
         let on_progress: TransferEventCallback = Arc::new(move |event: TransferEvent| {
             let event = match event {
                 TransferEvent::Tick(mut tick) => {
-                    tick.observed_epoch = epoch_for_ticks.load(Ordering::Relaxed);
+                    // Keep an epoch the sender loaded before its byte counter.
+                    // Loading again here is after that read, so a commit that
+                    // already bumped would label the stale count as new.
+                    stamp_unsampled_epoch(&mut tick, &epoch_for_ticks);
                     TransferEvent::Tick(tick)
                 }
                 other => other,
@@ -134,6 +138,7 @@ async fn run_attempts(
             &config,
         );
         ctx.occupied_paths = occupied_paths;
+        ctx.progress_epoch = epoch_for_samples;
         let attempt_result = run_transfer(ctx).await;
 
         drop(on_progress);

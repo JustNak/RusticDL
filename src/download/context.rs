@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU64, AtomicU8};
 use std::sync::Arc;
 
 use super::bandwidth::GlobalBandwidthLimiter;
@@ -14,6 +14,10 @@ pub struct TransferContext {
     pub job: Job,
     pub control: Arc<AtomicU8>,
     pub on_progress: TransferEventCallback,
+    /// Same atomic `EngineIdentity::commit` bumps. Senders load it before
+    /// reading byte counters. `from_runtime` installs a private counter;
+    /// the worker replaces it with the attempt's epoch.
+    pub progress_epoch: Arc<AtomicU64>,
     pub committer: Arc<dyn IdentityCommit>,
     pub handoff_auth: Option<HandoffAuth>,
     pub limiter: Arc<GlobalBandwidthLimiter>,
@@ -45,6 +49,7 @@ impl TransferContext {
             job,
             control,
             on_progress,
+            progress_epoch: Arc::new(AtomicU64::new(0)),
             committer,
             handoff_auth,
             limiter,
