@@ -214,10 +214,12 @@ fn legacy_size_command(selector: &str, width: u32, height: u32) -> String {
     format!("/dispatch resizewindowpixel exact {width} {height},{selector}")
 }
 
+#[cfg(target_os = "linux")]
 fn legacy_focus_command(selector: &str) -> String {
     format!("/dispatch focuswindow {selector}")
 }
 
+#[cfg(target_os = "linux")]
 fn legacy_center_command() -> &'static str {
     "/dispatch centerwindow"
 }

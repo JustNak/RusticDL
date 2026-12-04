@@ -1,6 +1,8 @@
 //! Minimal Win32 progress UI for the updater process.
 
+#[cfg(windows)]
 use std::sync::mpsc;
+#[cfg(windows)]
 use std::thread;
 
 pub trait ProgressSink: Send {
@@ -31,6 +33,7 @@ where
     }
 }
 
+#[cfg(windows)]
 pub fn show_error_message(title: &str, message: &str, release_page: Option<&str>) {
     #[cfg(windows)]
     {

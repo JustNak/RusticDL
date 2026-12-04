@@ -142,6 +142,7 @@ pub const APP_USER_MODEL_ID: &str = "com.rusticdl.app";
 pub const APP_DATA_DIR_NAME: &str = "RusticDL";
 
 /// Relative path to the multi-size Windows icon (from assets root).
+#[cfg(windows)]
 pub const APP_ICON_ICO: &str = "brand/icon.ico";
 
 /// Dark-theme title-bar / chrome mark (light glyph on dark field).

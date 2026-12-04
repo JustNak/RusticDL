@@ -98,6 +98,7 @@ pub const SAME_WAKE_RESUME_BUDGET: u8 = 3;
 /// [`std::time::Instant`] tracks QPC and QPC includes time asleep.
 pub const RESUME_GAP_TIMEOUT_MS: u64 = 30_000;
 /// [`RESUME_GAP_TIMEOUT_MS`] as a [`std::time::Duration`].
+#[cfg(windows)]
 pub const RESUME_GAP_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(RESUME_GAP_TIMEOUT_MS);
 /// A window with less than this much of itself on a monitor, or whose title

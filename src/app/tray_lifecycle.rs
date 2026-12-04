@@ -237,23 +237,31 @@ impl DownloadApp {
     }
 
     pub(crate) fn handle_tray_event(&mut self, event: TrayEvent, cx: &mut Context<Self>) {
-        match event {
-            TrayEvent::ShowWindow => {
-                self.restore_main_window_now(cx);
-                self.pending_tray_show = true;
-                cx.notify();
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            match event {
+                TrayEvent::ShowWindow => {
+                    self.restore_main_window_now(cx);
+                    self.pending_tray_show = true;
+                    cx.notify();
+                }
+                TrayEvent::Exit => {
+                    self.force_quit_app(cx);
+                }
+                TrayEvent::BalloonUserClick { context_id } => {
+                    self.restore_main_window_now(cx);
+                    self.pending_tray_show = true;
+                    self.pending_balloon_click = Some(context_id);
+                    cx.notify();
+                }
             }
-            TrayEvent::Exit => {
-                self.force_quit_app(cx);
-            }
-            TrayEvent::BalloonUserClick { context_id } => {
-                self.restore_main_window_now(cx);
-                self.pending_tray_show = true;
-                self.pending_balloon_click = Some(context_id);
-                cx.notify();
-            }
+            self.ipc.wake_ui();
         }
-        self.ipc.wake_ui();
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = cx;
+            match event {}
+        }
     }
 
     /// Restore the main window without waiting for a render: a hidden window

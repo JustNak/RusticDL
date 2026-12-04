@@ -13,6 +13,7 @@
 //! posts a wake-up to the tray HWND. Ownership of balloon payloads always lives
 //! in the shared queue (never only in a discarded PostMessage `LPARAM`).
 
+#[cfg(any(windows, target_os = "linux"))]
 use crate::branding::APP_NAME;
 #[cfg(target_os = "linux")]
 use crate::linux_restore;
@@ -29,14 +30,15 @@ pub enum NotifyLevel {
 /// Events the tray message thread posts back to the GPUI UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
+    #[cfg(any(windows, target_os = "linux"))]
     ShowWindow,
     /// Fully quit the application.
+    #[cfg(any(windows, target_os = "linux"))]
     Exit,
     /// User clicked the balloon; `context_id` is the token from
     /// [`SystemTray::show_notification`] (policy layer maps the click).
-    BalloonUserClick {
-        context_id: u64,
-    },
+    #[cfg(any(windows, target_os = "linux"))]
+    BalloonUserClick { context_id: u64 },
 }
 
 /// Maximum UTF-16 code units for balloon title (`szInfoTitle` is 64 including NUL).

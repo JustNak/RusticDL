@@ -41,6 +41,7 @@ pub struct NativeHostRegisterReport {
 
 /// Register when a sibling native-host binary exists. `Ok(None)` if this
 /// install is desktop-only (no host next to the app).
+#[cfg(target_os = "linux")]
 pub fn sync_native_host_registration() -> Result<Option<NativeHostRegisterReport>, String> {
     match sibling_native_host_path() {
         Some(host) => register_native_host_at(&host).map(Some),
