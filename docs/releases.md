@@ -6,18 +6,20 @@ GitHub Actions workflows live in `.github/workflows/`:
 
 | Workflow | When it runs | What it does |
 | --- | --- | --- |
-| **CI** (`ci.yml`) | Push / PR to `master` | `cargo fmt` check, `clippy`, `test`, extension typecheck + build |
-| **Release** (`release.yml`) | Tag `v*` except `v*-nightly.*` (e.g. `v0.3.1`) | Build unsigned Windows release binaries, NSIS setup.exe, extension zips, plus **`RusticDL-linux-x64.tar.gz`** and **`SHA256SUMS`** (Linux tarball line plus Windows setup.exe); publish a **Stable** GitHub Release. |
+| **CI** (`ci.yml`) | Push / PR to `master` | `cargo fmt` check, `clippy`, `test`, extension typecheck + build. Pull requests also dry-run the stable release build against the latest published nightly tag. |
+| **Release** (`release.yml`) | Tag `v*` except `v*-nightly.*`, or **Run workflow** | Rebuild a commit that already has a published nightly, on Windows and Linux, with Rust **1.89.0** and that commit's `Cargo.toml` version on both. **Run workflow** takes `nightly_tag`, `version` (for example `0.4.0`), and `dry_run` (default **true**). A dry run uploads a manifest (commit, toolchain, and sha256 of each build) and leaves tags and releases unchanged. With `dry_run` off, the workflow tags `v<version>` on that nightly's commit and publishes a Stable release (`make_latest`). A pushed `vX.Y.Z` tag runs the workflow in that commit, which publishes only when that commit has a published nightly pre-release. |
 | **Nightly** (`nightly.yml`) | Manual **Run workflow** only | Same unsigned Windows publish as Stable, plus the full Linux tarball (app + native host + updater + `install-linux.sh`) and **`SHA256SUMS`** (tarball + setup.exe), stamped `X.Y.Z-nightly.YYYYMMDDHHMMSS`, published as a GitHub **pre-release** (`make_latest: false`) for testing before a Stable cut. Skips when that commit already has a nightly. Keeps the last 14 nightlies. |
 
-To cut a new **stable** release from a clean tree:
+To cut a new **stable** release from a published nightly:
 
-```bash
-git tag v0.1.1
-git push origin v0.1.1
-```
+1. Actions → **Release** → **Run workflow**
+2. Set `nightly_tag` to an existing `vX.Y.Z-nightly.*` pre-release
+3. Set `version` to the `Cargo.toml` version on that commit (for example `0.4.0`)
+4. Leave `dry_run` on to build and upload the manifest only. Turn it off to tag `v<version>` on that commit and publish the Stable release.
 
-The release workflow builds assets and attaches them to the GitHub Release automatically.
+Pushing a `vX.Y.Z` tag runs the release workflow stored in that commit. The run publishes when that commit has a published nightly pre-release, and stops when it does not.
+
+When the workflow publishes, it builds the assets and attaches them to the GitHub Release.
 
 To publish a **nightly** (when you want testers to try new work):
 
