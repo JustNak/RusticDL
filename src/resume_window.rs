@@ -1313,7 +1313,8 @@ mod wake_hook {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         IsIconic, IsWindowVisible, IsZoomed, ShowWindow, HTCLOSE, HTMAXBUTTON, HTMINBUTTON,
-        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+        WM_NCLBUTTONUP,
     };
 
     /// Stable subclass id. A repeat `SetWindowSubclass` with this id succeeds
@@ -1334,7 +1335,6 @@ mod wake_hook {
     pub(super) static INSTALLED_HWND: AtomicIsize = AtomicIsize::new(0);
     /// Stops `SW_HIDE` from re-entering the tray rehide.
     static REHIDE_GUARD: AtomicBool = AtomicBool::new(false);
-
     fn rehide_tray_if_shown(hwnd: HWND) {
         if REHIDE_GUARD.swap(true, Ordering::SeqCst) {
             return;
@@ -2759,10 +2759,10 @@ mod hwnd_wake {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowPlacement, GetWindowRect,
         IsIconic, IsWindowVisible, IsZoomed, RegisterClassW, SendMessageW, SetWindowPlacement,
-        SetWindowPos, ShowWindow, UnregisterClassW, CS_HREDRAW, CS_VREDRAW, HTCLOSE, HTMAXBUTTON,
-        HTMINBUTTON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOWNORMAL, WINDOWPLACEMENT, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW,
+        SetWindowPos, ShowWindow, UnregisterClassW, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HTCLOSE,
+        HTMAXBUTTON, HTMINBUTTON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+        SW_RESTORE, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+        WM_NCLBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     static GPUI_SHOWS: AtomicU32 = AtomicU32::new(0);
@@ -2804,7 +2804,9 @@ mod hwnd_wake {
         // DefWindowProc does not also run. ShowWindow here is synchronous;
         // GPUI uses ShowWindowAsync. Either way the size change is in
         // before the test sends WM_DISPLAYCHANGE.
-        if msg == WM_NCLBUTTONDOWN {
+        // events.rs:63 treats a double-click as another mouse-down. ShowWindow
+        // still happens only on a matching mouse-up.
+        if msg == WM_NCLBUTTONDOWN || msg == WM_NCLBUTTONDBLCLK {
             let hit = wparam.0 as u32;
             if hit == HTMINBUTTON || hit == HTMAXBUTTON || hit == HTCLOSE {
                 NC_PRESSED.store(hit, Ordering::SeqCst);
@@ -3090,6 +3092,44 @@ mod hwnd_wake {
                 "open display change was not forwarded; trace={trace}"
             );
         }
+    }
+
+    fn send_nc(hwnd: HWND, msg: u32, hit: u32) {
+        unsafe {
+            let _ = SendMessageW(hwnd, msg, Some(WPARAM(hit as usize)), Some(LPARAM(0)));
+        }
+    }
+
+    /// Minimized before sleep. Suspend and resume leave the gap open, then
+    /// Windows restores the window without an `SC_*`.
+    fn minimize_then_os_restore_during_gap(hwnd: HWND) {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
+        prepare(hwnd, false);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        assert!(snap(hwnd).iconic, "probe did not minimize");
+        send_without_resample(
+            hwnd,
+            &[
+                (WM_POWERBROADCAST, PBT_APMSUSPEND),
+                (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC),
+            ],
+        );
+        assert!(
+            super::shared().resume_gap,
+            "suspend+resume did not open the gap"
+        );
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        assert!(!snap(hwnd).iconic, "OS restore left the window iconic");
+        assert!(
+            super::shared().os_restored_iconic,
+            "OS restore was not recorded"
+        );
     }
 
     fn click_nc_button(hwnd: HWND, hit: u32) {
@@ -3979,6 +4019,38 @@ mod hwnd_wake {
         let after = snap(probe.hwnd);
         assert!(!after.zoomed, "title-bar HTMAXBUTTON restore was undone");
         assert!(!after.iconic, "title-bar HTMAXBUTTON restore was undone");
+    }
+
+    /// A press that starts on a caption button and ends elsewhere, or a
+    /// mouse-up with no mouse-down, is not a click. GPUI does not call
+    /// `ShowWindowAsync`. The wake repair must still run.
+    /// Fails on 4487ea41 at `aborted title-bar press dropped the wake repair`.
+    #[test]
+    fn hwnd_nc_aborted_press_keeps_the_wake_repair() {
+        let _guard = test_lock();
+        let aborted = create_probe();
+        minimize_then_os_restore_during_gap(aborted.hwnd);
+        send_nc(aborted.hwnd, WM_NCLBUTTONDOWN, HTMAXBUTTON);
+        send_nc(aborted.hwnd, WM_NCLBUTTONUP, HTCAPTION);
+        assert!(
+            !snap(aborted.hwnd).iconic,
+            "aborted press changed the window"
+        );
+        send_without_resample(aborted.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        assert!(
+            snap(aborted.hwnd).iconic,
+            "aborted title-bar press dropped the wake repair"
+        );
+
+        let stray = create_probe();
+        minimize_then_os_restore_during_gap(stray.hwnd);
+        send_nc(stray.hwnd, WM_NCLBUTTONUP, HTMINBUTTON);
+        assert!(!snap(stray.hwnd).iconic, "stray up changed the window");
+        send_without_resample(stray.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        assert!(
+            snap(stray.hwnd).iconic,
+            "aborted title-bar press dropped the wake repair"
+        );
     }
 
     #[test]
