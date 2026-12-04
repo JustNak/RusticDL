@@ -17,6 +17,7 @@
 
 mod github;
 mod launch;
+mod private_dir;
 mod version;
 
 pub use github::{

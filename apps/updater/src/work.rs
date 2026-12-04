@@ -1,12 +1,12 @@
 //! Update pipeline: download/resolve → close rusticdl → install → relaunch.
 
 use crate::args::UpdaterArgs;
-use crate::download::{download_installer, resolve_local_installer};
+use crate::download::{download_installer, resolve_local_installer, InstallerFile};
 use crate::install::{apply_update_package, relaunch_app};
 use crate::process::{close_app_for_replace, WaitError};
 use crate::ui::ProgressSink;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -72,12 +72,12 @@ trait UpdateDriver {
         expected_size: Option<u64>,
         expected_sha256: Option<&str>,
         progress: &dyn ProgressSink,
-    ) -> Result<PathBuf, String>;
+    ) -> Result<InstallerFile, String>;
     fn resolve_local(
         &mut self,
         path: &Path,
         progress: &dyn ProgressSink,
-    ) -> Result<PathBuf, String>;
+    ) -> Result<InstallerFile, String>;
     fn close_app(
         &mut self,
         wait_pid: Option<u32>,
@@ -103,7 +103,7 @@ impl UpdateDriver for RealDriver {
         expected_size: Option<u64>,
         expected_sha256: Option<&str>,
         progress: &dyn ProgressSink,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<InstallerFile, String> {
         download_installer(url, expected_size, expected_sha256, progress)
     }
 
@@ -111,9 +111,9 @@ impl UpdateDriver for RealDriver {
         &mut self,
         path: &Path,
         progress: &dyn ProgressSink,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<InstallerFile, String> {
         progress.set_status("Preparing installer…".into());
-        resolve_local_installer(path)
+        resolve_local_installer(path).map(InstallerFile::local)
     }
 
     fn close_app(
@@ -150,19 +150,19 @@ fn run_update_with(
     progress: &dyn ProgressSink,
     driver: &mut dyn UpdateDriver,
 ) -> UpdateOutcome {
-    let installer_path = if let Some(url) = &args.download_url {
+    let installer = if let Some(url) = &args.download_url {
         match driver.download(
             url,
             args.expected_size,
             args.expected_sha256.as_deref(),
             progress,
         ) {
-            Ok(path) => path,
+            Ok(file) => file,
             Err(e) => return UpdateOutcome::DownloadFailed(e),
         }
     } else if let Some(path) = &args.installer_path {
         match driver.resolve_local(path, progress) {
-            Ok(path) => path,
+            Ok(file) => file,
             Err(e) => return UpdateOutcome::DownloadFailed(e),
         }
     } else {
@@ -178,7 +178,7 @@ fn run_update_with(
         return UpdateOutcome::WaitTimeout;
     }
 
-    if let Err(e) = driver.install(&installer_path, &args.app_exe, progress) {
+    if let Err(e) = driver.install(installer.path(), &args.app_exe, progress) {
         return UpdateOutcome::InstallFailed(e);
     }
 
@@ -247,18 +247,18 @@ mod tests {
             _expected_size: Option<u64>,
             _expected_sha256: Option<&str>,
             _progress: &dyn ProgressSink,
-        ) -> Result<PathBuf, String> {
+        ) -> Result<InstallerFile, String> {
             self.push(Call::Download);
-            Ok(PathBuf::from("setup.exe"))
+            Ok(InstallerFile::local(PathBuf::from("setup.exe")))
         }
 
         fn resolve_local(
             &mut self,
             path: &Path,
             _progress: &dyn ProgressSink,
-        ) -> Result<PathBuf, String> {
+        ) -> Result<InstallerFile, String> {
             self.push(Call::ResolveLocal);
-            Ok(path.to_path_buf())
+            Ok(InstallerFile::local(path.to_path_buf()))
         }
 
         fn close_app(

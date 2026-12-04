@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use super::private_dir::{create_new_file, RunDirGuard};
 use crate::branding::{UPDATER_EXE_NAME, UPDATER_NAME};
 
 /// Arguments for spawning the dedicated **RusticDL Updater** process.
@@ -29,24 +30,62 @@ pub fn updater_exe_path() -> Result<PathBuf, String> {
     Ok(updater)
 }
 
-/// Copy the install-dir updater to a temp path before spawn.
+struct StagedUpdater {
+    /// Private directory. `Drop` takes this and removes the directory.
+    guard: Option<RunDirGuard>,
+    exe: PathBuf,
+}
+
+impl Drop for StagedUpdater {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+    }
+}
+
+/// Copy the install-dir updater into a fresh private directory before spawn.
 ///
 /// NSIS overwrites `$INSTDIR\rusticdl-updater.exe` during silent update. If the
 /// helper is still running from that path, Windows refuses the write and the
-/// install fails (or leaves a stale helper). Running from `%TEMP%` avoids that.
-fn stage_updater_exe(installed: &std::path::Path) -> Result<PathBuf, String> {
-    let temp_dir = std::env::temp_dir().join("rusticdl-update");
-    std::fs::create_dir_all(&temp_dir)
-        .map_err(|e| format!("Could not create updater temp folder: {e}"))?;
-    let staged = temp_dir.join(UPDATER_EXE_NAME);
-    std::fs::copy(installed, &staged).map_err(|e| {
+/// install fails (or leaves a stale helper). The copy lives in a per-run
+/// directory so a pre-planted temp `rusticdl-update` symlink is not reused.
+/// Dropping the guard removes that directory.
+fn stage_updater_into(
+    parent: &std::path::Path,
+    installed: &std::path::Path,
+) -> Result<StagedUpdater, String> {
+    let guard = RunDirGuard::create(parent)?;
+    let exe = guard.path().join(UPDATER_EXE_NAME);
+    copy_create_new(installed, &exe)?;
+    Ok(StagedUpdater {
+        guard: Some(guard),
+        exe,
+    })
+}
+
+fn copy_create_new(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    let mut input =
+        std::fs::File::open(from).map_err(|e| format!("Could not read {UPDATER_NAME}: {e}"))?;
+    let mut output = create_new_file(to)?;
+    std::io::copy(&mut input, &mut output).map_err(|e| {
         format!(
             "Could not stage {UPDATER_NAME} for update:\n{}\n→ {}\n{e}",
-            installed.display(),
-            staged.display()
+            from.display(),
+            to.display()
         )
     })?;
-    Ok(staged)
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `output` is the regular file just created with `O_EXCL`.
+        let rc = unsafe { libc::fchmod(output.as_raw_fd(), 0o700) };
+        if rc != 0 {
+            return Err(format!(
+                "Could not mark {UPDATER_NAME} executable: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// CLI args passed to the staged helper (download URL, optional SHA-256, …).
@@ -54,7 +93,7 @@ fn updater_handoff_args(
     opts: &LaunchUpdaterOpts,
     app_exe: &std::path::Path,
     pid: u32,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut args: Vec<String> = vec![
         "--app-exe".into(),
         app_exe.to_string_lossy().into_owned(),
@@ -73,43 +112,50 @@ fn updater_handoff_args(
         args.push("--expected-size".into());
         args.push(size.to_string());
     }
-    if let Some(sha256) = opts
+    let sha256 = opts
         .setup_sha256
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    {
-        args.push("--expected-sha256".into());
-        args.push(sha256.to_string());
-    }
-    args
+        .ok_or_else(|| {
+            "Update is missing SHA-256. Refuse to launch an unverified update.".to_string()
+        })?;
+    args.push("--expected-sha256".into());
+    args.push(sha256.to_string());
+    Ok(args)
 }
 
 /// Spawn the updater, which downloads/installs the update after this process exits.
 ///
 /// Callers must flush app state, then quit promptly so the updater can replace files.
 pub fn launch_updater(opts: &LaunchUpdaterOpts) -> Result<(), String> {
-    let installed = updater_exe_path()?;
-    let updater = stage_updater_exe(&installed)?;
     let app_exe =
         std::env::current_exe().map_err(|e| format!("Could not resolve app path: {e}"))?;
     let pid = std::process::id();
+    // Missing checksum fails before the helper is staged or spawned.
+    let args = updater_handoff_args(opts, &app_exe, pid)?;
+    let installed = updater_exe_path()?;
+    let staged = stage_updater_into(std::env::temp_dir().as_path(), &installed)?;
 
-    let args = updater_handoff_args(opts, &app_exe, pid);
-
-    #[cfg(windows)]
-    {
-        spawn_detached_windows(&updater, &args)
-            .map_err(|e| format!("Could not start {UPDATER_NAME}: {e}"))
-    }
-    #[cfg(not(windows))]
-    {
-        let mut cmd = std::process::Command::new(&updater);
-        cmd.args(&args);
-        cmd.spawn()
-            .map_err(|e| format!("Could not start {UPDATER_NAME}: {e}"))?;
-        Ok(())
-    }
+    let spawn_result = {
+        #[cfg(windows)]
+        {
+            spawn_detached_windows(&staged.exe, &args)
+                .map_err(|e| format!("Could not start {UPDATER_NAME}: {e}"))
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = std::process::Command::new(&staged.exe);
+            cmd.args(&args);
+            cmd.spawn()
+                .map_err(|e| format!("Could not start {UPDATER_NAME}: {e}"))?;
+            Ok(())
+        }
+    };
+    // The child has the image loaded (posix_spawn / CreateProcess). Drop the
+    // private dir. A Windows image lock can make this fail; the name is not reused.
+    drop(staged);
+    spawn_result
 }
 
 /// Detached spawn that survives app quit, with UAC-safe fallback.
@@ -245,14 +291,81 @@ mod tests {
     #[test]
     fn handoff_passes_expected_sha256_when_setup_line_present() {
         let hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let args = updater_handoff_args(&opts(Some(hash.into())), Path::new("rusticdl.exe"), 7);
+        let args = updater_handoff_args(&opts(Some(hash.into())), Path::new("rusticdl.exe"), 7)
+            .expect("hash present");
         let flag = args.iter().position(|a| a == "--expected-sha256");
         assert_eq!(flag.map(|i| args[i + 1].as_str()), Some(hash));
     }
 
     #[test]
-    fn handoff_omits_expected_sha256_when_sums_missing() {
-        let args = updater_handoff_args(&opts(None), Path::new("rusticdl.exe"), 7);
-        assert!(!args.iter().any(|a| a == "--expected-sha256"));
+    fn handoff_rejects_missing_sha256_before_launch() {
+        for (label, sha) in [("absent", None), ("blank", Some("  ".into()))] {
+            let err = match updater_handoff_args(&opts(sha), Path::new("rusticdl.exe"), 7) {
+                Ok(args) => {
+                    panic!("expected missing SHA-256 for {label}, got success args {args:?}")
+                }
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("missing SHA-256"),
+                "expected missing SHA-256 for {label}, got {err}"
+            );
+            assert!(
+                err.contains("Refuse to launch"),
+                "expected Refuse to launch for {label}, got {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_updater_does_not_follow_legacy_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let parent = std::env::temp_dir().join(format!(
+            "rusticdl-stage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir(&parent).expect("scratch");
+        let secret_dir = parent.join("secret");
+        std::fs::create_dir(&secret_dir).unwrap();
+        let secret_file = secret_dir.join(UPDATER_EXE_NAME);
+        std::fs::write(&secret_file, b"SECRET").unwrap();
+        let legacy = parent.join(super::super::private_dir::LEGACY_RUN_DIR_NAME);
+        symlink(&secret_dir, &legacy).unwrap();
+        let installed = parent.join("installed-updater");
+        std::fs::write(&installed, b"updater-bytes").unwrap();
+
+        let staged = stage_updater_into(&parent, &installed).expect("stage");
+        let dir = staged.guard.as_ref().expect("guard").path().to_path_buf();
+        assert_ne!(dir, legacy, "reused legacy path {}", legacy.display());
+        let name = dir.file_name().unwrap().to_string_lossy();
+        assert!(
+            name.starts_with("rusticdl-update-"),
+            "expected rusticdl-update- prefix, got {name} at {}",
+            dir.display()
+        );
+        assert_eq!(
+            std::fs::read(&secret_file).unwrap(),
+            b"SECRET",
+            "followed symlink and clobbered {}",
+            secret_file.display()
+        );
+        assert!(
+            std::fs::symlink_metadata(&legacy)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "legacy path is no longer a symlink: {}",
+            legacy.display()
+        );
+        assert_eq!(std::fs::read(&staged.exe).unwrap(), b"updater-bytes");
+        drop(staged);
+        assert!(!dir.exists(), "staged dir cleaned up: {}", dir.display());
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }

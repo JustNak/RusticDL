@@ -63,21 +63,10 @@ pub struct UpdateInfo {
     pub setup_size: Option<u64>,
     /// SHA-256 of this OS's update asset from `SHA256SUMS`.
     ///
-    /// Linux **requires** a tarball line. Windows uses the setup.exe line when
-    /// present and continues without a hash if `SHA256SUMS` or that line is
-    /// missing (current GitHub releases). A listed `SHA256SUMS` that fails to
-    /// download still fails the check.
+    /// Required on every platform before an update is offered. A release with
+    /// no `SHA256SUMS` asset, or a listing that does not name this asset, fails
+    /// the check. A listed `SHA256SUMS` that fails to download also fails.
     pub setup_sha256: Option<String>,
-}
-
-/// Whether a missing checksums asset or missing asset line fails the update check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sha256Gate {
-    /// Linux: missing file or missing tarball line fails the check.
-    Required,
-    /// Windows: no checksums asset or no setup.exe line still offers the update.
-    /// A listed `SHA256SUMS` that fails to download fails the check.
-    Optional,
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,8 +194,7 @@ async fn compare_release(
             )
         })?;
 
-    let setup_sha256 =
-        fetch_setup_sha256(client, &release, asset_name, sha256_gate_for_target()).await?;
+    let setup_sha256 = fetch_setup_sha256(client, &release, asset_name).await?;
 
     let notes = release
         .body
@@ -226,41 +214,27 @@ async fn compare_release(
         notes,
         setup_download_url: asset.browser_download_url.clone(),
         setup_size: Some(asset.size),
-        setup_sha256,
+        setup_sha256: Some(setup_sha256),
     }))
-}
-
-fn sha256_gate_for_target() -> Sha256Gate {
-    if cfg!(target_os = "linux") {
-        Sha256Gate::Required
-    } else {
-        Sha256Gate::Optional
-    }
 }
 
 async fn fetch_setup_sha256(
     client: &reqwest::Client,
     release: &GhRelease,
     asset_name: &str,
-    gate: Sha256Gate,
-) -> Result<Option<String>, String> {
-    setup_sha256_from_loaded(
-        gate,
-        load_sha256sums_text(client, release).await,
-        asset_name,
-    )
+) -> Result<String, String> {
+    setup_sha256_from_loaded(load_sha256sums_text(client, release).await, asset_name)
 }
 
-/// Map a `SHA256SUMS` load result through the gate.
+/// Map a `SHA256SUMS` load result.
 ///
 /// `Ok(None)` means the release listed no checksums asset. `Err` is a fetch or
-/// body-read failure for a listed asset and fails the check on every gate.
+/// body-read failure for a listed asset and fails the check.
 fn setup_sha256_from_loaded(
-    gate: Sha256Gate,
     loaded: Result<Option<String>, String>,
     asset_name: &str,
-) -> Result<Option<String>, String> {
-    resolve_setup_sha256(gate, loaded?.as_deref(), asset_name)
+) -> Result<String, String> {
+    resolve_setup_sha256(loaded?.as_deref(), asset_name)
 }
 
 async fn load_sha256sums_text(
@@ -295,26 +269,18 @@ async fn load_sha256sums_text(
 
 /// Resolve the hash for `asset_name` from an optional `SHA256SUMS` body.
 ///
-/// `sums_text` is `None` when the release has no checksums asset. Linux still
-/// refuses that case. Fetch errors are not `None`; they fail before this.
-pub fn resolve_setup_sha256(
-    gate: Sha256Gate,
-    sums_text: Option<&str>,
-    asset_name: &str,
-) -> Result<Option<String>, String> {
-    match gate {
-        Sha256Gate::Required => {
-            let text = sums_text.ok_or_else(|| {
-                "Release has no SHA256SUMS asset. Cannot verify the Linux tarball.".to_string()
-            })?;
-            parse_sha256sums(text, asset_name).map(Some).ok_or_else(|| {
-                format!(
-                    "SHA256SUMS has no entry for {asset_name}. Refuse to install an unverified archive."
-                )
-            })
-        }
-        Sha256Gate::Optional => Ok(sums_text.and_then(|text| parse_sha256sums(text, asset_name))),
-    }
+/// `sums_text` is `None` when the release has no checksums asset. That case and
+/// a listing that does not name `asset_name` both fail closed on every platform.
+/// Fetch errors are not `None`; they fail before this.
+pub fn resolve_setup_sha256(sums_text: Option<&str>, asset_name: &str) -> Result<String, String> {
+    let text = sums_text.ok_or_else(|| {
+        "Release has no SHA256SUMS asset. Refuse to install an unverified update.".to_string()
+    })?;
+    parse_sha256sums(text, asset_name).ok_or_else(|| {
+        format!(
+            "SHA256SUMS has no entry for {asset_name}. Refuse to install an unverified archive."
+        )
+    })
 }
 
 /// Parse a GNU `sha256sum` listing and return the hash for `file_name`.
@@ -446,60 +412,67 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *other.bin
     }
 
     #[test]
-    fn windows_verifies_when_setup_exe_line_present() {
+    fn setup_exe_line_is_accepted() {
         let merged = format!("{}{}", tarball_only_sums(), windows_setup_sums());
-        let hash = resolve_setup_sha256(Sha256Gate::Optional, Some(&merged), SETUP_ASSET_NAME)
-            .expect("optional gate must not fail the check");
-        assert_eq!(hash.as_deref(), Some(SETUP_HASH));
+        let hash = resolve_setup_sha256(Some(&merged), SETUP_ASSET_NAME)
+            .expect("setup.exe line must verify");
+        assert_eq!(hash, SETUP_HASH);
     }
 
     #[test]
-    fn listed_sha256sums_fetch_error_fails_optional_and_required() {
+    fn listed_sha256sums_fetch_error_fails() {
         let loaded = Err("GitHub returned 502 while downloading SHA256SUMS.".to_string());
-        for gate in [Sha256Gate::Optional, Sha256Gate::Required] {
-            let err = setup_sha256_from_loaded(gate, loaded.clone(), SETUP_ASSET_NAME)
-                .expect_err("listed SHA256SUMS fetch error must fail the check");
-            assert!(err.contains("SHA256SUMS"));
+        let err = setup_sha256_from_loaded(loaded, SETUP_ASSET_NAME)
+            .expect_err("listed SHA256SUMS fetch error must fail the check");
+        assert!(err.contains("SHA256SUMS"), "expected SHA256SUMS, got {err}");
+    }
+
+    #[test]
+    fn missing_checksum_is_rejected_for_windows_and_linux_assets() {
+        let unrelated =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other.bin\n";
+        for asset in [SETUP_ASSET_NAME, LINUX_TARBALL_ASSET_NAME] {
+            let missing = match resolve_setup_sha256(None, asset) {
+                Ok(got) => panic!("expected no SHA256SUMS for {asset}, got success {got:?}"),
+                Err(err) => err,
+            };
+            assert!(
+                missing.contains("no SHA256SUMS"),
+                "asset {asset}: expected no SHA256SUMS, got {missing}"
+            );
+            let unlisted = match resolve_setup_sha256(Some(unrelated), asset) {
+                Ok(got) => panic!("expected no entry for {asset}, got success {got:?}"),
+                Err(err) => err,
+            };
+            assert!(
+                unlisted.contains("no entry for"),
+                "asset {asset}: expected no entry for, got {unlisted}"
+            );
+            assert!(
+                unlisted.contains(asset),
+                "asset {asset}: error should name it, got {unlisted}"
+            );
         }
     }
 
     #[test]
-    fn windows_still_updates_when_sha256sums_missing() {
-        let hash = resolve_setup_sha256(Sha256Gate::Optional, None, SETUP_ASSET_NAME)
-            .expect("missing SHA256SUMS must not fail Windows");
-        assert_eq!(hash, None);
-    }
-
-    #[test]
-    fn windows_still_updates_when_sha256sums_is_tarball_only() {
-        let hash = resolve_setup_sha256(
-            Sha256Gate::Optional,
-            Some(&tarball_only_sums()),
-            SETUP_ASSET_NAME,
-        )
-        .expect("tarball-only SHA256SUMS must not fail Windows");
-        assert_eq!(hash, None);
-    }
-
-    #[test]
     fn linux_still_requires_tarball_line() {
-        let err = resolve_setup_sha256(Sha256Gate::Required, None, LINUX_TARBALL_ASSET_NAME)
+        let err = resolve_setup_sha256(None, LINUX_TARBALL_ASSET_NAME)
             .expect_err("Linux must refuse a missing SHA256SUMS");
-        assert!(err.contains("SHA256SUMS"));
-        let err = resolve_setup_sha256(
-            Sha256Gate::Required,
-            Some(&windows_setup_sums()),
-            LINUX_TARBALL_ASSET_NAME,
-        )
-        .expect_err("Linux must refuse a listing with no tarball line");
-        assert!(err.contains(LINUX_TARBALL_ASSET_NAME));
-        let hash = resolve_setup_sha256(
-            Sha256Gate::Required,
-            Some(&tarball_only_sums()),
-            LINUX_TARBALL_ASSET_NAME,
-        )
-        .expect("Linux accepts a tarball line");
-        assert_eq!(hash.as_deref(), Some(TARBALL_HASH));
+        assert!(
+            err.contains("no SHA256SUMS"),
+            "expected no SHA256SUMS, got {err}"
+        );
+        let err = resolve_setup_sha256(Some(&windows_setup_sums()), LINUX_TARBALL_ASSET_NAME)
+            .expect_err("Linux must refuse a listing with no tarball line");
+        assert!(
+            err.contains("no entry for"),
+            "expected no entry for, got {err}"
+        );
+        assert!(err.contains(LINUX_TARBALL_ASSET_NAME), "{err}");
+        let hash = resolve_setup_sha256(Some(&tarball_only_sums()), LINUX_TARBALL_ASSET_NAME)
+            .expect("Linux accepts a tarball line");
+        assert_eq!(hash, TARBALL_HASH);
     }
 
     #[cfg(unix)]

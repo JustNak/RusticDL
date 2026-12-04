@@ -9,6 +9,8 @@
 mod args;
 mod download;
 mod install;
+#[path = "../../../src/updater/private_dir.rs"]
+mod private_dir;
 mod process;
 mod ui;
 mod work;

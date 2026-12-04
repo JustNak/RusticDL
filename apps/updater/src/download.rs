@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, USER_AGENT};
 
+use crate::private_dir::{self, RunDirGuard};
 use crate::ui::ProgressSink;
 
 #[cfg(windows)]
@@ -18,40 +19,40 @@ const SETUP_ASSET_NAME: &str = "RusticDL-update.bin";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Whether a missing `--expected-sha256` fails the helper download.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Sha256Verify {
-    /// Linux: empty or omitted hash refuses the install.
-    Required,
-    /// Windows: verify when the app passed a hash; skip if it did not.
-    Optional,
+/// Downloaded installer. Dropping this removes the private run directory.
+pub(crate) struct InstallerFile {
+    path: PathBuf,
+    /// Owns the private run directory. Dropped with this value so a failed or
+    /// finished update deletes that directory. Not read otherwise.
+    guard: Option<RunDirGuard>,
 }
 
-fn sha256_verify_mode() -> Sha256Verify {
-    if cfg!(target_os = "linux") {
-        Sha256Verify::Required
-    } else {
-        Sha256Verify::Optional
+impl Drop for InstallerFile {
+    fn drop(&mut self) {
+        // Explicit so the guard is clearly used; `RunDirGuard` removes the dir.
+        drop(self.guard.take());
     }
 }
 
-/// Returns the hex to hash against, or `None` to skip verify.
-pub(crate) fn expected_sha256_for_verify(
-    expected_sha256: Option<&str>,
-    mode: Sha256Verify,
-) -> Result<Option<&str>, String> {
-    let value = expected_sha256
+impl InstallerFile {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// A caller-supplied installer. Nothing is deleted on drop.
+    pub(crate) fn local(path: PathBuf) -> Self {
+        Self { path, guard: None }
+    }
+}
+
+/// Refuse a download with no SHA-256. The rule is the same on every OS.
+pub(crate) fn require_expected_sha256(expected_sha256: Option<&str>) -> Result<&str, String> {
+    expected_sha256
         .map(str::trim)
-        .filter(|value| !value.is_empty());
-    match mode {
-        Sha256Verify::Required => value
-            .ok_or_else(|| {
-                "Linux update is missing SHA-256. Refuse to install an unverified archive."
-                    .to_string()
-            })
-            .map(Some),
-        Sha256Verify::Optional => Ok(value),
-    }
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            "Update is missing SHA-256. Refuse to install an unverified archive.".to_string()
+        })
 }
 
 pub fn download_installer(
@@ -59,7 +60,9 @@ pub fn download_installer(
     expected_size: Option<u64>,
     expected_sha256: Option<&str>,
     progress: &dyn ProgressSink,
-) -> Result<PathBuf, String> {
+) -> Result<InstallerFile, String> {
+    let expected = require_expected_sha256(expected_sha256)?;
+
     progress.set_status("Downloading update…".into());
     progress.set_progress_unknown();
 
@@ -79,64 +82,68 @@ pub fn download_installer(
         .or(expected_size)
         .filter(|&n| n > 0);
 
-    let temp_dir = std::env::temp_dir().join("rusticdl-update");
-    std::fs::create_dir_all(&temp_dir).map_err(|e| format!("Could not create temp folder: {e}"))?;
+    let guard = RunDirGuard::create(&std::env::temp_dir())?;
+    let installer_path = guard.path().join(SETUP_ASSET_NAME);
+    let write_result = (|| -> Result<(), String> {
+        let mut file = private_dir::create_new_file(&installer_path)?;
 
-    let installer_path = temp_dir.join(SETUP_ASSET_NAME);
-    let _ = std::fs::remove_file(&installer_path);
-
-    let mut file = File::create(&installer_path)
-        .map_err(|e| format!("Could not create installer file: {e}"))?;
-
-    let mut buf = [0_u8; 64 * 1024];
-    let mut downloaded: u64 = 0;
-    loop {
-        let n = response
-            .read(&mut buf)
-            .map_err(|e| format!("Download interrupted: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buf[..n])
-            .map_err(|e| format!("Could not write installer: {e}"))?;
-        downloaded = downloaded.saturating_add(n as u64);
-        if let Some(total) = total {
-            let pct = ((downloaded.min(total) as f64 / total as f64) * 100.0).round() as u32;
-            progress.set_progress_percent(pct.min(100));
-            progress.set_status(format!(
-                "Downloading update… {} / {}",
-                format_bytes(downloaded),
-                format_bytes(total)
-            ));
-        } else {
-            progress.set_status(format!("Downloading update… {}", format_bytes(downloaded)));
-        }
-    }
-    file.flush()
-        .map_err(|e| format!("Could not finalize installer: {e}"))?;
-    drop(file);
-
-    if !installer_path.is_file() {
-        return Err("Download finished but installer file is missing.".into());
-    }
-    if let Some(total) = expected_size {
-        if let Ok(meta) = std::fs::metadata(&installer_path) {
-            if meta.len() != total {
+        let mut buf = [0_u8; 64 * 1024];
+        let mut downloaded: u64 = 0;
+        loop {
+            let n = response
+                .read(&mut buf)
+                .map_err(|e| format!("Download interrupted: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("Could not write installer: {e}"))?;
+            downloaded = downloaded.saturating_add(n as u64);
+            if let Some(total) = total {
+                let pct = ((downloaded.min(total) as f64 / total as f64) * 100.0).round() as u32;
+                progress.set_progress_percent(pct.min(100));
                 progress.set_status(format!(
-                    "Downloaded {} (expected {})",
-                    format_bytes(meta.len()),
+                    "Downloading update… {} / {}",
+                    format_bytes(downloaded),
                     format_bytes(total)
-                )); // status is String
+                ));
+            } else {
+                progress.set_status(format!("Downloading update… {}", format_bytes(downloaded)));
             }
         }
-    }
+        file.flush()
+            .map_err(|e| format!("Could not finalize installer: {e}"))?;
+        drop(file);
 
-    if let Some(expected) = expected_sha256_for_verify(expected_sha256, sha256_verify_mode())? {
+        if !installer_path.is_file() {
+            return Err("Download finished but installer file is missing.".into());
+        }
+        if let Some(total) = expected_size {
+            if let Ok(meta) = std::fs::metadata(&installer_path) {
+                if meta.len() != total {
+                    progress.set_status(format!(
+                        "Downloaded {} (expected {})",
+                        format_bytes(meta.len()),
+                        format_bytes(total)
+                    ));
+                }
+            }
+        }
+
         verify_sha256(&installer_path, expected)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        drop(guard);
+        return Err(err);
     }
 
     progress.set_progress_percent(100);
-    Ok(installer_path)
+    Ok(InstallerFile {
+        path: installer_path,
+        guard: Some(guard),
+    })
 }
 
 fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
@@ -231,34 +238,111 @@ mod tests {
     }
 
     #[test]
-    fn windows_verifies_when_expected_sha256_present() {
+    fn missing_sha256_is_rejected_on_every_platform() {
+        for (label, value) in [("absent", None), ("blank", Some("   "))] {
+            match require_expected_sha256(value) {
+                Ok(got) => {
+                    panic!("expected missing SHA-256 for {label}, got success {got:?}")
+                }
+                Err(err) => assert!(
+                    err.contains("missing SHA-256"),
+                    "expected missing SHA-256 for {label}, got {err}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn expected_sha256_is_accepted_when_present() {
         let hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert_eq!(require_expected_sha256(Some(hash)).unwrap(), hash);
         assert_eq!(
-            expected_sha256_for_verify(Some(hash), Sha256Verify::Optional).unwrap(),
-            Some(hash)
+            require_expected_sha256(Some(&format!("  {hash}  "))).unwrap(),
+            hash
         );
     }
 
     #[test]
-    fn windows_skips_verify_when_sha256_omitted() {
-        assert_eq!(
-            expected_sha256_for_verify(None, Sha256Verify::Optional).unwrap(),
-            None
+    fn checksum_mismatch_is_rejected() {
+        let scratch = std::env::temp_dir().join(format!(
+            "rusticdl-mismatch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir(&scratch).expect("scratch");
+        let guard = RunDirGuard::create(&scratch).expect("run dir");
+        let dir = guard.path().to_path_buf();
+        let path = dir.join("payload.bin");
+        {
+            let mut file = private_dir::create_new_file(&path).expect("payload");
+            file.write_all(b"rusticdl-sha256-fixture\n").unwrap();
+        }
+        let err = match verify_sha256(
+            &path,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ) {
+            Ok(()) => panic!(
+                "expected SHA-256 mismatch for {}, got success",
+                path.display()
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("SHA-256 mismatch"),
+            "expected SHA-256 mismatch, got {err}"
         );
-        assert_eq!(
-            expected_sha256_for_verify(Some("  "), Sha256Verify::Optional).unwrap(),
-            None
+        assert!(
+            err.contains(&path.display().to_string()),
+            "expected path {}, got {err}",
+            path.display()
         );
+        drop(guard);
+        assert!(
+            !dir.exists(),
+            "run dir cleaned up after mismatch: {}",
+            dir.display()
+        );
+        let legacy = scratch.join(private_dir::LEGACY_RUN_DIR_NAME);
+        assert!(
+            !legacy.exists(),
+            "legacy path was created: {}",
+            legacy.display()
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
-    fn linux_still_requires_expected_sha256() {
-        let err = expected_sha256_for_verify(None, Sha256Verify::Required).unwrap_err();
-        assert!(err.contains("SHA-256"));
-        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        assert_eq!(
-            expected_sha256_for_verify(Some(hash), Sha256Verify::Required).unwrap(),
-            Some(hash)
+    fn downloaded_run_dir_is_cleaned_up_on_drop() {
+        let scratch = std::env::temp_dir().join(format!(
+            "rusticdl-drop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir(&scratch).expect("scratch");
+        let guard = RunDirGuard::create(&scratch).expect("run dir");
+        let dir = guard.path().to_path_buf();
+        let path = dir.join("payload.bin");
+        {
+            let mut file = private_dir::create_new_file(&path).expect("payload");
+            file.write_all(b"payload").unwrap();
+        }
+        let owned = InstallerFile {
+            path,
+            guard: Some(guard),
+        };
+        assert!(
+            dir.is_dir(),
+            "run dir missing before drop: {}",
+            dir.display()
         );
+        drop(owned);
+        assert!(!dir.exists(), "run dir cleaned up: {}", dir.display());
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
