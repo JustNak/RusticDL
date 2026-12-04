@@ -31,14 +31,17 @@
 //! `SIZE_RESTORED`) itself, and reads `IsIconic` / `IsZoomed` /
 //! `IsWindowVisible` again at the display-change decision once the resume
 //! gap is closed. The gap opens on suspend, or on a resume that is not
-//! part of a suspend already in progress. The fallback deadline is
-//! [`RESUME_GAP_TIMEOUT`], armed at the first resume of that wake.
-//! `Instant` (QPC) keeps running through sleep, so the deadline does not
-//! start at suspend: the gap stays open until that resume, then for the
-//! timeout. A display change or a user command closes it sooner. A later
-//! resume of the same suspend does not open it again. A resume with no
-//! suspend behind it, after the previous gap has closed, starts a new
-//! wake. Size messages inside the gap are Windows moving the window. A
+//! part of a suspend already in progress. A suspend with no resume expires
+//! on an unbiased clock (`QueryUnbiasedInterruptTime`), which does not
+//! count sleep, so a lost resume cannot hold the gap open. Once a resume
+//! arrives, the fallback deadline is [`RESUME_GAP_TIMEOUT`], armed once
+//! from `Instant` (QPC). QPC keeps running through sleep, so that 30s
+//! starts at the resume, not at suspend, and a later resume of the same
+//! suspend does not move it. A display change or a user command closes
+//! the gap sooner. A later resume of the same suspend does not open it
+//! again. A resume with no suspend behind it, after the previous gap has
+//! closed, starts a new wake. Size messages inside the gap are Windows
+//! moving the window. A
 //! repair (`SW_MINIMIZE` / `SW_MAXIMIZE` / `SW_RESTORE`) runs only on the
 //! display change that closes a gap which is still open. Every close
 //! (timeout, display change, user command) clears those OS-change flags,
@@ -148,7 +151,12 @@ pub struct ResumeState {
     pub resume_gap: bool,
     /// Monotonic deadline for the fallback cap. `None` while a suspend gap
     /// is waiting for its first resume, so time asleep cannot expire it.
+    /// Armed once: a second resume of the same suspend does not move it.
     pub gap_deadline_ms: Option<u64>,
+    /// Awake-time deadline for a suspend that has not resumed yet.
+    /// `QueryUnbiasedInterruptTime` does not count sleep. `None` on a
+    /// resume-opened gap, which uses `gap_deadline_ms` only.
+    pub unbiased_deadline_ms: Option<u64>,
     /// Resume broadcasts still belonging to the suspend that opened this
     /// cycle. `WM_SIZE` does not change it, so a user command's size message
     /// cannot block the next resume from starting a wake.
@@ -186,6 +194,7 @@ impl ResumeState {
             display_stale: false,
             resume_gap: false,
             gap_deadline_ms: None,
+            unbiased_deadline_ms: None,
             same_wake_resumes_left: 0,
             wake_cycle: 0,
             gap_closed_cycle: 0,
@@ -275,6 +284,7 @@ static MONO_BASE: OnceLock<Instant> = OnceLock::new();
 #[cfg(test)]
 thread_local! {
     static TEST_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_UNBIASED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Test clock for [`RESUME_GAP_TIMEOUT`]. `None` uses [`Instant`].
@@ -283,21 +293,70 @@ pub fn set_test_monotonic_ms(ms: Option<u64>) {
     TEST_CLOCK.with(|cell| cell.set(ms));
 }
 
+/// Awake-time test clock. `None` uses `QueryUnbiasedInterruptTime` on
+/// Windows and stays at 0 elsewhere. It does not follow [`monotonic_ms`],
+/// so a test can advance sleep without consuming the suspend deadline.
+#[cfg(test)]
+pub fn set_test_unbiased_ms(ms: Option<u64>) {
+    TEST_UNBIASED.with(|cell| cell.set(ms));
+}
+
+/// Milliseconds the machine has been awake. Sleep does not move this.
+fn unbiased_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = TEST_UNBIASED.with(|cell| cell.get()) {
+        return ms;
+    }
+    #[cfg(windows)]
+    {
+        return query_unbiased_ms();
+    }
+    #[cfg(not(windows))]
+    {
+        // Not the QPC clock. Sleep tests advance that one by hours and
+        // must leave a not-yet-resumed suspend gap open.
+        0
+    }
+}
+
+#[cfg(windows)]
+fn query_unbiased_ms() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryUnbiasedInterruptTime(unbiased_time: *mut u64) -> i32;
+    }
+    let mut ticks_100ns = 0u64;
+    // SAFETY: `ticks_100ns` is a live out-pointer. A failed call leaves it 0.
+    let ok = unsafe { QueryUnbiasedInterruptTime(&mut ticks_100ns) };
+    if ok == 0 {
+        return 0;
+    }
+    ticks_100ns / 10_000
+}
+
 fn expire_resume_gap(state: &mut ResumeState) {
     if !state.resume_gap {
         return;
     }
-    // Unarmed until the first resume. Instant/QPC would otherwise treat the
-    // whole sleep as part of the 30s cap.
-    let Some(deadline) = state.gap_deadline_ms else {
+    // A resume already armed the QPC deadline. That is the 30s cap, and it
+    // is the only one: the unbiased deadline must not close a resumed gap.
+    if let Some(deadline) = state.gap_deadline_ms {
+        if monotonic_ms() >= deadline {
+            close_resume_gap(state, "timeout");
+        }
         return;
-    };
-    if monotonic_ms() >= deadline {
-        close_resume_gap(state, "timeout");
+    }
+    // Suspend with no resume. QPC counts the whole sleep, so this deadline
+    // is awake time only. A lost resume cannot leave the gap open forever.
+    if let Some(deadline) = state.unbiased_deadline_ms {
+        if unbiased_ms() >= deadline {
+            close_resume_gap(state, "timeout");
+        }
     }
 }
 
 fn arm_resume_deadline(state: &mut ResumeState) {
+    // Once per wake. A second resume must not push the 30s cap out.
     if state.gap_deadline_ms.is_some() {
         return;
     }
@@ -308,6 +367,7 @@ fn arm_resume_deadline(state: &mut ResumeState) {
 fn open_resume_gap(state: &mut ResumeState, reason: &'static str, arm_deadline: bool) {
     state.resume_gap = true;
     state.gap_deadline_ms = None;
+    state.unbiased_deadline_ms = None;
     if arm_deadline {
         arm_resume_deadline(state);
     }
@@ -321,6 +381,7 @@ fn open_resume_gap(state: &mut ResumeState, reason: &'static str, arm_deadline: 
 fn close_resume_gap(state: &mut ResumeState, reason: &'static str) {
     state.resume_gap = false;
     state.gap_deadline_ms = None;
+    state.unbiased_deadline_ms = None;
     state.gap_reason = reason;
     if state.wake_cycle != 0 {
         state.gap_closed_cycle = state.wake_cycle;
@@ -337,6 +398,8 @@ fn begin_suspend(state: &mut ResumeState) {
     state.wake_cycle = state.wake_cycle.saturating_add(1);
     state.same_wake_resumes_left = SAME_WAKE_RESUME_BUDGET;
     open_resume_gap(state, "suspend", false);
+    // After `open_resume_gap`, which clears this. Awake time only.
+    state.unbiased_deadline_ms = Some(unbiased_ms().saturating_add(RESUME_GAP_TIMEOUT_MS));
 }
 
 fn note_resume_broadcast(state: &mut ResumeState) {
@@ -1130,6 +1193,15 @@ fn window_is_visible(hwnd_raw: isize) -> bool {
 /// and a later resume in this wake does not open the gap again.
 #[cfg(windows)]
 pub fn end_resume_gap() {
+    note_user_title_bar_command();
+}
+
+/// Title-bar minimize and maximize are the user, including inside the
+/// post-wake gap. Close the gap before the window call so the following
+/// size message is recorded and a display change does not undo it.
+/// Does not refill the same-wake resume budget.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+pub fn note_user_title_bar_command() {
     let mut state = shared();
     close_resume_gap(&mut state, "user");
 }
@@ -2053,6 +2125,7 @@ mod tests {
     impl Drop for ClockGuard {
         fn drop(&mut self) {
             set_test_monotonic_ms(None);
+            set_test_unbiased_ms(None);
         }
     }
 
@@ -2240,6 +2313,180 @@ mod tests {
     #[test]
     fn sixty_second_sleep_does_not_close_the_gap_before_resume() {
         sleep_gap_keeps_user_state_and_repairs(60_000);
+    }
+
+    /// Suspend, no resume. Win+M (`WM_SIZE`/`SIZE_MINIMIZED`, not `SC_*`)
+    /// and an un-maximize sit inside the gap. Hours of unbiased time, then
+    /// the display-change hook's expire-then-repair, must not undo them.
+    /// Fails on c0f20138, which never arms a deadline until resume.
+    #[test]
+    fn suspend_without_resume_does_not_undo_user_minimize_or_unmaximize() {
+        set_test_monotonic_ms(Some(0));
+        set_test_unbiased_ms(Some(0));
+        let _clock = ClockGuard;
+
+        let mut open = ResumeState::shown();
+        handle_lifecycle_message(&mut open, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        handle_lifecycle_message(&mut open, WM_SIZE, SIZE_MINIMIZED);
+        assert!(
+            open.os_minimized_normal,
+            "Win+M during the suspend gap was not an OS minimize"
+        );
+        assert_eq!(
+            placement_repair(&open),
+            PlacementRepair::Restore,
+            "Win+M during the open suspend gap was not waiting on a repair"
+        );
+        set_test_unbiased_ms(Some(3_600_000));
+        expire_resume_gap(&mut open);
+        assert_eq!(
+            placement_repair(&open),
+            PlacementRepair::None,
+            "suspend without resume repaired away the user minimize"
+        );
+        assert!(
+            !open.resume_gap,
+            "suspend without resume repaired away the user minimize"
+        );
+        handle_lifecycle_message(&mut open, WM_DISPLAYCHANGE, 32);
+        assert_eq!(
+            placement_repair(&open),
+            PlacementRepair::None,
+            "suspend without resume repaired away the user minimize"
+        );
+
+        set_test_monotonic_ms(Some(0));
+        set_test_unbiased_ms(Some(0));
+        let mut zoomed = ResumeState::maximized();
+        handle_lifecycle_message(&mut zoomed, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        handle_lifecycle_message(&mut zoomed, WM_SIZE, SIZE_RESTORED);
+        assert!(
+            zoomed.os_cleared_zoom,
+            "un-maximize during the suspend gap was not recorded"
+        );
+        assert_eq!(
+            placement_repair(&zoomed),
+            PlacementRepair::Maximize,
+            "un-maximize during the open suspend gap was not waiting on a repair"
+        );
+        set_test_unbiased_ms(Some(3_600_000));
+        expire_resume_gap(&mut zoomed);
+        assert_eq!(
+            placement_repair(&zoomed),
+            PlacementRepair::None,
+            "suspend without resume repaired away the user un-maximize"
+        );
+        assert!(
+            !zoomed.resume_gap,
+            "suspend without resume repaired away the user un-maximize"
+        );
+        handle_lifecycle_message(&mut zoomed, WM_DISPLAYCHANGE, 32);
+        assert_eq!(
+            placement_repair(&zoomed),
+            PlacementRepair::None,
+            "suspend without resume repaired away the user un-maximize"
+        );
+    }
+
+    /// The post-resume cap is the literal 30000 ms, not the named constant,
+    /// and a second resume of that suspend does not move the deadline.
+    #[test]
+    fn post_resume_cap_is_30000_ms_and_a_second_resume_does_not_rearm() {
+        set_test_monotonic_ms(Some(0));
+        set_test_unbiased_ms(Some(0));
+        let _clock = ClockGuard;
+        let mut state = ResumeState::shown();
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        set_test_monotonic_ms(Some(3_600_000));
+        handle_lifecycle_message(&mut state, WM_ACTIVATEAPP, 1);
+        assert!(
+            state.resume_gap,
+            "gap closed across a 3600000 ms sleep before resume"
+        );
+        handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        assert!(state.resume_gap, "first resume closed the gap");
+        set_test_monotonic_ms(Some(3_600_000 + 30_000));
+        handle_lifecycle_message(&mut state, WM_ACTIVATEAPP, 1);
+        assert!(!state.resume_gap, "resume gap cap is not 30000 ms");
+
+        set_test_monotonic_ms(Some(0));
+        set_test_unbiased_ms(Some(0));
+        let mut again = ResumeState::shown();
+        handle_lifecycle_message(&mut again, WM_POWERBROADCAST, PBT_APMSUSPEND);
+        handle_lifecycle_message(&mut again, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+        set_test_monotonic_ms(Some(20_000));
+        handle_lifecycle_message(&mut again, WM_POWERBROADCAST, PBT_APMRESUMESUSPEND);
+        set_test_monotonic_ms(Some(30_000));
+        handle_lifecycle_message(&mut again, WM_ACTIVATEAPP, 1);
+        assert!(!again.resume_gap, "resume re-armed the 30s cap");
+    }
+
+    /// The Linux caption buttons close the gap before the size message, so
+    /// a display change does not treat that size as an OS change.
+    #[test]
+    fn title_bar_minimize_during_the_gap_is_not_undone() {
+        let _lock = lock_wake_tests();
+        set_test_monotonic_ms(Some(0));
+        set_test_unbiased_ms(Some(0));
+        let _clock = ClockGuard;
+        {
+            let mut state = shared();
+            *state = ResumeState::shown();
+            handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMSUSPEND);
+            handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+            assert!(state.resume_gap, "resume did not leave the gap open");
+        }
+        note_user_title_bar_command();
+        let mut state = shared();
+        handle_lifecycle_message(&mut state, WM_SIZE, SIZE_MINIMIZED);
+        assert!(state.iconic, "title-bar minimize was undone");
+        assert!(!state.os_minimized_normal, "title-bar minimize was undone");
+        assert_eq!(
+            placement_repair(&state),
+            PlacementRepair::None,
+            "title-bar minimize was undone"
+        );
+        handle_lifecycle_message(&mut state, WM_DISPLAYCHANGE, 32);
+        assert!(state.iconic, "title-bar minimize was undone");
+        assert_eq!(
+            placement_repair(&state),
+            PlacementRepair::None,
+            "title-bar minimize was undone"
+        );
+        *state = ResumeState::shown();
+    }
+
+    #[test]
+    fn title_bar_maximize_during_the_gap_is_not_undone() {
+        let _lock = lock_wake_tests();
+        set_test_monotonic_ms(Some(0));
+        set_test_unbiased_ms(Some(0));
+        let _clock = ClockGuard;
+        {
+            let mut state = shared();
+            *state = ResumeState::shown();
+            handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMSUSPEND);
+            handle_lifecycle_message(&mut state, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+            assert!(state.resume_gap, "resume did not leave the gap open");
+        }
+        note_user_title_bar_command();
+        let mut state = shared();
+        handle_lifecycle_message(&mut state, WM_SIZE, SIZE_MAXIMIZED);
+        assert!(state.zoomed, "title-bar maximize was undone");
+        assert!(!state.os_cleared_zoom, "title-bar maximize was undone");
+        assert_eq!(
+            placement_repair(&state),
+            PlacementRepair::None,
+            "title-bar maximize was undone"
+        );
+        handle_lifecycle_message(&mut state, WM_DISPLAYCHANGE, 32);
+        assert!(state.zoomed, "title-bar maximize was undone");
+        assert_eq!(
+            placement_repair(&state),
+            PlacementRepair::None,
+            "title-bar maximize was undone"
+        );
+        *state = ResumeState::shown();
     }
 
     /// A second `PBT_APMRESUMECRITICAL` has no `PBT_APMSUSPEND`. After the

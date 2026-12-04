@@ -102,6 +102,7 @@ fn linux_left_window_controls(window: &Window, cx: &App) -> impl IntoElement {
             false,
             cx,
             |window, _| {
+                crate::resume_window::note_user_title_bar_command();
                 window.minimize_window();
             },
         ))
@@ -115,6 +116,7 @@ fn linux_left_window_controls(window: &Window, cx: &App) -> impl IntoElement {
             false,
             cx,
             |window, _| {
+                crate::resume_window::note_user_title_bar_command();
                 window.zoom_window();
             },
         ))
@@ -465,6 +467,33 @@ mod hyprland_title_bar_tests {
             source.contains("on_hyprland || chrome_on_left")
                 || source.contains("chrome_on_left || on_hyprland"),
             "left-controls linux title bar must mount the drag region used by Hyprland"
+        );
+    }
+
+    #[test]
+    fn title_bar_caption_buttons_mark_user_intent() {
+        let source = normalized_source(SOURCE);
+        let minimize_at = source
+            .find("IconName::WindowMinimize")
+            .expect("title-bar minimize button");
+        let minimize_call = minimize_at
+            + source[minimize_at..]
+                .find("minimize_window()")
+                .expect("title-bar minimize does not mark user intent");
+        assert!(
+            source[minimize_at..minimize_call].contains("note_user_title_bar_command()"),
+            "title-bar minimize does not mark user intent"
+        );
+        let maximize_at = source
+            .find("IconName::WindowMaximize")
+            .expect("title-bar maximize button");
+        let zoom_call = maximize_at
+            + source[maximize_at..]
+                .find("zoom_window()")
+                .expect("title-bar maximize does not mark user intent");
+        assert!(
+            source[maximize_at..zoom_call].contains("note_user_title_bar_command()"),
+            "title-bar maximize does not mark user intent"
         );
     }
 }

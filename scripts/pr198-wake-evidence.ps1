@@ -56,6 +56,10 @@ function Get-WakeCsvResult([string]$Path, [string]$ExpectedSha) {
                 Visible = $cols[2]
                 Iconic  = $cols[3]
                 Zoomed  = $cols[4]
+                Left    = $cols[5]
+                Top     = $cols[6]
+                Right   = $cols[7]
+                Bottom  = $cols[8]
             })
     }
     $wake = @($rows | Where-Object { $_.Phase -eq "wake" })
@@ -82,8 +86,29 @@ function Get-WakeCsvResult([string]$Path, [string]$ExpectedSha) {
             }
         }
     }
+    # Replay: wake rows keep the baseline rect and iconic flag. The
+    # minimized flip keeps the token above. Tray-hidden is visibility only.
+    if (-not $leaf.StartsWith("tray-hidden")) {
+        foreach ($row in $wake) {
+            if ($row.Left -ne $baseline[0].Left -or $row.Top -ne $baseline[0].Top -or $row.Right -ne $baseline[0].Right -or $row.Bottom -ne $baseline[0].Bottom) {
+                return "wake rect mismatch"
+            }
+            if (-not $leaf.StartsWith("minimized") -and $row.Iconic -ne $baseline[0].Iconic) {
+                return "wake iconic mismatch"
+            }
+        }
+    }
     if ($leaf.StartsWith("maximized") -and $settled[-1].Zoomed -eq "0") {
         return "maximized ends normal"
+    }
+    if ($leaf.StartsWith("maximized")) {
+        $end = $settled[-1]
+        if ($end.Left -ne $baseline[0].Left -or $end.Top -ne $baseline[0].Top -or $end.Right -ne $baseline[0].Right -or $end.Bottom -ne $baseline[0].Bottom) {
+            return "maximized wrong rect"
+        }
+    }
+    if ($leaf.StartsWith("open") -and $settled[-1].Iconic -ne "0") {
+        return "open ends iconic"
     }
     return "pass"
 }
@@ -114,7 +139,9 @@ if ($SelfTest) {
         @{ File = "no-wake-rows.csv"; Result = "no wake rows"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,0,0,0,10,10`r`n100,settled,1,0,0,0,0,10,10`r`n" },
         @{ File = "empty.csv"; Result = "empty file"; Body = $null },
         @{ File = "header-only.csv"; Result = "header-only file"; Body = "# sha=$expect`r`n$header`r`n" },
-        @{ File = "maximized-ends-normal.csv"; Result = "maximized ends normal"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,1,-8,-8,1032,728`r`n0,wake,1,0,1,-8,-8,1032,728`r`n100,settled,1,0,0,0,0,10,10`r`n" }
+        @{ File = "maximized-ends-normal.csv"; Result = "maximized ends normal"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,1,-8,-8,1032,728`r`n0,wake,1,0,1,-8,-8,1032,728`r`n100,settled,1,0,0,0,0,10,10`r`n" },
+        @{ File = "open-ends-iconic.csv"; Result = "open ends iconic"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,0,0,0,10,10`r`n0,wake,1,0,0,0,0,10,10`r`n100,settled,1,1,0,0,0,10,10`r`n" },
+        @{ File = "maximized-wrong-rect.csv"; Result = "maximized wrong rect"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,1,-8,-8,1032,728`r`n0,wake,1,0,1,-8,-8,1032,728`r`n100,settled,1,0,1,0,0,100,100`r`n" }
     )
     $mismatches = 0
     foreach ($case in $cases) {
