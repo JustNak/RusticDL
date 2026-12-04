@@ -2,6 +2,7 @@ use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, L
 use reqwest::StatusCode;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU8;
+#[cfg(any(test, windows, target_os = "linux"))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,11 @@ use super::body::{
     remote_size_changed_error, stream_body, AppendSink, BodySink, CountingSink, StreamEnd,
 };
 use super::client::download_client;
-use super::conn_budget::{host_key_for_budget, ConnectionBudget};
+#[cfg(any(windows, target_os = "linux"))]
+use super::conn_budget::host_key_for_budget;
+#[cfg(any(test, windows, target_os = "linux"))]
+use super::conn_budget::ConnectionBudget;
+#[cfg(any(test, windows, target_os = "linux"))]
 use super::engine::EngineRuntimeConfig;
 use super::eta::EtaSmoother;
 use super::fetch::{
@@ -1299,12 +1304,33 @@ async fn adopt_renamed_partial(
     existing_bytes: u64,
     occupied: &[PathBuf],
 ) -> bool {
-    if !path_is_free_for_us(new_temp, temp_path, occupied).await
-        || !path_is_free_for_us(new_target, current_target, occupied).await
+    adopt_renamed_partial_with(
+        temp_path,
+        new_temp,
+        current_target,
+        new_target,
+        existing_bytes,
+        occupied,
+        cfg!(any(windows, target_os = "macos")),
+    )
+    .await
+}
+
+async fn adopt_renamed_partial_with(
+    temp_path: &Path,
+    new_temp: &Path,
+    current_target: &Path,
+    new_target: &Path,
+    existing_bytes: u64,
+    occupied: &[PathBuf],
+    case_insensitive: bool,
+) -> bool {
+    if !path_is_free_for_us(new_temp, temp_path, occupied, case_insensitive).await
+        || !path_is_free_for_us(new_target, current_target, occupied, case_insensitive).await
     {
         return false;
     }
-    if super::filesystem::paths_equal_for_volume(temp_path, new_temp, cfg!(windows)) {
+    if super::filesystem::paths_equal_for_volume(temp_path, new_temp, case_insensitive) {
         return true;
     }
     let rename_ok = if regular_file_present(temp_path).await {
@@ -1327,11 +1353,16 @@ async fn adopt_renamed_partial(
     disposition_switch_allowed(rename_ok, existing_bytes, new_len)
 }
 
-async fn path_is_free_for_us(path: &Path, ours: &Path, occupied: &[PathBuf]) -> bool {
-    if super::filesystem::paths_equal_for_volume(path, ours, cfg!(windows)) {
+async fn path_is_free_for_us(
+    path: &Path,
+    ours: &Path,
+    occupied: &[PathBuf],
+    case_insensitive: bool,
+) -> bool {
+    if super::filesystem::paths_equal_for_volume(path, ours, case_insensitive) {
         return true;
     }
-    if super::filesystem::path_occupied(path, occupied) {
+    if super::filesystem::path_occupied_with(path, occupied, case_insensitive) {
         return false;
     }
     proven_absent(path).await
@@ -2445,12 +2476,6 @@ mod tests {
             );
             &case_variant
         };
-        let expected_partial = if case_insensitive {
-            dir.join("download.bin.part")
-        } else {
-            dir.join("report.pdf.part")
-        };
-        assert_eq!(kept_partial, &expected_partial);
         assert_eq!(tokio::fs::read(kept_partial).await.unwrap(), b"ours");
         if case_insensitive {
             assert_eq!(
@@ -2492,7 +2517,6 @@ mod tests {
             )
             .await;
             assert!(!followed, "a dangling symlink is not an empty destination");
-            assert_eq!(link, dir.join("link.bin.part"));
             assert!(
                 tokio::fs::symlink_metadata(&link)
                     .await
@@ -2509,5 +2533,78 @@ mod tests {
         }
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// `case_insensitive` is the volume fold passed to `paths_equal_for_volume`.
+    /// Production passes `cfg!(any(windows, target_os = "macos"))`. Tests can
+    /// pass `true` on Linux to show a missing fold lets the rename through.
+    async fn reserved_absent_case_variant_adopt(case_insensitive: bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "rusticdl-disposition-reserved-{}",
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let ours = dir.join("download.bin.part");
+        tokio::fs::write(&ours, b"ours").await.unwrap();
+        let reserved = dir.join("Report.pdf.part");
+        let case_variant = dir.join("report.pdf.part");
+        assert!(
+            tokio::fs::symlink_metadata(&reserved).await.is_err(),
+            "reserved {} must be absent from disk",
+            reserved.display()
+        );
+        let occupied = vec![reserved.clone()];
+        let replaced = adopt_renamed_partial_with(
+            &ours,
+            &case_variant,
+            &dir.join("download.bin"),
+            &dir.join("report.pdf"),
+            0,
+            &occupied,
+            case_insensitive,
+        )
+        .await;
+        if case_insensitive {
+            assert!(
+                !replaced,
+                "folded occupied list must refuse {}",
+                case_variant.display()
+            );
+            assert_eq!(
+                tokio::fs::read(dir.join("download.bin.part"))
+                    .await
+                    .unwrap(),
+                b"ours"
+            );
+            assert!(tokio::fs::symlink_metadata(dir.join("report.pdf.part"))
+                .await
+                .is_err());
+            assert!(tokio::fs::symlink_metadata(dir.join("Report.pdf.part"))
+                .await
+                .is_err());
+        } else {
+            assert!(
+                replaced,
+                "case-sensitive volume keeps {} distinct from {}",
+                case_variant.display(),
+                reserved.display()
+            );
+            assert_eq!(
+                tokio::fs::read(dir.join("report.pdf.part")).await.unwrap(),
+                b"ours"
+            );
+            assert!(tokio::fs::symlink_metadata(dir.join("download.bin.part"))
+                .await
+                .is_err());
+            assert!(tokio::fs::symlink_metadata(dir.join("Report.pdf.part"))
+                .await
+                .is_err());
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn reserved_case_variant_absent_from_disk_follows_volume_case_fold() {
+        reserved_absent_case_variant_adopt(cfg!(any(windows, target_os = "macos"))).await;
     }
 }

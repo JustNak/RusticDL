@@ -135,8 +135,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Clippy
-        # Advisory for now: the codebase has pre-existing style lints.
-        # Fail only on hard errors; tighten to `-D warnings` later.
         run: cargo clippy --workspace --all-targets
 
       - name: Test
@@ -149,14 +147,27 @@ jobs:
 
       - name: Verify Mach-O min OS and arch
         run: |
+          set -euo pipefail
           bin="target/release/rusticdl"
           file "$bin"
           echo "=== vtool -show-build $bin ==="
-          vtool -show-build "$bin" | tee "$RUNNER_TEMP/vtool-build.txt"
+          set +e
+          vtool -show-build "$bin" >"$RUNNER_TEMP/vtool-build.txt"
+          vtool_status=$?
+          set -e
+          cat "$RUNNER_TEMP/vtool-build.txt"
+          test "$vtool_status" -eq 0
+          platform_count=$(grep -F -c -x ' platform MACOS' "$RUNNER_TEMP/vtool-build.txt" || true)
+          minos_count=$(grep -F -c -x '    minos 12.0' "$RUNNER_TEMP/vtool-build.txt" || true)
+          echo "platform MACOS count=${platform_count}"
+          echo "minos 12.0 count=${minos_count}"
+          test "$platform_count" -eq 1
+          test "$minos_count" -eq 1
           echo "=== lipo -archs $bin ==="
           lipo -archs "$bin" | tee "$RUNNER_TEMP/lipo-archs.txt"
-          grep -F -x '    minos 12.0' "$RUNNER_TEMP/vtool-build.txt"
-          grep -F -x 'arm64' "$RUNNER_TEMP/lipo-archs.txt"
+          arch=$(tr -d '\r' <"$RUNNER_TEMP/lipo-archs.txt")
+          printf '%s\n' "$arch"
+          test "$arch" = "arm64"
 
   extension:
     name: Extension

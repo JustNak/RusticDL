@@ -230,28 +230,18 @@ fn open_unix_socket_with_retry(
 
 #[cfg(windows)]
 fn open_pipe(pipe_path: &str) -> std::io::Result<std::fs::File> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OVERLAPPED matches the Tokio server pipe mode.
-        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_OVERLAPPED matches the Tokio server pipe mode.
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
-        wait_named_pipe(pipe_path, 1_000);
+    wait_named_pipe(pipe_path, 1_000);
 
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_OVERLAPPED)
-            .open(pipe_path)
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe_path)
-    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .open(pipe_path)
 }
 
 #[cfg(windows)]

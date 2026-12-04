@@ -270,11 +270,21 @@ pub(crate) fn paths_equal_for_volume(left: &Path, right: &Path, case_insensitive
 }
 
 pub(crate) fn same_occupied_path(left: &Path, right: &Path) -> bool {
-    paths_equal_for_volume(left, right, cfg!(windows))
+    paths_equal_for_volume(left, right, cfg!(any(windows, target_os = "macos")))
 }
 
 pub(crate) fn path_occupied(path: &Path, occupied: &[PathBuf]) -> bool {
-    occupied.iter().any(|other| same_occupied_path(other, path))
+    path_occupied_with(path, occupied, cfg!(any(windows, target_os = "macos")))
+}
+
+pub(crate) fn path_occupied_with(
+    path: &Path,
+    occupied: &[PathBuf],
+    case_insensitive: bool,
+) -> bool {
+    occupied
+        .iter()
+        .any(|other| paths_equal_for_volume(other, path, case_insensitive))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -721,10 +731,7 @@ fn occupied_union_hits(
     occupied_targets: &[PathBuf],
     occupied_temps: &[PathBuf],
 ) -> bool {
-    occupied_targets
-        .iter()
-        .chain(occupied_temps.iter())
-        .any(|occupied| same_occupied_path(occupied, path))
+    path_occupied(path, occupied_targets) || path_occupied(path, occupied_temps)
 }
 
 fn paths_are_taken(
@@ -1815,10 +1822,10 @@ mod tests {
             &[],
             FilenameConflictPolicy::Uniquify,
         );
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             assert!(
                 !paths_equal_for_volume(&target, &occupied_targets[0], true),
-                "Windows must not share one .part across case variants, got {}",
+                "case-insensitive volume must not share one .part across case variants, got {}",
                 target.display()
             );
             assert!(!paths_equal_for_volume(&temp, &occupied_temps[0], true));
@@ -1885,10 +1892,10 @@ mod tests {
             &[],
             FilenameConflictPolicy::Uniquify,
         );
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             assert!(
                 !paths_equal_for_volume(&target, &occupied_temps[0], true),
-                "Windows must case-fold a new final path against another temp, got {}",
+                "case-insensitive volume must fold a new final path against another temp, got {}",
                 target.display()
             );
         } else {
