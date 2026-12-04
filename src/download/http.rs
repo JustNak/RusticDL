@@ -26,13 +26,17 @@ use super::filesystem::{
     clear_rejected_partial, ensure_parent_directory, metadata_len, move_to_final_path,
     parse_content_disposition_filename, remove_partial, sanitize_filename, RejectedPartialClear,
 };
-use super::handoff::{session_url_after_auth_denied, HandoffAuth};
+use super::handoff::session_url_after_auth_denied;
+#[cfg(any(windows, target_os = "linux"))]
+use super::handoff::HandoffAuth;
 use super::job::{
     download_error, ContentValidators, DownloadError, DownloadOutcome, FailureCategory, Job,
 };
+#[cfg(any(test, windows, target_os = "linux"))]
+use super::progress::NoopIdentity;
 use super::progress::{
-    CommitIdentity, IdentityCommit, MapUpdate, NoopIdentity, ProgressHint, ProgressTick,
-    TransferEvent, TransferEventCallback,
+    CommitIdentity, IdentityCommit, MapUpdate, ProgressHint, ProgressTick, TransferEvent,
+    TransferEventCallback,
 };
 use super::resume::{resume_oracle, ResumeOracle};
 use super::verify::verify_sha256_if_expected;
@@ -2605,5 +2609,71 @@ mod tests {
     #[tokio::test]
     async fn reserved_case_variant_absent_from_disk_follows_volume_case_fold() {
         reserved_absent_case_variant_adopt(cfg!(any(windows, target_os = "macos"))).await;
+    }
+
+    /// Calls the production wrapper, whose fold flag is
+    /// `cfg!(any(windows, target_os = "macos"))`. Reverting that flag to
+    /// `cfg!(windows)` changes this test on macOS.
+    #[tokio::test]
+    async fn reserved_case_variant_absent_from_disk_uses_production_wrapper() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusticdl-disposition-wrapper-{}",
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let ours = dir.join("download.bin.part");
+        tokio::fs::write(&ours, b"ours").await.unwrap();
+        let reserved = dir.join("Report.pdf.part");
+        assert!(
+            tokio::fs::symlink_metadata(&reserved).await.is_err(),
+            "reserved {} must be absent from disk",
+            reserved.display()
+        );
+        let occupied = vec![reserved];
+        let replaced = adopt_renamed_partial(
+            &ours,
+            &dir.join("report.pdf.part"),
+            &dir.join("download.bin"),
+            &dir.join("report.pdf"),
+            0,
+            &occupied,
+        )
+        .await;
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(
+                !replaced,
+                "production fold must refuse {}",
+                dir.join("report.pdf.part").display()
+            );
+            assert_eq!(
+                tokio::fs::read(dir.join("download.bin.part"))
+                    .await
+                    .unwrap(),
+                b"ours"
+            );
+            assert!(tokio::fs::symlink_metadata(dir.join("report.pdf.part"))
+                .await
+                .is_err());
+            assert!(tokio::fs::symlink_metadata(dir.join("Report.pdf.part"))
+                .await
+                .is_err());
+        } else {
+            assert!(
+                replaced,
+                "case-sensitive volume renames onto {}",
+                dir.join("report.pdf.part").display()
+            );
+            assert_eq!(
+                tokio::fs::read(dir.join("report.pdf.part")).await.unwrap(),
+                b"ours"
+            );
+            assert!(tokio::fs::symlink_metadata(dir.join("download.bin.part"))
+                .await
+                .is_err());
+            assert!(tokio::fs::symlink_metadata(dir.join("Report.pdf.part"))
+                .await
+                .is_err());
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
