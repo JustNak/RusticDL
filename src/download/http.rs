@@ -59,6 +59,7 @@ pub use super::context::TransferContext;
 pub(crate) use super::fetch::control_outcome;
 pub use super::fetch::store_control;
 
+#[cfg(any(windows, target_os = "linux"))]
 pub async fn run_http_download(
     job: &Job,
     limiter: Arc<GlobalBandwidthLimiter>,
@@ -2428,12 +2429,37 @@ mod tests {
             &occupied,
         )
         .await;
-        if cfg!(windows) {
-            assert!(!replaced, "Windows case-fold must refuse the other .part");
-            assert_eq!(tokio::fs::read(&ours).await.unwrap(), b"ours");
+        // macOS APFS (and Windows) are case-insensitive, so `report.pdf.part`
+        // is the other part. The guard must refuse before renaming.
+        let case_insensitive = cfg!(any(windows, target_os = "macos"));
+        let kept_partial = if case_insensitive {
+            assert!(
+                !replaced,
+                "case-insensitive volume must refuse a case-variant of another .part"
+            );
+            &ours
         } else {
-            assert!(replaced, "Linux keeps byte-wise distinct case variants");
-            assert_eq!(tokio::fs::read(&case_variant).await.unwrap(), b"ours");
+            assert!(
+                replaced,
+                "case-sensitive volume keeps byte-wise distinct case variants"
+            );
+            &case_variant
+        };
+        let expected_partial = if case_insensitive {
+            dir.join("download.bin.part")
+        } else {
+            dir.join("report.pdf.part")
+        };
+        assert_eq!(kept_partial, &expected_partial);
+        assert_eq!(tokio::fs::read(kept_partial).await.unwrap(), b"ours");
+        if case_insensitive {
+            assert_eq!(
+                tokio::fs::read(&case_variant).await.unwrap(),
+                b"other",
+                "case-variant path must still be the other part"
+            );
+        } else {
+            assert!(tokio::fs::symlink_metadata(&ours).await.is_err());
             tokio::fs::write(&ours, b"ours").await.unwrap();
         }
         assert_eq!(tokio::fs::read(&other_part).await.unwrap(), b"other");
@@ -2466,6 +2492,16 @@ mod tests {
             )
             .await;
             assert!(!followed, "a dangling symlink is not an empty destination");
+            assert_eq!(link, dir.join("link.bin.part"));
+            assert!(
+                tokio::fs::symlink_metadata(&link)
+                    .await
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "adopt must leave the symlink in place"
+            );
+            assert_eq!(tokio::fs::read(&ours).await.unwrap(), b"ours");
             assert!(
                 tokio::fs::symlink_metadata(&outside).await.is_err(),
                 "adopt must not create the symlink target"

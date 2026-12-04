@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::path::PathBuf;
 
 pub fn apply_app_icon(window: &gpui::Window) {
@@ -65,6 +66,7 @@ pub fn apply_app_icon(window: &gpui::Window) {
     }
 }
 
+#[cfg(windows)]
 fn resolve_icon_path() -> Option<PathBuf> {
     use crate::branding::APP_ICON_ICO;
     let candidates = [

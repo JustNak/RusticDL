@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use crate::branding::APP_NAME;
 
 /// Command-line flag written into the startup entry when "start minimized" is on.

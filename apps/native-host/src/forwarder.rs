@@ -228,6 +228,7 @@ fn open_unix_socket_with_retry(
     retry_open(|| std::os::unix::net::UnixStream::connect(socket_path))
 }
 
+#[cfg(windows)]
 fn open_pipe(pipe_path: &str) -> std::io::Result<std::fs::File> {
     #[cfg(windows)]
     {

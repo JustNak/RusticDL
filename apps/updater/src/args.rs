@@ -10,6 +10,7 @@ pub struct UpdaterArgs {
     #[allow(dead_code)] // reserved for richer UI copy / logs
     pub from_version: Option<String>,
     pub to_version: Option<String>,
+    #[cfg(windows)]
     pub release_page: Option<String>,
     pub expected_size: Option<u64>,
     pub expected_sha256: Option<String>,
@@ -28,6 +29,7 @@ impl UpdaterArgs {
         let mut app_exe = None;
         let mut from_version = None;
         let mut to_version = None;
+        #[cfg(windows)]
         let mut release_page = None;
         let mut expected_size = None;
         let mut expected_sha256 = None;
@@ -54,7 +56,17 @@ impl UpdaterArgs {
                 "--app-exe" => app_exe = Some(PathBuf::from(next("--app-exe")?)),
                 "--from-version" => from_version = Some(next("--from-version")?),
                 "--to-version" => to_version = Some(next("--to-version")?),
-                "--release-page" => release_page = Some(next("--release-page")?),
+                "--release-page" => {
+                    let page = next("--release-page")?;
+                    #[cfg(windows)]
+                    {
+                        release_page = Some(page);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = page;
+                    }
+                }
                 "--expected-size" => {
                     let raw = next("--expected-size")?;
                     expected_size = Some(
@@ -96,6 +108,7 @@ impl UpdaterArgs {
             app_exe,
             from_version,
             to_version,
+            #[cfg(windows)]
             release_page,
             expected_size,
             expected_sha256,

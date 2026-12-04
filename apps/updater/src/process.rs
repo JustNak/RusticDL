@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::ui::ProgressSink;
 
+#[cfg(windows)]
 const MUTEX_NAME: &str = "Local\\RusticDL.Updater";
 
 pub fn try_acquire_single_instance() -> bool {
