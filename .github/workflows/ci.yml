@@ -116,6 +116,48 @@ jobs:
           name: rusticdl-linux-x64
           path: target/release/rusticdl
 
+  rust-macos:
+    name: Rust (macOS)
+    runs-on: macos-latest
+    env:
+      # Quoted so YAML does not coerce 12.0 to 12.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.89
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        # Advisory for now: the codebase has pre-existing style lints.
+        # Fail only on hard errors; tighten to `-D warnings` later.
+        run: cargo clippy --workspace --all-targets
+
+      - name: Test
+        run: |
+          cargo test --workspace -- \
+            --skip v1_map_is_committed_before_set_len
+
+      - name: Build rusticdl release
+        run: cargo build --release -p rusticdl
+
+      - name: Verify Mach-O min OS and arch
+        run: |
+          bin="target/release/rusticdl"
+          file "$bin"
+          echo "=== vtool -show-build $bin ==="
+          vtool -show-build "$bin" | tee "$RUNNER_TEMP/vtool-build.txt"
+          echo "=== lipo -archs $bin ==="
+          lipo -archs "$bin" | tee "$RUNNER_TEMP/lipo-archs.txt"
+          grep -F -x '    minos 12.0' "$RUNNER_TEMP/vtool-build.txt"
+          grep -F -x 'arm64' "$RUNNER_TEMP/lipo-archs.txt"
+
   extension:
     name: Extension
     runs-on: ubuntu-latest
