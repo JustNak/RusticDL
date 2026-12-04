@@ -125,14 +125,14 @@ Usage:
 
 Options:
   --download-url <url>       Download NSIS setup from this URL
-  --installer-path <path>    Use a local setup binary
+  --installer-path <path>    Use a local setup binary (requires --expected-sha256)
   --wait-pid <pid>           Wait for this process to exit before installing
   --app-exe <path>           Path to rusticdl.exe to relaunch
   --from-version <semver>    Current version (UI)
   --to-version <semver>      Target version (UI)
   --release-page <url>       Opened when the update fails
   --expected-size <bytes>    Optional Content-Length hint
-  --expected-sha256 <hex>    Required on Linux; used on Windows when SHA256SUMS has setup.exe
+  --expected-sha256 <hex>    Required. Exactly 64 hex characters from SHA256SUMS
   --wait-timeout-secs <n>    Max seconds to wait for main exit (default 90)
 "#
     .trim()

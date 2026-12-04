@@ -1,12 +1,12 @@
 //! Update pipeline: download/resolve → close rusticdl → install → relaunch.
 
 use crate::args::UpdaterArgs;
-use crate::download::{download_installer, resolve_local_installer};
+use crate::download::{download_installer, resolve_local_installer, InstallerFile};
 use crate::install::{apply_update_package, relaunch_app};
 use crate::process::{close_app_for_replace, WaitError};
 use crate::ui::ProgressSink;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -72,12 +72,13 @@ trait UpdateDriver {
         expected_size: Option<u64>,
         expected_sha256: Option<&str>,
         progress: &dyn ProgressSink,
-    ) -> Result<PathBuf, String>;
+    ) -> Result<InstallerFile, String>;
     fn resolve_local(
         &mut self,
         path: &Path,
+        expected_sha256: Option<&str>,
         progress: &dyn ProgressSink,
-    ) -> Result<PathBuf, String>;
+    ) -> Result<InstallerFile, String>;
     fn close_app(
         &mut self,
         wait_pid: Option<u32>,
@@ -103,17 +104,18 @@ impl UpdateDriver for RealDriver {
         expected_size: Option<u64>,
         expected_sha256: Option<&str>,
         progress: &dyn ProgressSink,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<InstallerFile, String> {
         download_installer(url, expected_size, expected_sha256, progress)
     }
 
     fn resolve_local(
         &mut self,
         path: &Path,
+        expected_sha256: Option<&str>,
         progress: &dyn ProgressSink,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<InstallerFile, String> {
         progress.set_status("Preparing installer…".into());
-        resolve_local_installer(path)
+        resolve_local_installer(path, expected_sha256).map(InstallerFile::local)
     }
 
     fn close_app(
@@ -150,19 +152,19 @@ fn run_update_with(
     progress: &dyn ProgressSink,
     driver: &mut dyn UpdateDriver,
 ) -> UpdateOutcome {
-    let installer_path = if let Some(url) = &args.download_url {
+    let installer = if let Some(url) = &args.download_url {
         match driver.download(
             url,
             args.expected_size,
             args.expected_sha256.as_deref(),
             progress,
         ) {
-            Ok(path) => path,
+            Ok(file) => file,
             Err(e) => return UpdateOutcome::DownloadFailed(e),
         }
     } else if let Some(path) = &args.installer_path {
-        match driver.resolve_local(path, progress) {
-            Ok(path) => path,
+        match driver.resolve_local(path, args.expected_sha256.as_deref(), progress) {
+            Ok(file) => file,
             Err(e) => return UpdateOutcome::DownloadFailed(e),
         }
     } else {
@@ -178,7 +180,7 @@ fn run_update_with(
         return UpdateOutcome::WaitTimeout;
     }
 
-    if let Err(e) = driver.install(&installer_path, &args.app_exe, progress) {
+    if let Err(e) = driver.install(installer.path(), &args.app_exe, progress) {
         return UpdateOutcome::InstallFailed(e);
     }
 
@@ -247,18 +249,19 @@ mod tests {
             _expected_size: Option<u64>,
             _expected_sha256: Option<&str>,
             _progress: &dyn ProgressSink,
-        ) -> Result<PathBuf, String> {
+        ) -> Result<InstallerFile, String> {
             self.push(Call::Download);
-            Ok(PathBuf::from("setup.exe"))
+            Ok(InstallerFile::local(PathBuf::from("setup.exe")))
         }
 
         fn resolve_local(
             &mut self,
             path: &Path,
+            _expected_sha256: Option<&str>,
             _progress: &dyn ProgressSink,
-        ) -> Result<PathBuf, String> {
+        ) -> Result<InstallerFile, String> {
             self.push(Call::ResolveLocal);
-            Ok(path.to_path_buf())
+            Ok(InstallerFile::local(path.to_path_buf()))
         }
 
         fn close_app(
@@ -414,5 +417,78 @@ mod tests {
                 Call::Install,
             ]
         );
+    }
+
+    #[test]
+    fn local_installer_missing_sha256_is_rejected() {
+        for (label, extra) in [
+            ("absent", Vec::<&str>::new()),
+            ("blank", vec!["--expected-sha256", "   "]),
+        ] {
+            let mut argv = vec![
+                "--app-exe",
+                "rusticdl.exe",
+                "--installer-path",
+                "missing-setup.bin",
+            ];
+            argv.extend(extra);
+            let args = UpdaterArgs::parse(argv).expect("parse");
+            let outcome = super::run_update_with(&args, &NoopProgress, &mut super::RealDriver);
+            let err = match outcome {
+                UpdateOutcome::DownloadFailed(err) => err,
+                other => panic!("expected missing SHA-256 for {label}, got {other:?}"),
+            };
+            assert!(
+                err.contains("missing SHA-256"),
+                "expected missing SHA-256 for {label}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_installer_checksum_mismatch_is_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusticdl-local-sha-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir(&dir).expect("scratch");
+        let path = dir.join("setup.bin");
+        std::fs::write(&path, b"local-installer").unwrap();
+        let args = UpdaterArgs::parse([
+            "--app-exe",
+            "rusticdl.exe",
+            "--installer-path",
+            path.to_str().unwrap(),
+            "--expected-sha256",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ])
+        .expect("parse");
+        let outcome = run_update_with(&args, &NoopProgress, &mut RealDriver);
+        let err = match outcome {
+            UpdateOutcome::DownloadFailed(err) => err,
+            other => panic!(
+                "expected SHA-256 mismatch for {}, got {other:?}",
+                path.display()
+            ),
+        };
+        assert!(
+            err.contains("SHA-256 mismatch"),
+            "expected SHA-256 mismatch, got {err}"
+        );
+        assert!(
+            err.contains(&path.display().to_string()),
+            "expected path {}, got {err}",
+            path.display()
+        );
+        assert!(
+            path.is_file(),
+            "local installer was removed: {}",
+            path.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
