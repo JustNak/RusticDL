@@ -122,7 +122,24 @@ pub(crate) fn cleanup_run_dir(path: &Path) -> Result<(), String> {
     }
 }
 
+// Tests pin the directory name so they can name the path before the call.
+// Production leaves this unset and always draws a fresh name.
+#[cfg(test)]
+thread_local! {
+    static FIXED_RUN_NAME: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)] // called from the updater crate, which compiles this file via #[path]
+pub(crate) fn set_fixed_run_name(name: Option<&'static str>) {
+    FIXED_RUN_NAME.with(|slot| slot.set(name));
+}
+
 fn random_run_name() -> Result<String, String> {
+    #[cfg(test)]
+    if let Some(name) = FIXED_RUN_NAME.with(|slot| slot.get()) {
+        return Ok(name.to_string());
+    }
     let mut bytes = [0u8; RANDOM_BYTES];
     fill_random(&mut bytes)?;
     const HEX: &[u8; 16] = b"0123456789abcdef";

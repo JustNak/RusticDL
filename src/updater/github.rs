@@ -276,7 +276,7 @@ pub fn resolve_setup_sha256(sums_text: Option<&str>, asset_name: &str) -> Result
     let text = sums_text.ok_or_else(|| {
         "Release has no SHA256SUMS asset. Refuse to install an unverified update.".to_string()
     })?;
-    parse_sha256sums(text, asset_name).ok_or_else(|| {
+    parse_sha256sums(text, asset_name)?.ok_or_else(|| {
         format!(
             "SHA256SUMS has no entry for {asset_name}. Refuse to install an unverified archive."
         )
@@ -284,24 +284,33 @@ pub fn resolve_setup_sha256(sums_text: Option<&str>, asset_name: &str) -> Result
 }
 
 /// Parse a GNU `sha256sum` listing and return the hash for `file_name`.
-pub fn parse_sha256sums(text: &str, file_name: &str) -> Option<String> {
+///
+/// Two lines for the same basename fail closed. A fetch error never reaches here.
+pub fn parse_sha256sums(text: &str, file_name: &str) -> Result<Option<String>, String> {
+    let mut found = None;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
+        let Some(hash) = parts.next() else { continue };
+        let Some(name) = parts.next() else { continue };
+        let name = name.trim_start_matches('*');
         if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
         let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
         if base.eq_ignore_ascii_case(file_name) {
-            return Some(hash.to_ascii_lowercase());
+            if found.is_some() {
+                return Err(format!(
+                    "SHA256SUMS lists {file_name} more than once. Refuse to install an unverified archive."
+                ));
+            }
+            found = Some(hash.to_ascii_lowercase());
         }
     }
-    None
+    Ok(found)
 }
 
 /// Open the releases list in the default browser (includes nightly pre-releases).
@@ -392,23 +401,50 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *other.bin
 "
         );
         assert_eq!(
-            parse_sha256sums(&text, LINUX_TARBALL_ASSET_NAME).as_deref(),
+            parse_sha256sums(&text, LINUX_TARBALL_ASSET_NAME)
+                .expect("parse")
+                .as_deref(),
             Some(TARBALL_HASH)
         );
-        assert!(parse_sha256sums(&text, SETUP_ASSET_NAME).is_none());
+        assert!(parse_sha256sums(&text, SETUP_ASSET_NAME)
+            .expect("parse")
+            .is_none());
     }
 
     #[test]
     fn parse_sha256sums_reads_appended_windows_setup_line() {
         let merged = format!("{}{}", tarball_only_sums(), windows_setup_sums());
         assert_eq!(
-            parse_sha256sums(&merged, LINUX_TARBALL_ASSET_NAME).as_deref(),
+            parse_sha256sums(&merged, LINUX_TARBALL_ASSET_NAME)
+                .expect("parse")
+                .as_deref(),
             Some(TARBALL_HASH)
         );
         assert_eq!(
-            parse_sha256sums(&merged, SETUP_ASSET_NAME).as_deref(),
+            parse_sha256sums(&merged, SETUP_ASSET_NAME)
+                .expect("parse")
+                .as_deref(),
             Some(SETUP_HASH)
         );
+    }
+
+    #[test]
+    fn duplicate_sha256sums_line_is_rejected() {
+        let listed_twice = format!(
+            "{SETUP_HASH}  {SETUP_ASSET_NAME}\n{TARBALL_HASH}  {}\n",
+            SETUP_ASSET_NAME.to_ascii_lowercase()
+        );
+        let expected = format!(
+            "SHA256SUMS lists {SETUP_ASSET_NAME} more than once. Refuse to install an unverified archive."
+        );
+        let err =
+            parse_sha256sums(&listed_twice, SETUP_ASSET_NAME).expect_err("two lines for one asset");
+        assert_eq!(err, expected, "expected {expected}, got {err}");
+        let err = match resolve_setup_sha256(Some(&listed_twice), SETUP_ASSET_NAME) {
+            Ok(got) => panic!("expected {expected}, got success {got}"),
+            Err(err) => err,
+        };
+        assert_eq!(err, expected, "expected {expected}, got {err}");
     }
 
     #[test]
@@ -421,10 +457,12 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *other.bin
 
     #[test]
     fn listed_sha256sums_fetch_error_fails() {
-        let loaded = Err("GitHub returned 502 while downloading SHA256SUMS.".to_string());
-        let err = setup_sha256_from_loaded(loaded, SETUP_ASSET_NAME)
-            .expect_err("listed SHA256SUMS fetch error must fail the check");
-        assert!(err.contains("SHA256SUMS"), "expected SHA256SUMS, got {err}");
+        let fetch_error = "GitHub returned 502 while downloading SHA256SUMS.";
+        let err = match setup_sha256_from_loaded(Err(fetch_error.to_string()), SETUP_ASSET_NAME) {
+            Ok(got) => panic!("expected {fetch_error}, got success {got}"),
+            Err(err) => err,
+        };
+        assert_eq!(err, fetch_error, "expected {fetch_error}, got {err}");
     }
 
     #[test]
@@ -511,12 +549,16 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *other.bin
         let merged = std::fs::read_to_string(&dest).expect("merged");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
-            parse_sha256sums(&merged, LINUX_TARBALL_ASSET_NAME).as_deref(),
+            parse_sha256sums(&merged, LINUX_TARBALL_ASSET_NAME)
+                .expect("parse")
+                .as_deref(),
             Some(TARBALL_HASH),
             "existing dest tarball line must win"
         );
         assert_eq!(
-            parse_sha256sums(&merged, SETUP_ASSET_NAME).as_deref(),
+            parse_sha256sums(&merged, SETUP_ASSET_NAME)
+                .expect("parse")
+                .as_deref(),
             Some(SETUP_HASH)
         );
         assert_eq!(

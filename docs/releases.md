@@ -28,7 +28,7 @@ To publish a **nightly** (when you want testers to try new work):
 
 The in-app updater on the Nightly channel follows tags matching `vX.Y.Z-nightly.*`. Stable still uses `/releases/latest`. Switching channels installs that stream’s current build even when its version number is lower.
 
-GitHub Windows installers (`RusticDL-windows-x64-setup.exe` and the PE binaries inside) are **unsigned**. First run and in-app update may show SmartScreen (“Windows protected your PC”) and/or UAC. The updater still runs NSIS silently (`/S`); if Windows requires elevation it prompts via UAC instead of rejecting the file for lack of a signature. Local `scripts/package-windows.ps1` builds are likewise unsigned. Linux in-app updates **require** the tarball line in **`SHA256SUMS`**. Windows in-app updates **verify** setup.exe when that file has a matching line, and still update if `SHA256SUMS` is missing or tarball-only (all current GitHub releases). ZIP hashes are not an in-app gate.
+GitHub Windows installers (`RusticDL-windows-x64-setup.exe` and the PE binaries inside) are **unsigned**. First run and in-app update may show SmartScreen (“Windows protected your PC”) and/or UAC. The updater still runs NSIS silently (`/S`); if Windows requires elevation it prompts via UAC instead of rejecting the file for lack of a signature. Local `scripts/package-windows.ps1` builds are likewise unsigned. A missing `SHA256SUMS`, or a missing line for setup.exe or the tarball, refuses the update with `Update is missing SHA-256`. ZIP hashes are not an in-app gate.
 
 ## Contributing / attribution
 

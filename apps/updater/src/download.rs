@@ -38,14 +38,23 @@ impl InstallerFile {
     }
 }
 
-/// Refuse a download with no SHA-256. The rule is the same on every OS.
-pub(crate) fn require_expected_sha256(expected_sha256: Option<&str>) -> Result<&str, String> {
-    expected_sha256
+/// Refuse a download with no SHA-256, or with a value that is not 64 hex
+/// characters. A valid value is returned in lowercase. The rule is the same
+/// on every OS and runs before any download or directory is created.
+pub(crate) fn require_expected_sha256(expected_sha256: Option<&str>) -> Result<String, String> {
+    let value = expected_sha256
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             "Update is missing SHA-256. Refuse to install an unverified archive.".to_string()
-        })
+        })?;
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(
+            "Update SHA-256 must be 64 hex characters. Refuse to install an unverified archive."
+                .to_string(),
+        );
+    }
+    Ok(value.to_ascii_lowercase())
 }
 
 pub fn download_installer(
@@ -123,7 +132,7 @@ pub fn download_installer(
             }
         }
 
-        verify_sha256(&installer_path, expected)?;
+        verify_sha256(&installer_path, &expected)?;
         Ok(())
     })();
 
@@ -167,7 +176,7 @@ pub fn resolve_local_installer(
     if !path.is_file() {
         return Err(format!("Installer not found:\n{}", path.display()));
     }
-    verify_sha256(path, expected)?;
+    verify_sha256(path, &expected)?;
     Ok(path.to_path_buf())
 }
 
@@ -258,6 +267,32 @@ mod tests {
             require_expected_sha256(Some(&format!("  {hash}  "))).unwrap(),
             hash
         );
+        assert_eq!(
+            require_expected_sha256(Some(&hash.to_ascii_uppercase())).unwrap(),
+            hash
+        );
+    }
+
+    #[test]
+    fn expected_sha256_must_be_64_hex() {
+        let hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let long = format!("{hash}aa");
+        let non_hex = "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg";
+        for (label, value) in [
+            ("short", "abcd"),
+            ("long", long.as_str()),
+            ("non-hex", non_hex),
+        ] {
+            let err = match require_expected_sha256(Some(value)) {
+                Ok(got) => panic!("expected 64 hex for {label}, got success {got}"),
+                Err(err) => err,
+            };
+            assert_eq!(
+                err,
+                "Update SHA-256 must be 64 hex characters. Refuse to install an unverified archive.",
+                "expected 64 hex for {label}, got {err}"
+            );
+        }
     }
 
     #[test]
@@ -352,6 +387,7 @@ mod tests {
     }
 
     const BODY: &[u8] = b"rusticdl-sha256-fixture\n";
+    const FIXED_MISMATCH_DIR: &str = "rusticdl-update-sha256-mismatch";
 
     /// `download_installer` creates `rusticdl-update-*` directly in the temp dir.
     fn temp_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -460,6 +496,16 @@ mod tests {
     #[test]
     fn download_checksum_mismatch_removes_run_dir() {
         let _lock = temp_lock();
+        let dir = std::env::temp_dir().join(FIXED_MISMATCH_DIR);
+        let _ = std::fs::remove_dir_all(&dir);
+        private_dir::set_fixed_run_name(Some(FIXED_MISMATCH_DIR));
+        struct ClearFixedName;
+        impl Drop for ClearFixedName {
+            fn drop(&mut self) {
+                private_dir::set_fixed_run_name(None);
+            }
+        }
+        let _clear = ClearFixedName;
 
         let (port, _hits) = spawn_one_response(BODY);
         let url = format!("http://127.0.0.1:{port}/{SETUP_ASSET_NAME}");
@@ -471,26 +517,50 @@ mod tests {
             ),
             Err(err) => err,
         };
-        assert!(
-            err.contains("SHA-256 mismatch"),
-            "expected SHA-256 mismatch, got {err}"
-        );
-        let line = err.lines().next().unwrap_or(&err);
-        let rest = line
-            .strip_prefix("SHA-256 mismatch for ")
-            .unwrap_or_else(|| panic!("expected SHA-256 mismatch for <path>, got {err}"));
-        let file = PathBuf::from(rest.trim_end_matches('.'));
-        assert!(
-            err.contains(&file.display().to_string()),
-            "expected path {}, got {err}",
+        let got = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(BODY)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let file = dir.join(SETUP_ASSET_NAME);
+        let expected = format!(
+            "SHA-256 mismatch for {}.\nExpected {wrong}\nGot      {got}\n\
+The download may be corrupt. Install manually from the release page.",
             file.display()
         );
-        assert!(
-            file.display().to_string().contains("rusticdl-update-"),
-            "expected rusticdl-update- path, got {}",
-            file.display()
-        );
-        let dir = file.parent().expect("run dir").to_path_buf();
+        assert_eq!(err, expected, "expected {expected}, got {err}");
         assert!(!dir.exists(), "run dir cleaned up: {}", dir.display());
+    }
+
+    #[test]
+    fn download_rejects_sha256_that_is_not_64_hex_before_request() {
+        use std::sync::atomic::Ordering;
+
+        let _lock = temp_lock();
+        let (port, hits) = spawn_one_response(BODY);
+        let url = format!("http://127.0.0.1:{port}/{SETUP_ASSET_NAME}");
+        let before = temp_run_dirs();
+        let err = match download_installer(&url, None, Some("not-a-sha256"), &NoopProgress) {
+            Ok(file) => panic!("expected 64 hex, got success {}", file.path().display()),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            "Update SHA-256 must be 64 hex characters. Refuse to install an unverified archive.",
+            "expected 64 hex, got {err}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "HTTP request was made to {url}"
+        );
+        assert_eq!(
+            before,
+            temp_run_dirs(),
+            "rusticdl-update-* dir appeared for a rejected hash"
+        );
+        unblock_listener(port);
     }
 }
