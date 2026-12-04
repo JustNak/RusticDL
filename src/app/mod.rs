@@ -523,6 +523,9 @@ impl DownloadApp {
             capture_windows: Vec::new(),
         };
 
+        crate::resume_window::sync_tray_hidden(app.window_hidden_to_tray);
+        crate::resume_window::install_wake_hook(app.main_hwnd);
+
         if let Some(pending) = load_pending_whats_new(&app.paths) {
             app.pending_whats_new = Some(pending);
             app.pending_show_whats_new = true;
@@ -722,6 +725,7 @@ impl Render for DownloadApp {
             #[cfg(not(target_os = "linux"))]
             if show_main_window(window) {
                 self.window_hidden_to_tray = false;
+                crate::resume_window::sync_tray_hidden(false);
             }
         }
         if self.extension_text_inputs_stale && self.filter == FilterKind::Settings {

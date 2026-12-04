@@ -12,8 +12,8 @@ use crate::notifications::{spawn_session_notify, BalloonOutcome};
 use crate::prompt_window::close_capture_window;
 use crate::settings::OsNotifyMode;
 use crate::tray::{
-    hide_main_window, main_window_hwnd, reassert_tray_hide, show_main_window,
-    show_main_window_hwnd, SystemTray, TrayEvent,
+    hide_main_window, main_window_hwnd, show_main_window, show_main_window_hwnd, SystemTray,
+    TrayEvent,
 };
 
 /// What closing the main window should do.
@@ -123,6 +123,7 @@ impl DownloadApp {
         // is gone.
         if hide_main_window(window) {
             self.window_hidden_to_tray = true;
+            crate::resume_window::sync_tray_hidden(true);
             self.close_capture_huds(cx);
             if action == CloseAction::HideWithoutTray {
                 self.notify_hidden_without_tray();
@@ -259,6 +260,9 @@ impl DownloadApp {
     /// often stops painting. Windows uses the cached HWND; Linux asks Hyprland
     /// to pull the window back and activates it through the stored GPUI handle.
     pub(crate) fn restore_main_window_now(&mut self, cx: &mut Context<Self>) {
+        // show_hwnd samples iconic/zoomed and publishes tray intent before
+        // ShowWindow. Doing that here first would mark a zoomed window normal
+        // for a nested display change.
         if self.main_hwnd != 0 {
             show_main_window_hwnd(self.main_hwnd);
         }
@@ -284,6 +288,9 @@ impl DownloadApp {
         };
         if shown {
             self.window_hidden_to_tray = false;
+            crate::resume_window::sync_tray_hidden(false);
+        } else {
+            crate::resume_window::sync_tray_hidden(self.window_hidden_to_tray);
         }
     }
 
@@ -308,10 +315,14 @@ impl DownloadApp {
             self.pending_tray_show = false;
             if show_main_window(window) {
                 self.window_hidden_to_tray = false;
+            } else {
+                crate::resume_window::sync_tray_hidden(self.window_hidden_to_tray);
             }
-        } else if self.window_hidden_to_tray {
-            reassert_tray_hide(self.main_hwnd);
         }
+        // Same frame the tests drive: install once, rehide if a tray window
+        // is visible, sample placement outside the resume gap, resync only
+        // when the window is already normal.
+        crate::resume_window::apply_wake_frame(self.main_hwnd, self.window_hidden_to_tray);
         if let Some(context_id) = self.pending_balloon_click.take() {
             self.handle_balloon_click(context_id, cx);
         }

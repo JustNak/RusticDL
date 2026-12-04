@@ -37,6 +37,43 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      - name: Build rusticdl release
+        run: cargo build --release -p rusticdl
+
+      - name: Wake evidence self-test
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/pr198-wake-evidence.ps1 -SelfTest
+
+      - name: Wake placement evidence
+        run: pwsh -NoProfile -File scripts/pr198-wake-evidence.ps1 -Exe target/release/rusticdl.exe -OutDir pr198-wake-evidence -Sha "${{ github.event.pull_request.head.sha || github.sha }}"
+
+      - name: Windows exe name
+        id: exe
+        if: always()
+        shell: pwsh
+        run: |
+          $sha = "${{ github.event.pull_request.head.sha || github.sha }}"
+          if ([string]::IsNullOrEmpty($sha)) { $sha = "unknown" }
+          $short = if ($sha.Length -ge 7) { $sha.Substring(0, 7) } else { $sha }
+          "short=$short" >> $env:GITHUB_OUTPUT
+
+      - name: Upload wake evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr198-wake-evidence
+          path: pr198-wake-evidence/
+          if-no-files-found: warn
+
+      - name: Upload Windows release exe
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rusticdl-windows-${{ steps.exe.outputs.short }}
+          path: target/release/rusticdl.exe
+          retention-days: 30
+          if-no-files-found: warn
+
   rust-linux:
     name: Rust (Ubuntu)
     runs-on: ubuntu-latest
