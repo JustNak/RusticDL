@@ -1313,8 +1313,7 @@ mod wake_hook {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         IsIconic, IsWindowVisible, IsZoomed, ShowWindow, HTCLOSE, HTMAXBUTTON, HTMINBUTTON,
-        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-        WM_NCLBUTTONUP,
+        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
     };
 
     /// Stable subclass id. A repeat `SetWindowSubclass` with this id succeeds
