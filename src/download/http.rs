@@ -12,7 +12,6 @@ use super::body::{
     remote_size_changed_error, stream_body, AppendSink, BodySink, CountingSink, StreamEnd,
 };
 use super::client::download_client;
-#[cfg(any(windows, target_os = "linux"))]
 use super::conn_budget::host_key_for_budget;
 #[cfg(any(test, windows, target_os = "linux"))]
 use super::conn_budget::ConnectionBudget;
