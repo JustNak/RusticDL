@@ -22,16 +22,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(300);
 /// Downloaded installer. Dropping this removes the private run directory.
 pub(crate) struct InstallerFile {
     path: PathBuf,
-    /// Owns the private run directory. Dropped with this value so a failed or
-    /// finished update deletes that directory. Not read otherwise.
+    /// Owns the private run directory. `RunDirGuard`'s destructor removes it.
+    #[allow(dead_code)]
     guard: Option<RunDirGuard>,
-}
-
-impl Drop for InstallerFile {
-    fn drop(&mut self) {
-        // Explicit so the guard is clearly used; `RunDirGuard` removes the dir.
-        drop(self.guard.take());
-    }
 }
 
 impl InstallerFile {
@@ -166,10 +159,15 @@ The download may be corrupt. Install manually from the release page.",
     Ok(())
 }
 
-pub fn resolve_local_installer(path: &Path) -> Result<PathBuf, String> {
+pub fn resolve_local_installer(
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
+    let expected = require_expected_sha256(expected_sha256)?;
     if !path.is_file() {
         return Err(format!("Installer not found:\n{}", path.display()));
     }
+    verify_sha256(path, expected)?;
     Ok(path.to_path_buf())
 }
 
@@ -344,5 +342,155 @@ mod tests {
         drop(owned);
         assert!(!dir.exists(), "run dir cleaned up: {}", dir.display());
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    struct NoopProgress;
+    impl ProgressSink for NoopProgress {
+        fn set_status(&self, _text: String) {}
+        fn set_progress_percent(&self, _percent: u32) {}
+        fn set_progress_unknown(&self) {}
+    }
+
+    const BODY: &[u8] = b"rusticdl-sha256-fixture\n";
+
+    /// `download_installer` creates `rusticdl-update-*` directly in the temp dir.
+    fn temp_lock() -> std::sync::MutexGuard<'static, ()> {
+        static TEMP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TEMP_LOCK.lock().unwrap()
+    }
+
+    /// Serves one HTTP response. `hits` increments when a client connects.
+    fn spawn_one_response(
+        body: &'static [u8],
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_thread = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            hits_thread.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .ok();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+        });
+        (port, hits)
+    }
+
+    fn unblock_listener(port: u16) {
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    }
+
+    fn temp_run_dirs() -> Vec<String> {
+        let mut names = Vec::new();
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return names;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("rusticdl-update-") {
+                names.push(name);
+            }
+        }
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn download_missing_sha256_makes_no_request_and_no_run_dir() {
+        use std::sync::atomic::Ordering;
+
+        let _lock = temp_lock();
+
+        let (port, hits) = spawn_one_response(BODY);
+        let url = format!("http://127.0.0.1:{port}/{SETUP_ASSET_NAME}");
+        let before = temp_run_dirs();
+        for (label, sha) in [("absent", None), ("blank", Some("   "))] {
+            let err = match download_installer(&url, None, sha, &NoopProgress) {
+                Ok(file) => panic!(
+                    "expected missing SHA-256 for {label}, got success {}",
+                    file.path().display()
+                ),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("missing SHA-256"),
+                "expected missing SHA-256 for {label}, got {err}"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                0,
+                "HTTP request was made to {url} for {label}"
+            );
+            let after = temp_run_dirs();
+            assert_eq!(
+                before, after,
+                "rusticdl-update-* dir appeared for {label}: before {before:?} after {after:?}"
+            );
+        }
+        unblock_listener(port);
+    }
+
+    #[test]
+    fn download_checksum_mismatch_removes_run_dir() {
+        let _lock = temp_lock();
+
+        let (port, _hits) = spawn_one_response(BODY);
+        let url = format!("http://127.0.0.1:{port}/{SETUP_ASSET_NAME}");
+        let wrong = "0000000000000000000000000000000000000000000000000000000000000000";
+        let err = match download_installer(&url, None, Some(wrong), &NoopProgress) {
+            Ok(file) => panic!(
+                "expected SHA-256 mismatch for {}, got success",
+                file.path().display()
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("SHA-256 mismatch"),
+            "expected SHA-256 mismatch, got {err}"
+        );
+        let line = err.lines().next().unwrap_or(&err);
+        let rest = line
+            .strip_prefix("SHA-256 mismatch for ")
+            .unwrap_or_else(|| panic!("expected SHA-256 mismatch for <path>, got {err}"));
+        let file = PathBuf::from(rest.trim_end_matches('.'));
+        assert!(
+            err.contains(&file.display().to_string()),
+            "expected path {}, got {err}",
+            file.display()
+        );
+        assert!(
+            file.display().to_string().contains("rusticdl-update-"),
+            "expected rusticdl-update- path, got {}",
+            file.display()
+        );
+        let dir = file.parent().expect("run dir").to_path_buf();
+        assert!(!dir.exists(), "run dir cleaned up: {}", dir.display());
     }
 }

@@ -9,7 +9,8 @@ use std::io;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Old shared directory under the temp dir. Never create or reuse this name.
+/// Old shared directory name. Tests plant a symlink here; production never uses it.
+#[cfg(test)]
 pub(crate) const LEGACY_RUN_DIR_NAME: &str = "rusticdl-update";
 
 const RUN_DIR_PREFIX: &str = "rusticdl-update-";
@@ -59,7 +60,7 @@ pub(crate) fn create_private_run_dir(parent: &Path) -> Result<PathBuf, String> {
 
 /// `mkdir` the path and fail if anything is already there. On unix the mode is
 /// `0700`. A symlink is not followed.
-pub(crate) fn create_exclusive_private_dir(path: &Path) -> Result<(), String> {
+fn create_exclusive_private_dir(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -131,7 +132,6 @@ fn random_run_name() -> Result<String, String> {
         name.push(HEX[(byte >> 4) as usize] as char);
         name.push(HEX[(byte & 0x0f) as usize] as char);
     }
-    debug_assert_ne!(name, LEGACY_RUN_DIR_NAME);
     Ok(name)
 }
 
@@ -206,6 +206,21 @@ fn harden_private_dir(path: &Path) -> Result<(), String> {
 
 #[cfg(unix)]
 fn fchmod_dir_0700(path: &Path) -> Result<(), String> {
+    let fd = open_dir_nofollow(path)?;
+    // SAFETY: `fd` is the directory opened above. `0o700` is a valid mode.
+    let rc = unsafe { libc::fchmod(fd, 0o700) };
+    let chmod_err = io::Error::last_os_error();
+    unsafe { libc::close(fd) };
+    if rc != 0 {
+        return Err(format!("Could not set update directory mode: {chmod_err}"));
+    }
+    Ok(())
+}
+
+/// Open `path` as a directory without following a final-component symlink.
+/// The caller closes the returned fd.
+#[cfg(unix)]
+fn open_dir_nofollow(path: &Path) -> Result<std::os::unix::io::RawFd, String> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         format!(
@@ -213,9 +228,8 @@ fn fchmod_dir_0700(path: &Path) -> Result<(), String> {
             path.display()
         )
     })?;
-    // SAFETY: `c_path` is a NUL-terminated path. `O_NOFOLLOW|O_DIRECTORY` opens
-    // the directory inode or fails if the final component is a symlink. The fd
-    // is closed on every path below.
+    // SAFETY: `c_path` is NUL-terminated. `O_NOFOLLOW|O_DIRECTORY` opens the
+    // directory inode or fails if the final component is a symlink.
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
@@ -232,14 +246,7 @@ fn fchmod_dir_0700(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    // SAFETY: `fd` is the directory opened above. `0o700` is a valid mode.
-    let rc = unsafe { libc::fchmod(fd, 0o700) };
-    let chmod_err = io::Error::last_os_error();
-    unsafe { libc::close(fd) };
-    if rc != 0 {
-        return Err(format!("Could not set update directory mode: {chmod_err}"));
-    }
-    Ok(())
+    Ok(fd)
 }
 
 fn remove_real_dir(path: &Path) -> Result<(), String> {
@@ -266,27 +273,7 @@ fn remove_real_dir(path: &Path) -> Result<(), String> {
 
 #[cfg(unix)]
 fn reject_symlink_dir(path: &Path) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        format!(
-            "update directory path contains an interior nul: {}",
-            path.display()
-        )
-    })?;
-    // SAFETY: same contract as `fchmod_dir_0700`: do not open a final-component symlink.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return Err(format!("refusing to follow symlink: {}", path.display()));
-        }
-        return Err(format!("Could not open {}: {err}", path.display()));
-    }
+    let fd = open_dir_nofollow(path)?;
     unsafe { libc::close(fd) };
     Ok(())
 }

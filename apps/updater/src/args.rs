@@ -125,7 +125,7 @@ Usage:
 
 Options:
   --download-url <url>       Download NSIS setup from this URL
-  --installer-path <path>    Use a local setup binary
+  --installer-path <path>    Use a local setup binary (requires --expected-sha256)
   --wait-pid <pid>           Wait for this process to exit before installing
   --app-exe <path>           Path to rusticdl.exe to relaunch
   --from-version <semver>    Current version (UI)

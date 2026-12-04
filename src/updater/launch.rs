@@ -31,15 +31,10 @@ pub fn updater_exe_path() -> Result<PathBuf, String> {
 }
 
 struct StagedUpdater {
-    /// Private directory. `Drop` takes this and removes the directory.
-    guard: Option<RunDirGuard>,
+    /// Private directory. `RunDirGuard`'s destructor removes it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    guard: RunDirGuard,
     exe: PathBuf,
-}
-
-impl Drop for StagedUpdater {
-    fn drop(&mut self) {
-        drop(self.guard.take());
-    }
 }
 
 /// Copy the install-dir updater into a fresh private directory before spawn.
@@ -56,10 +51,7 @@ fn stage_updater_into(
     let guard = RunDirGuard::create(parent)?;
     let exe = guard.path().join(UPDATER_EXE_NAME);
     copy_create_new(installed, &exe)?;
-    Ok(StagedUpdater {
-        guard: Some(guard),
-        exe,
-    })
+    Ok(StagedUpdater { guard, exe })
 }
 
 fn copy_create_new(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
@@ -341,7 +333,7 @@ mod tests {
         std::fs::write(&installed, b"updater-bytes").unwrap();
 
         let staged = stage_updater_into(&parent, &installed).expect("stage");
-        let dir = staged.guard.as_ref().expect("guard").path().to_path_buf();
+        let dir = staged.guard.path().to_path_buf();
         assert_ne!(dir, legacy, "reused legacy path {}", legacy.display());
         let name = dir.file_name().unwrap().to_string_lossy();
         assert!(
