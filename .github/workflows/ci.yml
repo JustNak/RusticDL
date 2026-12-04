@@ -300,6 +300,217 @@ jobs:
           grep -F -x "PUBLISH_FAIL reason=tag_sha_mismatch tag=v0.3.6 tag_commit=e8095d63d269099c8709a8083952e2dcdfbc6640 build_commit=dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16" "$RUNNER_TEMP/negative-confirm.txt"
           echo "NEGATIVE_TAG_SHA_MISMATCH outcome=failure"
 
+      - name: Predict stable tag at another commit
+        id: predict_mismatch
+        env:
+          NIGHTLY_SHA: dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16
+        run: |
+          set -euo pipefail
+          python3 scripts/stable-release.py predict-tag \
+            --tag v0.3.6 \
+            --nightly-sha "$NIGHTLY_SHA" \
+            | tee "$RUNNER_TEMP/predict-fail.txt"
+          remote=$(git ls-remote origin "refs/tags/v0.3.6" "refs/tags/v0.3.6^{}")
+          tag_sha=$(printf '%s\n' "$remote" | awk '$2 == "refs/tags/v0.3.6^{}" { print $1 }')
+          if [ -z "$tag_sha" ]; then
+            tag_sha=$(printf '%s\n' "$remote" | awk '$2 == "refs/tags/v0.3.6" { print $1 }')
+          fi
+          tag_sha=$(printf '%s' "$tag_sha" | tr 'A-F' 'a-f')
+          test "${#tag_sha}" -eq 40
+          expected="PUBLISH_PREDICT_FAIL reason=tag_exists_at_other_sha tag=v0.3.6 tag_sha=${tag_sha} nightly_sha=${NIGHTLY_SHA}"
+          grep -F -x "$expected" "$RUNNER_TEMP/predict-fail.txt"
+          grep -F -x "$expected" "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$expected" > "$RUNNER_TEMP/predict-fail-expected.txt"
+          cmp -s "$RUNNER_TEMP/predict-fail.txt" "$RUNNER_TEMP/predict-fail-expected.txt"
+          echo "PREDICT_FAIL_ASSERTED tag=v0.3.6 tag_sha=${tag_sha} nightly_sha=${NIGHTLY_SHA}"
+
+      - name: Assert predicted tag clash stays green
+        env:
+          NIGHTLY_SHA: dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16
+        run: |
+          set -euo pipefail
+          test "${{ steps.predict_mismatch.outcome }}" = "success"
+          test "${{ steps.predict_mismatch.outputs.publish_would_succeed }}" = "false"
+          remote=$(git ls-remote origin "refs/tags/v0.3.6" "refs/tags/v0.3.6^{}")
+          tag_sha=$(printf '%s\n' "$remote" | awk '$2 == "refs/tags/v0.3.6^{}" { print $1 }')
+          if [ -z "$tag_sha" ]; then
+            tag_sha=$(printf '%s\n' "$remote" | awk '$2 == "refs/tags/v0.3.6" { print $1 }')
+          fi
+          tag_sha=$(printf '%s' "$tag_sha" | tr 'A-F' 'a-f')
+          expected="PUBLISH_PREDICT_FAIL reason=tag_exists_at_other_sha tag=v0.3.6 tag_sha=${tag_sha} nightly_sha=${NIGHTLY_SHA}"
+          grep -F -x "$expected" "$RUNNER_TEMP/predict-fail.txt"
+          echo "PREDICT_WOULD_SUCCEED value=false"
+
+      - name: Predict publish when the stable tag is absent
+        id: predict_ok
+        run: |
+          set -euo pipefail
+          python3 scripts/stable-release.py predict-tag \
+            --tag v9.9.9 \
+            --nightly-sha dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16 \
+            | tee "$RUNNER_TEMP/predict-ok.txt"
+          printf '%s\n' "PUBLISH_PREDICT_OK tag=v9.9.9" > "$RUNNER_TEMP/predict-ok-expected.txt"
+          cmp -s "$RUNNER_TEMP/predict-ok.txt" "$RUNNER_TEMP/predict-ok-expected.txt"
+          grep -F -x "PUBLISH_PREDICT_OK tag=v9.9.9" "$GITHUB_STEP_SUMMARY"
+
+      - name: Assert absent stable tag would publish
+        run: |
+          set -euo pipefail
+          test "${{ steps.predict_ok.outcome }}" = "success"
+          test "${{ steps.predict_ok.outputs.publish_would_succeed }}" = "true"
+          grep -F -x "PUBLISH_PREDICT_OK tag=v9.9.9" "$RUNNER_TEMP/predict-ok.txt"
+          echo "PREDICT_OK_ASSERTED tag=v9.9.9"
+
+      - name: Predict lookup error fails closed
+        id: predict_lookup
+        continue-on-error: true
+        run: |
+          set +e
+          dir=$(mktemp -d)
+          git init -q "$dir"
+          git -C "$dir" remote add origin https://127.0.0.1:9/no-such-repo.git
+          (
+            cd "$dir"
+            python3 "$GITHUB_WORKSPACE/scripts/stable-release.py" predict-tag \
+              --tag v1.2.3 \
+              --nightly-sha dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16 \
+              > "$RUNNER_TEMP/predict-lookup.txt" 2>&1
+          )
+          code=$?
+          cat "$RUNNER_TEMP/predict-lookup.txt"
+          exit "$code"
+
+      - name: Assert tag lookup error failed closed
+        run: |
+          set -euo pipefail
+          test "${{ steps.predict_lookup.outcome }}" = "failure"
+          printf '%s\n' "PUBLISH_PREDICT_FAIL reason=tag_lookup_error" > "$RUNNER_TEMP/predict-lookup-expected.txt"
+          cmp -s "$RUNNER_TEMP/predict-lookup.txt" "$RUNNER_TEMP/predict-lookup-expected.txt"
+          grep -F -x "PUBLISH_PREDICT_FAIL reason=tag_lookup_error" "$RUNNER_TEMP/predict-lookup.txt"
+          echo "PREDICT_LOOKUP_ASSERTED reason=tag_lookup_error"
+
+      - name: Nightly commit is on master
+        run: |
+          set -euo pipefail
+          python3 scripts/stable-release.py check-master \
+            --sha dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16 \
+            > "$RUNNER_TEMP/master-ok.txt"
+          test ! -s "$RUNNER_TEMP/master-ok.txt"
+          echo "MASTER_OK sha=dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16"
+
+      - name: Commit off master fails closed
+        id: off_master
+        continue-on-error: true
+        run: |
+          set +e
+          python3 scripts/stable-release.py check-master \
+            --sha 1374f2fdc31de873fe781cfd3940854de26ce67e \
+            > "$RUNNER_TEMP/off-master.txt" 2>&1
+          code=$?
+          cat "$RUNNER_TEMP/off-master.txt"
+          exit "$code"
+
+      - name: Assert off-master commit failed closed
+        run: |
+          set -euo pipefail
+          test "${{ steps.off_master.outcome }}" = "failure"
+          printf '%s\n' "RESOLVE_FAIL reason=sha_not_on_master sha=1374f2fdc31de873fe781cfd3940854de26ce67e" > "$RUNNER_TEMP/off-master-expected.txt"
+          cmp -s "$RUNNER_TEMP/off-master.txt" "$RUNNER_TEMP/off-master-expected.txt"
+          grep -F -x "RESOLVE_FAIL reason=sha_not_on_master sha=1374f2fdc31de873fe781cfd3940854de26ce67e" "$RUNNER_TEMP/off-master.txt"
+          echo "NEGATIVE_OFF_MASTER outcome=failure"
+
+      - name: Git error during master check fails closed
+        id: master_git_error
+        continue-on-error: true
+        run: |
+          set +e
+          dir=$(mktemp -d)
+          git init -q "$dir"
+          (
+            cd "$dir"
+            python3 "$GITHUB_WORKSPACE/scripts/stable-release.py" check-master \
+              --sha dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16 \
+              > "$RUNNER_TEMP/master-git-error.txt" 2>&1
+          )
+          code=$?
+          cat "$RUNNER_TEMP/master-git-error.txt"
+          exit "$code"
+
+      - name: Assert master check git error failed closed
+        run: |
+          set -euo pipefail
+          test "${{ steps.master_git_error.outcome }}" = "failure"
+          grep -F -x "RESOLVE_FAIL reason=sha_not_on_master sha=dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16" "$RUNNER_TEMP/master-git-error.txt"
+          echo "MASTER_GIT_ERROR outcome=failure"
+
+      - name: Reject invalid digests
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          printf 'payload\n' > "$work/sample.bin"
+          real=$(sha256sum "$work/sample.bin" | awk '{print $1}')
+          other=$(printf 'other\n' | sha256sum | awk '{print $1}')
+          test "$real" != "$other"
+          test "$(printf '%s' "$real" | wc -c)" -eq 64
+          case "$other" in
+            0000000000000000000000000000000000000000000000000000000000000000) exit 1 ;;
+          esac
+          upper=$(printf 'A%s' "$(printf '%s' "$real" | cut -c2-)")
+          test "$upper" != "$real"
+          short=$(printf '%s' "$real" | cut -c1-63)
+          zeros=$(python3 -c 'print("0"*64)')
+          run_fail() {
+            local digest="$1"
+            local token="$2"
+            local dir out code
+            dir=$(mktemp -d)
+            cp "$work/sample.bin" "$dir/sample.bin"
+            printf '%s  sample.bin\n' "$digest" > "$dir/SHA256SUMS"
+            out="$dir/out.txt"
+            set +e
+            python3 scripts/stable-release.py verify-sums --dist "$dir" > "$out" 2>&1
+            code=$?
+            set -e
+            cat "$out"
+            test "$code" -ne 0
+            printf '%s\n' "MANIFEST_FAIL reason=invalid_digest file=sample.bin" > "$dir/expected.txt"
+            cmp -s "$out" "$dir/expected.txt"
+            grep -F -x "MANIFEST_FAIL reason=invalid_digest file=sample.bin" "$out"
+            echo "$token"
+          }
+          run_fail "$zeros" "DIGEST_REJECTED reason=repeated_zero file=sample.bin"
+          run_fail "$short" "DIGEST_REJECTED reason=short file=sample.bin"
+          run_fail "$upper" "DIGEST_REJECTED reason=uppercase file=sample.bin"
+          run_fail "$other" "DIGEST_REJECTED reason=mismatch file=sample.bin"
+          dir=$(mktemp -d)
+          cp "$work/sample.bin" "$dir/sample.bin"
+          sha256sum "$dir/sample.bin" | sed "s|$dir/||" > "$dir/SHA256SUMS"
+          python3 scripts/stable-release.py verify-sums --dist "$dir" | tee "$dir/ok.txt"
+          printf '%s\n' "DIGEST_OK file=sample.bin" > "$dir/ok-expected.txt"
+          cmp -s "$dir/ok.txt" "$dir/ok-expected.txt"
+          absent=$(mktemp -d)
+          cp "$work/sample.bin" "$absent/sample.bin"
+          {
+            sha256sum "$absent/sample.bin" | sed "s|$absent/||"
+            printf '%s  RusticDL-windows-x64-setup.exe\n' "$other"
+          } > "$absent/SHA256SUMS"
+          python3 scripts/stable-release.py verify-sums --dist "$absent" --allow-missing | tee "$absent/ok.txt"
+          cmp -s "$absent/ok.txt" "$dir/ok-expected.txt"
+          bad=$(mktemp -d)
+          cp "$work/sample.bin" "$bad/sample.bin"
+          {
+            sha256sum "$bad/sample.bin" | sed "s|$bad/||"
+            printf '%s  RusticDL-windows-x64-setup.exe\n' "$zeros"
+          } > "$bad/SHA256SUMS"
+          set +e
+          python3 scripts/stable-release.py verify-sums --dist "$bad" --allow-missing > "$bad/out.txt" 2>&1
+          code=$?
+          set -e
+          cat "$bad/out.txt"
+          test "$code" -ne 0
+          grep -F -x "MANIFEST_FAIL reason=invalid_digest file=RusticDL-windows-x64-setup.exe" "$bad/out.txt"
+          echo "DIGEST_OK_ASSERTED file=sample.bin"
+
   stable-release-dry-run:
     name: Stable release dry run
     needs: stable-release-preflight

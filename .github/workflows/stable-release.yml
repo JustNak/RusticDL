@@ -58,6 +58,7 @@ jobs:
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       dry_run: ${{ steps.resolve.outputs.dry_run }}
       publish: ${{ steps.resolve.outputs.publish }}
+      publish_would_succeed: ${{ steps.predict.outputs.publish_would_succeed }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -108,6 +109,18 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "PUBLISH_GATE dry_run=${dry_run} publish=${publish} event=${GITHUB_EVENT_NAME}"
 
+      - name: Predict existing stable tag
+        id: predict
+        if: steps.resolve.outputs.dry_run == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+          NIGHTLY_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/stable-release.py predict-tag \
+            --tag "$RELEASE_TAG" \
+            --nightly-sha "$NIGHTLY_SHA"
+
   release-windows:
     name: Build release (Windows)
     needs: resolve
@@ -154,30 +167,11 @@ jobs:
         run: |
           set -euo pipefail
           test -s "${RUNNER_TEMP}/stable-release.py"
-          "$PY" -c 'import sys; print(sys.version)'
-          head=$(git rev-parse HEAD)
-          if [ "$head" != "$COMMIT" ]; then
-            echo "MANIFEST_FAIL reason=commit_mismatch head=${head} expected=${COMMIT}"
-            exit 1
-          fi
-          echo "VERSION_SOURCE rusticdl_version=${RUSTICDL_VERSION} commit=${COMMIT}"
-          if [ "$PUBLISH" = "true" ]; then
-            echo "PUBLISH_SCHEDULED dry_run=${DRY_RUN} publish=${PUBLISH} release_tag=${RELEASE_TAG} commit=${COMMIT}"
-          else
-            echo "PUBLISH_SKIPPED dry_run=${DRY_RUN} publish=${PUBLISH} release_tag=${RELEASE_TAG} commit=${COMMIT}"
-          fi
-          if [ "$DRY_RUN" != "true" ] && [ "$DRY_RUN" != "false" ]; then
-            echo "REFUSING_PUBLISH dry_run=${DRY_RUN} publish=${PUBLISH}"
-            exit 1
-          fi
-          if [ "$PUBLISH" = "true" ] && [ "$DRY_RUN" != "false" ]; then
-            echo "REFUSING_PUBLISH dry_run=${DRY_RUN} publish=${PUBLISH}"
-            exit 1
-          fi
-          if [ "$PUBLISH" = "true" ] && [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            echo "REFUSING_PUBLISH event=pull_request"
-            exit 1
-          fi
+          "$PY" "${RUNNER_TEMP}/stable-release.py" publish-gate \
+            --dry-run "$DRY_RUN" \
+            --publish "$PUBLISH" \
+            --release-tag "$RELEASE_TAG" \
+            --commit "$COMMIT"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.89.0
@@ -186,22 +180,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustc -V | tee "${RUNNER_TEMP}/rustc-version.txt"
-          cargo -V | tee "${RUNNER_TEMP}/cargo-version.txt"
-          rustc_line=$(tr -d '\r' < "${RUNNER_TEMP}/rustc-version.txt")
-          cargo_line=$(tr -d '\r' < "${RUNNER_TEMP}/cargo-version.txt")
-          printf '%s\n' "$rustc_line" > "${RUNNER_TEMP}/rustc-version.txt"
-          printf '%s\n' "$cargo_line" > "${RUNNER_TEMP}/cargo-version.txt"
-          case "$rustc_line" in
-            "rustc 1.89.0 "*) ;;
-            *) echo "MANIFEST_FAIL reason=toolchain_mismatch tool=rustc value=${rustc_line}"; exit 1 ;;
-          esac
-          case "$cargo_line" in
-            "cargo 1.89.0 "*) ;;
-            *) echo "MANIFEST_FAIL reason=toolchain_mismatch tool=cargo value=${cargo_line}"; exit 1 ;;
-          esac
-          echo "TOOLCHAIN rustc=${rustc_line}"
-          echo "TOOLCHAIN cargo=${cargo_line}"
+          "$PY" "${RUNNER_TEMP}/stable-release.py" record-toolchain \
+            --rustc-file "${RUNNER_TEMP}/rustc-version.txt" \
+            --cargo-file "${RUNNER_TEMP}/cargo-version.txt"
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -255,12 +236,7 @@ jobs:
             --rustc-file "${RUNNER_TEMP}/rustc-version.txt" \
             --cargo-file "${RUNNER_TEMP}/cargo-version.txt" \
             --dist dist-release \
-            --out fragment-windows.txt \
-            --artifact RusticDL-full-windows-x64.zip \
-            --artifact RusticDL-windows-x64-setup.exe \
-            --artifact RusticDL-windows-x64.zip \
-            --artifact extension-chromium.zip \
-            --artifact extension-firefox.zip
+            --out fragment-windows.txt
 
       - name: Upload manifest fragment
         uses: actions/upload-artifact@v4
@@ -353,6 +329,7 @@ jobs:
           set -euo pipefail
           cp scripts/stable-release.py "${RUNNER_TEMP}/stable-release.py"
           test -s "${RUNNER_TEMP}/stable-release.py"
+          echo "PY=python3" >> "$GITHUB_ENV"
 
       - name: Checkout release commit
         uses: actions/checkout@v4
@@ -371,29 +348,11 @@ jobs:
         run: |
           set -euo pipefail
           test -s "${RUNNER_TEMP}/stable-release.py"
-          head=$(git rev-parse HEAD)
-          if [ "$head" != "$COMMIT" ]; then
-            echo "MANIFEST_FAIL reason=commit_mismatch head=${head} expected=${COMMIT}"
-            exit 1
-          fi
-          echo "VERSION_SOURCE rusticdl_version=${RUSTICDL_VERSION} commit=${COMMIT}"
-          if [ "$PUBLISH" = "true" ]; then
-            echo "PUBLISH_SCHEDULED dry_run=${DRY_RUN} publish=${PUBLISH} release_tag=${RELEASE_TAG} commit=${COMMIT}"
-          else
-            echo "PUBLISH_SKIPPED dry_run=${DRY_RUN} publish=${PUBLISH} release_tag=${RELEASE_TAG} commit=${COMMIT}"
-          fi
-          if [ "$DRY_RUN" != "true" ] && [ "$DRY_RUN" != "false" ]; then
-            echo "REFUSING_PUBLISH dry_run=${DRY_RUN} publish=${PUBLISH}"
-            exit 1
-          fi
-          if [ "$PUBLISH" = "true" ] && [ "$DRY_RUN" != "false" ]; then
-            echo "REFUSING_PUBLISH dry_run=${DRY_RUN} publish=${PUBLISH}"
-            exit 1
-          fi
-          if [ "$PUBLISH" = "true" ] && [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            echo "REFUSING_PUBLISH event=pull_request"
-            exit 1
-          fi
+          "$PY" "${RUNNER_TEMP}/stable-release.py" publish-gate \
+            --dry-run "$DRY_RUN" \
+            --publish "$PUBLISH" \
+            --release-tag "$RELEASE_TAG" \
+            --commit "$COMMIT"
 
       - name: Install system dependencies
         run: |
@@ -406,22 +365,9 @@ jobs:
       - name: Record toolchain
         run: |
           set -euo pipefail
-          rustc -V | tee "${RUNNER_TEMP}/rustc-version.txt"
-          cargo -V | tee "${RUNNER_TEMP}/cargo-version.txt"
-          rustc_line=$(tr -d '\r' < "${RUNNER_TEMP}/rustc-version.txt")
-          cargo_line=$(tr -d '\r' < "${RUNNER_TEMP}/cargo-version.txt")
-          printf '%s\n' "$rustc_line" > "${RUNNER_TEMP}/rustc-version.txt"
-          printf '%s\n' "$cargo_line" > "${RUNNER_TEMP}/cargo-version.txt"
-          case "$rustc_line" in
-            "rustc 1.89.0 "*) ;;
-            *) echo "MANIFEST_FAIL reason=toolchain_mismatch tool=rustc value=${rustc_line}"; exit 1 ;;
-          esac
-          case "$cargo_line" in
-            "cargo 1.89.0 "*) ;;
-            *) echo "MANIFEST_FAIL reason=toolchain_mismatch tool=cargo value=${cargo_line}"; exit 1 ;;
-          esac
-          echo "TOOLCHAIN rustc=${rustc_line}"
-          echo "TOOLCHAIN cargo=${cargo_line}"
+          "$PY" "${RUNNER_TEMP}/stable-release.py" record-toolchain \
+            --rustc-file "${RUNNER_TEMP}/rustc-version.txt" \
+            --cargo-file "${RUNNER_TEMP}/cargo-version.txt"
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -454,7 +400,7 @@ jobs:
       - name: Record build manifest
         run: |
           set -euo pipefail
-          python3 "${RUNNER_TEMP}/stable-release.py" manifest \
+          "$PY" "${RUNNER_TEMP}/stable-release.py" manifest \
             --os linux \
             --runner ubuntu-latest \
             --commit "${{ needs.resolve.outputs.sha }}" \
@@ -462,9 +408,7 @@ jobs:
             --rustc-file "${RUNNER_TEMP}/rustc-version.txt" \
             --cargo-file "${RUNNER_TEMP}/cargo-version.txt" \
             --dist dist-release \
-            --out fragment-linux.txt \
-            --artifact RusticDL-linux-x64.tar.gz \
-            --artifact SHA256SUMS
+            --out fragment-linux.txt
 
       - name: Upload manifest fragment
         uses: actions/upload-artifact@v4

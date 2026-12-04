@@ -69,29 +69,27 @@ def token() -> str:
     return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
 
 
-def request_json(path: str) -> Any | None:
-    url = API + path
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None
+
+
+def github_request(path: str, accept: str) -> bytes | None:
     headers = {
-        "Accept": "application/vnd.github+json",
+        "Accept": accept,
         "User-Agent": "rusticdl-stable-release",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     secret = token()
     if secret:
         headers["Authorization"] = f"Bearer {secret}"
-
-    class RejectRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
-            return None
-
-    opener = urllib.request.build_opener(RejectRedirect)
+    opener = urllib.request.build_opener(_NoRedirect)
     last_status = 0
     for attempt in range(3):
-        req = urllib.request.Request(url, headers=headers)
+        req = urllib.request.Request(API + path, headers=headers)
         try:
             with opener.open(req, timeout=30) as response:
-                raw = response.read()
-            break
+                return response.read()
         except urllib.error.HTTPError as error:
             error.read()
             last_status = error.code
@@ -106,9 +104,13 @@ def request_json(path: str) -> Any | None:
                 time.sleep(2 * (attempt + 1))
                 continue
             fail("reason=github_api status=network")
-    else:
-        fail(f"reason=github_api status={last_status or 'network'}")
+    fail(f"reason=github_api status={last_status or 'network'}")
 
+
+def request_json(path: str) -> Any | None:
+    raw = github_request(path, "application/vnd.github+json")
+    if raw is None:
+        return None
     try:
         return json.loads(raw.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError):
@@ -116,43 +118,9 @@ def request_json(path: str) -> Any | None:
 
 
 def request_text(path: str) -> str | None:
-    url = API + path
-    headers = {
-        "Accept": "application/vnd.github.raw",
-        "User-Agent": "rusticdl-stable-release",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    secret = token()
-    if secret:
-        headers["Authorization"] = f"Bearer {secret}"
-
-    class RejectRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
-            return None
-
-    opener = urllib.request.build_opener(RejectRedirect)
-    for attempt in range(3):
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            with opener.open(req, timeout=30) as response:
-                raw = response.read()
-            break
-        except urllib.error.HTTPError as error:
-            error.read()
-            if error.code == 404:
-                return None
-            if error.code in TRANSIENT_STATUS and attempt < 2:
-                time.sleep(2 * (attempt + 1))
-                continue
-            fail(f"reason=github_api status={error.code}")
-        except urllib.error.URLError:
-            if attempt < 2:
-                time.sleep(2 * (attempt + 1))
-                continue
-            fail("reason=github_api status=network")
-    else:
-        fail("reason=github_api status=network")
-
+    raw = github_request(path, "application/vnd.github.raw")
+    if raw is None:
+        return None
     if len(raw) > 1_000_000:
         fail("reason=cargo_toml_too_large")
     try:
@@ -286,7 +254,68 @@ def require_target_commit(release: dict[str, Any], commit: str, tag: str) -> Non
         )
 
 
+def git_cmd(args: list[str]) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return subprocess.run(
+        ["git", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+def _is_ancestor_of_master(sha: str) -> bool:
+    """True only when git can prove sha is an ancestor of origin/master."""
+    if git_cmd(["rev-parse", "--git-dir"]).returncode != 0:
+        return False
+    shallow = git_cmd(["rev-parse", "--is-shallow-repository"])
+    if shallow.returncode != 0:
+        return False
+    if shallow.stdout.strip() == "true":
+        fetched = git_cmd(
+            [
+                "fetch",
+                "--no-tags",
+                "--deepen=100000",
+                "origin",
+                "+refs/heads/master:refs/remotes/origin/master",
+            ]
+        )
+    else:
+        fetched = git_cmd(
+            [
+                "fetch",
+                "--no-tags",
+                "origin",
+                "+refs/heads/master:refs/remotes/origin/master",
+            ]
+        )
+    if fetched.returncode != 0:
+        return False
+    if git_cmd(["rev-parse", "--verify", "--quiet", "origin/master"]).returncode != 0:
+        return False
+    if git_cmd(["cat-file", "-e", f"{sha}^{{commit}}"]).returncode != 0:
+        fetched_sha = git_cmd(["fetch", "--no-tags", "origin", sha])
+        if fetched_sha.returncode != 0:
+            return False
+        if git_cmd(["cat-file", "-e", f"{sha}^{{commit}}"]).returncode != 0:
+            return False
+    return (
+        git_cmd(["merge-base", "--is-ancestor", sha, "origin/master"]).returncode == 0
+    )
+
+
+def require_on_master(sha: str) -> None:
+    shown = sha.lower()
+    if not SHA.fullmatch(shown) or not _is_ancestor_of_master(shown):
+        token_sha = shown if SHA.fullmatch(shown) else "invalid"
+        fail(f"reason=sha_not_on_master sha={token_sha}")
+
+
 def emit_ok(mode: str, sha: str, version: str, nightly_tag: str) -> None:
+    require_on_master(sha)
     release_tag = f"v{version}"
     print(
         f"RESOLVE_OK sha={sha} version={version} nightly_tag={nightly_tag} release_tag={release_tag}",
@@ -430,15 +459,154 @@ def confirm_tag(tag: str, commit: str) -> None:
     print(f"TAG_MATCH tag={tag} commit={commit}", flush=True)
 
 
-def sha256_file(path: str) -> str:
+def _step_summary(line: str) -> None:
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary:
+        return
+    with open(summary, "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+
+
+def _predict_line(line: str, succeed: str) -> None:
+    print(line, flush=True)
+    _step_summary(line)
+    write_outputs({"publish_would_succeed": succeed})
+
+
+class TagLookupError(Exception):
+    pass
+
+
+def lookup_tag_commit(tag: str) -> str | None:
+    """Peeled commit for refs/tags/<tag>, or None when the tag is absent.
+
+    Uses git ls-remote only. Raises TagLookupError on any lookup problem.
+    """
+    if not STABLE_TAG.fullmatch(tag):
+        raise TagLookupError("tag")
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        result = subprocess.run(
+            ["git", "ls-remote", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            env=env,
+        )
+    except (subprocess.TimeoutExpired, OSError) as error:
+        raise TagLookupError("ls-remote") from error
+    if result.returncode != 0:
+        raise TagLookupError("ls-remote")
+    tag_sha = None
+    peeled = None
+    saw = False
+    for raw in result.stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            raise TagLookupError("parse")
+        sha, ref = parts[0].lower(), parts[1]
+        if not SHA.fullmatch(sha):
+            raise TagLookupError("sha")
+        if ref == f"refs/tags/{tag}":
+            tag_sha = sha
+            saw = True
+        elif ref == f"refs/tags/{tag}^{{}}":
+            peeled = sha
+            saw = True
+        else:
+            raise TagLookupError("ref")
+    if not saw:
+        return None
+    if peeled is not None:
+        return peeled
+    if tag_sha is not None:
+        return tag_sha
+    raise TagLookupError("empty")
+
+
+def predict_tag(tag: str, nightly_sha: str) -> None:
+    nightly_sha = nightly_sha.lower()
+    if not SHA.fullmatch(nightly_sha):
+        _predict_line("PUBLISH_PREDICT_FAIL reason=tag_lookup_error", "false")
+        sys.exit(1)
+    try:
+        found = lookup_tag_commit(tag)
+    except TagLookupError:
+        _predict_line("PUBLISH_PREDICT_FAIL reason=tag_lookup_error", "false")
+        sys.exit(1)
+    if found is None or found == nightly_sha:
+        _predict_line(f"PUBLISH_PREDICT_OK tag={tag}", "true")
+        return
+    _predict_line(
+        "PUBLISH_PREDICT_FAIL reason=tag_exists_at_other_sha "
+        f"tag={tag} tag_sha={found} nightly_sha={nightly_sha}",
+        "false",
+    )
+
+
+def reject_digest_text(name: str, digest: str) -> None:
+    if not re.fullmatch(r"[0-9a-f]{64}", digest) or len(set(digest)) == 1:
+        manifest_fail(f"reason=invalid_digest file={name}")
+
+
+def sha256_bytes(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
-    value = digest.hexdigest()
-    if not re.fullmatch(r"[0-9a-f]{64}", value):
-        manifest_fail(f"reason=hash_invalid name={os.path.basename(path)}")
+    return digest.hexdigest()
+
+
+def sha256_file(path: str) -> str:
+    value = sha256_bytes(path)
+    reject_digest_text(os.path.basename(path), value)
     return value
+
+
+def require_file_digest(name: str, digest: str, path: str, *, require_file: bool) -> bool:
+    reject_digest_text(name, digest)
+    if not os.path.isfile(path):
+        if require_file:
+            manifest_fail(f"reason=invalid_digest file={name}")
+        return False
+    if sha256_bytes(path) != digest:
+        manifest_fail(f"reason=invalid_digest file={name}")
+    return True
+
+
+def verify_sums(dist: str, sums_name: str, *, require_present: bool) -> list[str]:
+    path = os.path.join(dist, sums_name)
+    if not os.path.isfile(path):
+        manifest_fail(f"reason=invalid_digest file={sums_name}")
+    raw = open(path, encoding="utf-8").read().replace("\r\n", "\n").replace("\r", "\n")
+    if raw == "" or not raw.endswith("\n"):
+        manifest_fail(f"reason=invalid_digest file={sums_name}")
+    checked: list[str] = []
+    for line in raw.split("\n")[:-1]:
+        if line == "":
+            manifest_fail(f"reason=invalid_digest file={sums_name}")
+        match = re.fullmatch(r"(\S+)\s+\*?(\S+)", line)
+        if not match:
+            manifest_fail(f"reason=invalid_digest file={sums_name}")
+        digest, name = match.group(1), match.group(2)
+        if name != os.path.basename(name) or not ARTIFACT_NAME.fullmatch(name):
+            manifest_fail(f"reason=invalid_digest file={sums_name}")
+        compared = require_file_digest(
+            name,
+            digest,
+            os.path.join(dist, name),
+            require_file=require_present,
+        )
+        if compared:
+            checked.append(name)
+    if require_present and not checked:
+        manifest_fail(f"reason=invalid_digest file={sums_name}")
+    return checked
 
 
 def read_version_line(path: str, prefix: str, tool: str) -> str:
@@ -491,7 +659,8 @@ def write_manifest(args: argparse.Namespace) -> None:
     rustc_line = read_version_line(args.rustc_file, RUSTC_PREFIX, "rustc")
     cargo_line = read_version_line(args.cargo_file, CARGO_PREFIX, "cargo")
     expected = OS_ARTIFACTS[os_name]
-    if set(args.artifact) != set(expected) or len(args.artifact) != len(expected):
+    chosen = args.artifact if args.artifact else list(expected)
+    if set(chosen) != set(expected) or len(chosen) != len(expected):
         manifest_fail("reason=artifact_set_mismatch")
     prefix = f"build.{os_name}"
     lines = [
@@ -508,6 +677,10 @@ def write_manifest(args: argparse.Namespace) -> None:
         if not os.path.isfile(path):
             manifest_fail(f"reason=missing_artifact name={name}")
         lines.append(f"{prefix}.sha256.{name}={sha256_file(path)}")
+    if os_name == "windows":
+        verify_sums(args.dist, "SHA256SUMS.windows", require_present=True)
+    else:
+        verify_sums(args.dist, "SHA256SUMS", require_present=False)
     lines.sort()
     text = "\n".join(lines) + "\n"
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
@@ -585,8 +758,9 @@ def merge_manifest(args: argparse.Namespace) -> None:
         for name in artifacts:
             key = f"{prefix}.sha256.{name}"
             digest = values.get(key, "")
-            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            if not digest:
                 manifest_fail(f"reason=missing_artifact name={name}")
+            reject_digest_text(name, digest)
             expected_keys.add(key)
         if set(values) != expected_keys:
             manifest_fail(f"reason=fragment_keys os={os_name}")
@@ -621,6 +795,58 @@ def merge_manifest(args: argparse.Namespace) -> None:
             handle.write("```\n")
 
 
+def publish_gate(dry_run: str, publish: str, release_tag: str, commit: str) -> None:
+    result = git_cmd(["rev-parse", "HEAD"])
+    head = result.stdout.strip() if result.returncode == 0 else ""
+    if result.returncode != 0 or head != commit:
+        manifest_fail(f"reason=commit_mismatch head={head} expected={commit}")
+    version = os.environ.get("RUSTICDL_VERSION", "")
+    print(f"VERSION_SOURCE rusticdl_version={version} commit={commit}", flush=True)
+    if publish == "true":
+        print(
+            f"PUBLISH_SCHEDULED dry_run={dry_run} publish={publish} release_tag={release_tag} commit={commit}",
+            flush=True,
+        )
+    else:
+        print(
+            f"PUBLISH_SKIPPED dry_run={dry_run} publish={publish} release_tag={release_tag} commit={commit}",
+            flush=True,
+        )
+    if dry_run not in {"true", "false"}:
+        print(f"REFUSING_PUBLISH dry_run={dry_run} publish={publish}", flush=True)
+        sys.exit(1)
+    if publish == "true" and dry_run != "false":
+        print(f"REFUSING_PUBLISH dry_run={dry_run} publish={publish}", flush=True)
+        sys.exit(1)
+    if publish == "true" and os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+        print("REFUSING_PUBLISH event=pull_request", flush=True)
+        sys.exit(1)
+
+
+def _tool_version(tool: str) -> str:
+    result = subprocess.run([tool, "-V"], check=False, capture_output=True, text=True)
+    text = result.stdout.replace("\r\n", "\n").replace("\r", "\n")
+    parts = [part for part in text.split("\n") if part]
+    if result.returncode != 0 or len(parts) != 1:
+        shown = parts[0] if parts else ""
+        manifest_fail(f"reason=toolchain_mismatch tool={tool} value={shown}")
+    return parts[0]
+
+
+def record_toolchain(rustc_file: str, cargo_file: str) -> None:
+    rustc_line = _tool_version("rustc")
+    cargo_line = _tool_version("cargo")
+    for path, line in ((rustc_file, rustc_line), (cargo_file, cargo_line)):
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(line + "\n")
+    if not rustc_line.startswith(RUSTC_PREFIX):
+        manifest_fail(f"reason=toolchain_mismatch tool=rustc value={rustc_line}")
+    if not cargo_line.startswith(CARGO_PREFIX):
+        manifest_fail(f"reason=toolchain_mismatch tool=cargo value={cargo_line}")
+    print(f"TOOLCHAIN rustc={rustc_line}", flush=True)
+    print(f"TOOLCHAIN cargo={cargo_line}", flush=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -639,6 +865,28 @@ def build_parser() -> argparse.ArgumentParser:
     confirm.add_argument("--tag", required=True)
     confirm.add_argument("--commit", required=True)
 
+    master = sub.add_parser("check-master")
+    master.add_argument("--sha", required=True)
+
+    predict = sub.add_parser("predict-tag")
+    predict.add_argument("--tag", required=True)
+    predict.add_argument("--nightly-sha", required=True)
+
+    sums = sub.add_parser("verify-sums")
+    sums.add_argument("--dist", required=True)
+    sums.add_argument("--sums", default="SHA256SUMS")
+    sums.add_argument("--allow-missing", action="store_true")
+
+    gate = sub.add_parser("publish-gate")
+    gate.add_argument("--dry-run", required=True)
+    gate.add_argument("--publish", required=True)
+    gate.add_argument("--release-tag", required=True)
+    gate.add_argument("--commit", required=True)
+
+    toolchain = sub.add_parser("record-toolchain")
+    toolchain.add_argument("--rustc-file", required=True)
+    toolchain.add_argument("--cargo-file", required=True)
+
     manifest = sub.add_parser("manifest")
     manifest.add_argument("--os", required=True, choices=("windows", "linux"))
     manifest.add_argument("--runner", required=True)
@@ -648,7 +896,7 @@ def build_parser() -> argparse.ArgumentParser:
     manifest.add_argument("--cargo-file", required=True)
     manifest.add_argument("--dist", required=True)
     manifest.add_argument("--out", required=True)
-    manifest.add_argument("--artifact", action="append", required=True)
+    manifest.add_argument("--artifact", action="append")
 
     merge = sub.add_parser("merge")
     merge.add_argument("--fragments", required=True)
@@ -673,6 +921,24 @@ def main(argv: list[str]) -> None:
         resolve_tag(args.tag_name, args.tag_sha)
     elif args.command == "confirm-tag":
         confirm_tag(args.tag, args.commit)
+    elif args.command == "check-master":
+        require_on_master(args.sha.lower())
+    elif args.command == "predict-tag":
+        predict_tag(args.tag, args.nightly_sha)
+    elif args.command == "verify-sums":
+        checked = verify_sums(
+            args.dist,
+            args.sums,
+            require_present=not args.allow_missing,
+        )
+        if not checked:
+            manifest_fail(f"reason=invalid_digest file={args.sums}")
+        for name in checked:
+            print(f"DIGEST_OK file={name}", flush=True)
+    elif args.command == "publish-gate":
+        publish_gate(args.dry_run, args.publish, args.release_tag, args.commit)
+    elif args.command == "record-toolchain":
+        record_toolchain(args.rustc_file, args.cargo_file)
     elif args.command == "manifest":
         write_manifest(args)
     elif args.command == "merge":
