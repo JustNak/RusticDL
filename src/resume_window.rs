@@ -2738,7 +2738,7 @@ mod hwnd_wake {
     use std::sync::MutexGuard;
 
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         MONITOR_DEFAULTTONULL,
@@ -2748,12 +2748,15 @@ mod hwnd_wake {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowPlacement, GetWindowRect,
         IsIconic, IsWindowVisible, IsZoomed, RegisterClassW, SendMessageW, SetWindowPlacement,
-        SetWindowPos, ShowWindow, UnregisterClassW, CS_HREDRAW, CS_VREDRAW, SWP_NOACTIVATE,
-        SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
-        WINDOWPLACEMENT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        SetWindowPos, ShowWindow, UnregisterClassW, CS_HREDRAW, CS_VREDRAW, HTCLOSE, HTMAXBUTTON,
+        HTMINBUTTON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+        SW_SHOWNORMAL, WINDOWPLACEMENT, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW,
     };
 
     static GPUI_SHOWS: AtomicU32 = AtomicU32::new(0);
+    /// Hit-test stored on `WM_NCLBUTTONDOWN`, matching gpui `nc_button_pressed`.
+    static NC_PRESSED: AtomicU32 = AtomicU32::new(0);
 
     fn test_lock() -> MutexGuard<'static, ()> {
         super::lock_wake_tests()
@@ -2785,6 +2788,40 @@ mod hwnd_wake {
             // Stand-in for gpui 0.2.2 events.rs:843.
             GPUI_SHOWS.fetch_add(1, Ordering::SeqCst);
             let _ = unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
+        }
+        // Stand-in for events.rs:989-994 and :1038-1047. GPUI returns 0, so
+        // DefWindowProc does not also run. ShowWindow here is synchronous;
+        // GPUI uses ShowWindowAsync. Either way the size change is in
+        // before the test sends WM_DISPLAYCHANGE.
+        if msg == WM_NCLBUTTONDOWN {
+            let hit = wparam.0 as u32;
+            if hit == HTMINBUTTON || hit == HTMAXBUTTON || hit == HTCLOSE {
+                NC_PRESSED.store(hit, Ordering::SeqCst);
+                return LRESULT(0);
+            }
+        }
+        if msg == WM_NCLBUTTONUP {
+            let hit = wparam.0 as u32;
+            let last = NC_PRESSED.swap(0, Ordering::SeqCst);
+            if hit != 0 && hit == last {
+                match hit {
+                    HTMINBUTTON => {
+                        let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+                        return LRESULT(0);
+                    }
+                    HTMAXBUTTON => {
+                        let cmd = if unsafe { IsZoomed(hwnd).as_bool() } {
+                            SW_SHOWNORMAL
+                        } else {
+                            SW_MAXIMIZE
+                        };
+                        let _ = unsafe { ShowWindow(hwnd, cmd) };
+                        return LRESULT(0);
+                    }
+                    HTCLOSE => return LRESULT(0),
+                    _ => {}
+                }
+            }
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
@@ -2855,6 +2892,7 @@ mod hwnd_wake {
         // once at the start: a later call would wipe the placement the next
         // message is judging.
         GPUI_SHOWS.store(0, Ordering::SeqCst);
+        NC_PRESSED.store(0, Ordering::SeqCst);
         {
             let mut state = super::shared();
             *state = if tray_hidden {
@@ -3039,6 +3077,23 @@ mod hwnd_wake {
                     .iter()
                     .any(|token| token == "forward-gpui-display-change"),
                 "open display change was not forwarded; trace={trace}"
+            );
+        }
+    }
+
+    fn click_nc_button(hwnd: HWND, hit: u32) {
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                Some(WPARAM(hit as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_NCLBUTTONUP,
+                Some(WPARAM(hit as usize)),
+                Some(LPARAM(0)),
             );
         }
     }
@@ -3857,6 +3912,62 @@ mod hwnd_wake {
             !snap(probe.hwnd).iconic,
             "display change after timeout re-minimized a non-SC restore"
         );
+    }
+
+    /// Caption clicks are `WM_NCLBUTTONDOWN`/`UP`, not `SC_*`. GPUI's
+    /// `ShowWindowAsync` on mouse-up must not be undone by the next
+    /// display change. Fails on 43b7a5e4 at `title-bar HTMINBUTTON was undone`.
+    #[test]
+    fn hwnd_nc_min_button_during_the_gap_stays_iconic() {
+        let _guard = test_lock();
+        let probe = create_probe();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+        }
+        prepare(probe.hwnd, false);
+        send_without_resample(probe.hwnd, &[(WM_POWERBROADCAST, PBT_APMSUSPEND)]);
+        click_nc_button(probe.hwnd, HTMINBUTTON);
+        assert!(snap(probe.hwnd).iconic, "HTMINBUTTON did not minimize");
+        send_without_resample(probe.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        let after = snap(probe.hwnd);
+        assert!(after.iconic, "title-bar HTMINBUTTON was undone");
+        assert!(!after.zoomed, "title-bar HTMINBUTTON was undone");
+    }
+
+    #[test]
+    fn hwnd_nc_max_button_during_the_gap_stays_zoomed() {
+        let _guard = test_lock();
+        let probe = create_probe();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_SHOWNORMAL);
+        }
+        prepare(probe.hwnd, false);
+        assert!(!snap(probe.hwnd).zoomed, "probe started zoomed");
+        send_without_resample(probe.hwnd, &[(WM_POWERBROADCAST, PBT_APMSUSPEND)]);
+        click_nc_button(probe.hwnd, HTMAXBUTTON);
+        assert!(snap(probe.hwnd).zoomed, "HTMAXBUTTON did not maximize");
+        send_without_resample(probe.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        let after = snap(probe.hwnd);
+        assert!(after.zoomed, "title-bar HTMAXBUTTON was undone");
+        assert!(!after.iconic, "title-bar HTMAXBUTTON was undone");
+    }
+
+    #[test]
+    fn hwnd_nc_max_button_restore_during_the_gap_stays_restored() {
+        let _guard = test_lock();
+        let probe = create_probe();
+        unsafe {
+            let _ = ShowWindow(probe.hwnd, SW_MAXIMIZE);
+        }
+        prepare(probe.hwnd, false);
+        assert!(snap(probe.hwnd).zoomed, "probe did not start maximized");
+        send_without_resample(probe.hwnd, &[(WM_POWERBROADCAST, PBT_APMSUSPEND)]);
+        click_nc_button(probe.hwnd, HTMAXBUTTON);
+        assert!(!snap(probe.hwnd).zoomed, "HTMAXBUTTON did not restore");
+        send_without_resample(probe.hwnd, &[(WM_DISPLAYCHANGE, 32)]);
+        let after = snap(probe.hwnd);
+        assert!(!after.zoomed, "title-bar HTMAXBUTTON restore was undone");
+        assert!(!after.iconic, "title-bar HTMAXBUTTON restore was undone");
     }
 
     #[test]
