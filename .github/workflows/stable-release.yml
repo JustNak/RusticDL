@@ -1,0 +1,527 @@
+name: Stable release
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: dispatch resolves nightly_tag; tag checks the pushed tag
+        required: true
+        type: string
+      nightly_tag:
+        description: Published vX.Y.Z-nightly.STAMP tag
+        required: false
+        type: string
+        default: ""
+      version:
+        description: Cargo.toml version, for example 0.4.0
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: Build and record checksums only
+        required: false
+        type: boolean
+        default: true
+      publish:
+        description: Create the stable tag and GitHub Release
+        required: false
+        type: boolean
+        default: false
+      tag_name:
+        description: Pushed stable tag name
+        required: false
+        type: string
+        default: ""
+      tag_sha:
+        description: SHA from the tag push event
+        required: false
+        type: string
+        default: ""
+    secrets:
+      GH_TOKEN:
+        required: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: --cfg reqwest_unstable
+
+jobs:
+  resolve:
+    name: Resolve tested nightly
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      mode: ${{ steps.resolve.outputs.mode }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      version: ${{ steps.resolve.outputs.version }}
+      nightly_tag: ${{ steps.resolve.outputs.nightly_tag }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve nightly release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          NIGHTLY_TAG: ${{ inputs.nightly_tag }}
+          VERSION: ${{ inputs.version }}
+          TAG_NAME: ${{ inputs.tag_name }}
+          TAG_SHA: ${{ inputs.tag_sha }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            dispatch)
+              python3 scripts/stable-release.py resolve dispatch \
+                --nightly-tag "$NIGHTLY_TAG" \
+                --version "$VERSION"
+              ;;
+            tag)
+              python3 scripts/stable-release.py resolve tag \
+                --tag-name "$TAG_NAME" \
+                --tag-sha "$TAG_SHA"
+              ;;
+            *)
+              echo "RESOLVE_FAIL reason=mode_invalid mode=${MODE}"
+              exit 1
+              ;;
+          esac
+          # Publish only for an explicit non-dry-run on this repository,
+          # and never from a pull request. Every other combination stays dry.
+          dry_run=true
+          publish=false
+          if [ "${{ inputs.dry_run }}" = "false" ] \
+            && [ "${{ inputs.publish }}" = "true" ] \
+            && [ "$GITHUB_REPOSITORY" = "JustNak/RusticDL" ] \
+            && [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            dry_run=false
+            publish=true
+          fi
+          {
+            echo "dry_run=${dry_run}"
+            echo "publish=${publish}"
+          } >> "$GITHUB_OUTPUT"
+          echo "PUBLISH_GATE dry_run=${dry_run} publish=${publish} event=${GITHUB_EVENT_NAME}"
+
+  release-windows:
+    name: Build release (Windows)
+    needs: resolve
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      RUSTICDL_VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Checkout workflow sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Save release helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp scripts/stable-release.py "${RUNNER_TEMP}/stable-release.py"
+          test -s "${RUNNER_TEMP}/stable-release.py"
+          if command -v python3 >/dev/null 2>&1; then
+            echo "PY=python3" >> "$GITHUB_ENV"
+          elif command -v python >/dev/null 2>&1; then
+            echo "PY=python" >> "$GITHUB_ENV"
+          else
+            echo "MANIFEST_FAIL reason=python_missing"
+            exit 1
+          fi
+
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+          clean: true
+          fetch-depth: 1
+
+      - name: Record publish gate
+        shell: bash
+        env:
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          PUBLISH: ${{ needs.resolve.outputs.publish }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          COMMIT: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test -s "${RUNNER_TEMP}/stable-release.py"
+          echo "VERSION_SOURCE rusticdl_version=${RUSTICDL_VERSION} commit=${COMMIT}"
+          if [ "$PUBLISH" = "true" ]; then
+            echo "PUBLISH_SCHEDULED dry_run=${DRY_RUN} publish=${PUBLISH} release_tag=${RELEASE_TAG} commit=${COMMIT}"
+          else
+            echo "PUBLISH_SKIPPED dry_run=${DRY_RUN} publish=${PUBLISH} release_tag=${RELEASE_TAG} commit=${COMMIT}"
+          fi
+          if [ "$DRY_RUN" != "true" ] && [ "$DRY_RUN" != "false" ]; then
+            echo "REFUSING_PUBLISH dry_run=${DRY_RUN} publish=${PUBLISH}"
+            exit 1
+          fi
+          if [ "$PUBLISH" = "true" ] && [ "$DRY_RUN" != "false" ]; then
+            echo "REFUSING_PUBLISH dry_run=${DRY_RUN} publish=${PUBLISH}"
+            exit 1
+          fi
+          if [ "$PUBLISH" = "true" ] && [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            echo "REFUSING_PUBLISH event=pull_request"
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.89.0
+
+      - name: Record toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -V | tee "${RUNNER_TEMP}/rustc-version.txt"
+          cargo -V | tee "${RUNNER_TEMP}/cargo-version.txt"
+          rustc_line=$(tr -d '\r' < "${RUNNER_TEMP}/rustc-version.txt")
+          cargo_line=$(tr -d '\r' < "${RUNNER_TEMP}/cargo-version.txt")
+          printf '%s\n' "$rustc_line" > "${RUNNER_TEMP}/rustc-version.txt"
+          printf '%s\n' "$cargo_line" > "${RUNNER_TEMP}/cargo-version.txt"
+          case "$rustc_line" in
+            "rustc 1.89.0 "*) ;;
+            *) echo "MANIFEST_FAIL reason=toolchain_mismatch tool=rustc value=${rustc_line}"; exit 1 ;;
+          esac
+          case "$cargo_line" in
+            "cargo 1.89.0 "*) ;;
+            *) echo "MANIFEST_FAIL reason=toolchain_mismatch tool=cargo value=${cargo_line}"; exit 1 ;;
+          esac
+          echo "TOOLCHAIN rustc=${rustc_line}"
+          echo "TOOLCHAIN cargo=${cargo_line}"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: stable-release
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/extension/package-lock.json
+
+      - name: Build Rust release binaries
+        run: |
+          cargo build --release -p rusticdl
+          cargo build --release -p rusticdl-updater
+          cargo build --release -p rusticdl-native-host
+
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+
+      - name: Build browser extension
+        working-directory: apps/extension
+        run: |
+          npm ci
+          npm run build
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File scripts/package-release-assets.ps1
+
+      - name: Upload Windows SHA256SUMS line
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-sha256sums
+          path: dist-release/SHA256SUMS.windows
+          if-no-files-found: error
+
+      - name: Record build manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PY" "${RUNNER_TEMP}/stable-release.py" manifest \
+            --os windows \
+            --runner windows-latest \
+            --commit "${{ needs.resolve.outputs.sha }}" \
+            --version "${{ needs.resolve.outputs.version }}" \
+            --rustc-file "${RUNNER_TEMP}/rustc-version.txt" \
+            --cargo-file "${RUNNER_TEMP}/cargo-version.txt" \
+            --dist dist-release \
+            --out fragment-windows.txt \
+            --artifact RusticDL-full-windows-x64.zip \
+            --artifact RusticDL-windows-x64-setup.exe \
+            --artifact RusticDL-windows-x64.zip \
+            --artifact extension-chromium.zip \
+            --artifact extension-firefox.zip
+
+      - name: Upload manifest fragment
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest-fragment-windows
+          path: fragment-windows.txt
+          if-no-files-found: error
+
+      - name: Confirm stable tag
+        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          PUBLISH: ${{ needs.resolve.outputs.publish }}
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          COMMIT: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" != "true" ] || [ "$DRY_RUN" != "false" ] || [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            echo "REFUSING_PUBLISH publish=${PUBLISH} dry_run=${DRY_RUN} event=${GITHUB_EVENT_NAME}"
+            exit 1
+          fi
+          # Read-only. softprops/action-gh-release creates a missing tag via the
+          # Releases API at the resolved commit. This step never pushes a ref.
+          "$PY" "${RUNNER_TEMP}/stable-release.py" confirm-tag \
+            --tag "$RELEASE_TAG" \
+            --commit "$COMMIT"
+
+      - name: Create GitHub Release
+        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.release_tag }}
+          target_commitish: ${{ needs.resolve.outputs.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          make_latest: true
+          prerelease: false
+          files: |
+            dist-release/RusticDL-windows-x64-setup.exe
+            dist-release/RusticDL-windows-x64.zip
+            dist-release/RusticDL-full-windows-x64.zip
+            dist-release/extension-chromium.zip
+            dist-release/extension-firefox.zip
+          body: |
+            ## RusticDL ${{ needs.resolve.outputs.release_tag }}
+
+            Local-first HTTP(S) download manager for Windows and Linux.
+
+            ### Downloads
+            | Asset | Contents |
+            | --- | --- |
+            | **RusticDL-windows-x64-setup.exe** | **Recommended** — NSIS installer (app + native host + browser host registration) |
+            | **RusticDL-windows-x64.zip** | Portable desktop app only |
+            | **RusticDL-full-windows-x64.zip** | Portable app + native host + scripts + extensions |
+            | **RusticDL-linux-x64.tar.gz** | Linux app + native host + updater + install.sh |
+            | **SHA256SUMS** | GNU sha256sum listing (Linux tarball + Windows setup.exe) |
+            | **extension-chromium.zip** | Chromium / Edge / Brave extension |
+            | **extension-firefox.zip** | Firefox extension |
+
+            ### Quick start
+            1. Download **RusticDL-windows-x64-setup.exe**
+            2. Run the installer (per-user, no admin required)
+            3. Launch RusticDL from the Start Menu
+
+            Browser handoff still requires loading the extension (see README). The installer registers the native messaging host automatically.
+
+            See the [README](https://github.com/JustNak/RusticDL#readme) for portable ZIP and build-from-source docs.
+
+            **Linux:** extract `RusticDL-linux-x64.tar.gz` and run `./install-linux.sh` (per-user, no sudo). In-app updates replace that prefix. Snap/Flatpak browsers may not see the native messaging host.
+
+            **License:** MIT — commercial use allowed; keep attribution (copyright notice).
+
+  release-linux:
+    name: Build release (Linux)
+    needs: [resolve, release-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      RUSTICDL_VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Checkout workflow sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Save release helper
+        run: |
+          set -euo pipefail
+          cp scripts/stable-release.py "${RUNNER_TEMP}/stable-release.py"
+          test -s "${RUNNER_TEMP}/stable-release.py"
+
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+          clean: true
+          fetch-depth: 1
+
+      - name: Record publish gate
+        env:
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          PUBLISH: ${{ needs.resolve.outputs.publish }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          COMMIT: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test -s "${RUNNER_TEMP}/stable-release.py"
+          echo "VERSION_SOURCE rusticdl_version=${RUSTICDL_VERSION} commit=${COMMIT}"
+          if [ "$PUBLISH" = "true" ]; then
+            echo "PUBLISH_SCHEDULED dry_run=${DRY_RUN} publish=${PUBLISH} release_tag=${RELEASE_TAG} commit=${COMMIT}"
+          else
+            echo "PUBLISH_SKIPPED dry_run=${DRY_RUN} publish=${PUBLISH} release_tag=${RELEASE_TAG} commit=${COMMIT}"
+          fi
+          if [ "$DRY_RUN" != "true" ] && [ "$DRY_RUN" != "false" ]; then
+            echo "REFUSING_PUBLISH dry_run=${DRY_RUN} publish=${PUBLISH}"
+            exit 1
+          fi
+          if [ "$PUBLISH" = "true" ] && [ "$DRY_RUN" != "false" ]; then
+            echo "REFUSING_PUBLISH dry_run=${DRY_RUN} publish=${PUBLISH}"
+            exit 1
+          fi
+          if [ "$PUBLISH" = "true" ] && [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            echo "REFUSING_PUBLISH event=pull_request"
+            exit 1
+          fi
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libstdc++6 g++ libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.89.0
+
+      - name: Record toolchain
+        run: |
+          set -euo pipefail
+          rustc -V | tee "${RUNNER_TEMP}/rustc-version.txt"
+          cargo -V | tee "${RUNNER_TEMP}/cargo-version.txt"
+          rustc_line=$(tr -d '\r' < "${RUNNER_TEMP}/rustc-version.txt")
+          cargo_line=$(tr -d '\r' < "${RUNNER_TEMP}/cargo-version.txt")
+          printf '%s\n' "$rustc_line" > "${RUNNER_TEMP}/rustc-version.txt"
+          printf '%s\n' "$cargo_line" > "${RUNNER_TEMP}/cargo-version.txt"
+          case "$rustc_line" in
+            "rustc 1.89.0 "*) ;;
+            *) echo "MANIFEST_FAIL reason=toolchain_mismatch tool=rustc value=${rustc_line}"; exit 1 ;;
+          esac
+          case "$cargo_line" in
+            "cargo 1.89.0 "*) ;;
+            *) echo "MANIFEST_FAIL reason=toolchain_mismatch tool=cargo value=${cargo_line}"; exit 1 ;;
+          esac
+          echo "TOOLCHAIN rustc=${rustc_line}"
+          echo "TOOLCHAIN cargo=${cargo_line}"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: stable-release
+
+      - name: Build Linux release binaries
+        run: |
+          cargo build --release -p rusticdl
+          cargo build --release -p rusticdl-native-host
+          cargo build --release -p rusticdl-updater
+
+      - name: Verify ELF
+        run: |
+          for bin in rusticdl rusticdl-native-host rusticdl-updater; do
+            readelf -h target/release/$bin | grep -q 'Class: *ELF64'
+            readelf -h target/release/$bin | grep -Eq 'Type: *(EXEC|DYN)'
+            test -x target/release/$bin
+          done
+
+      - name: Download Windows SHA256SUMS line
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-sha256sums
+          path: dist-release
+
+      - name: Package tarball
+        run: bash scripts/package-linux.sh
+
+      - name: Record build manifest
+        run: |
+          set -euo pipefail
+          python3 "${RUNNER_TEMP}/stable-release.py" manifest \
+            --os linux \
+            --runner ubuntu-latest \
+            --commit "${{ needs.resolve.outputs.sha }}" \
+            --version "${{ needs.resolve.outputs.version }}" \
+            --rustc-file "${RUNNER_TEMP}/rustc-version.txt" \
+            --cargo-file "${RUNNER_TEMP}/cargo-version.txt" \
+            --dist dist-release \
+            --out fragment-linux.txt \
+            --artifact RusticDL-linux-x64.tar.gz \
+            --artifact SHA256SUMS
+
+      - name: Upload manifest fragment
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest-fragment-linux
+          path: fragment-linux.txt
+          if-no-files-found: error
+
+      - name: Upload Linux tarball
+        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          PUBLISH: ${{ needs.resolve.outputs.publish }}
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" != "true" ] || [ "$DRY_RUN" != "false" ] || [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            echo "REFUSING_PUBLISH publish=${PUBLISH} dry_run=${DRY_RUN} event=${GITHUB_EVENT_NAME}"
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" \
+            dist-release/RusticDL-linux-x64.tar.gz \
+            dist-release/SHA256SUMS
+
+  manifest:
+    name: Write release manifest
+    needs: [resolve, release-windows, release-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download manifest fragments
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-manifest-fragment-*
+          merge-multiple: true
+          path: fragments
+
+      - name: Write stable release manifest
+        env:
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          PUBLISH: ${{ needs.resolve.outputs.publish }}
+          MODE: ${{ needs.resolve.outputs.mode }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          NIGHTLY_TAG: ${{ needs.resolve.outputs.nightly_tag }}
+          COMMIT: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/stable-release.py merge \
+            --fragments fragments \
+            --out stable-release-manifest.txt \
+            --dry-run "$DRY_RUN" \
+            --publish "$PUBLISH" \
+            --mode "$MODE" \
+            --version "$VERSION" \
+            --release-tag "$RELEASE_TAG" \
+            --nightly-tag "$NIGHTLY_TAG" \
+            --commit "$COMMIT"
+
+      - name: Upload manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: stable-release-manifest
+          path: stable-release-manifest.txt
+          if-no-files-found: error

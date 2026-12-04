@@ -181,3 +181,138 @@ jobs:
           name: extension-e2e-evidence
           path: /tmp/rusticdl-verify-*/evidence/
           if-no-files-found: warn
+
+  stable-release-preflight:
+    name: Stable release checks
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      nightly_tag: ${{ steps.latest.outputs.nightly_tag }}
+      version: ${{ steps.latest.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve known nightly
+        run: |
+          set -euo pipefail
+          python3 scripts/stable-release.py resolve dispatch \
+            --nightly-tag v0.3.6-nightly.20261009073656 \
+            --version 0.3.6 | tee "$RUNNER_TEMP/known.txt"
+          grep -F -x "RESOLVE_OK sha=dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16 version=0.3.6 nightly_tag=v0.3.6-nightly.20261009073656 release_tag=v0.3.6" "$RUNNER_TEMP/known.txt"
+
+      - name: Resolve latest published nightly
+        id: latest
+        run: |
+          set -euo pipefail
+          python3 scripts/stable-release.py resolve latest | tee "$RUNNER_TEMP/latest.txt"
+
+      - name: Assert latest nightly resolve line
+        run: |
+          set -euo pipefail
+          tag="${{ steps.latest.outputs.nightly_tag }}"
+          ver="${{ steps.latest.outputs.version }}"
+          sha="${{ steps.latest.outputs.sha }}"
+          test -n "$tag"
+          test -n "$ver"
+          test -n "$sha"
+          grep -F -x "LATEST_NIGHTLY tag=${tag} version=${ver} sha=${sha}" "$RUNNER_TEMP/latest.txt"
+          grep -F -x "RESOLVE_OK sha=${sha} version=${ver} nightly_tag=${tag} release_tag=v${ver}" "$RUNNER_TEMP/latest.txt"
+          echo "LATEST_NIGHTLY_ASSERT tag=${tag} version=${ver} sha=${sha}"
+
+      - name: Resolve nightly release (missing tag)
+        id: missing
+        continue-on-error: true
+        run: |
+          set +e
+          python3 scripts/stable-release.py resolve dispatch \
+            --nightly-tag v0.0.0-nightly.doesnotexist \
+            --version 0.0.0 > "$RUNNER_TEMP/negative-missing.txt" 2>&1
+          code=$?
+          cat "$RUNNER_TEMP/negative-missing.txt"
+          exit "$code"
+
+      - name: Assert missing nightly tag failed closed
+        run: |
+          set -euo pipefail
+          test "${{ steps.missing.outcome }}" = "failure"
+          grep -F -x "RESOLVE_FAIL reason=nightly_not_found tag=v0.0.0-nightly.doesnotexist" "$RUNNER_TEMP/negative-missing.txt"
+          echo "NEGATIVE_MISSING_TAG outcome=failure"
+
+      - name: Resolve nightly release (version mismatch)
+        id: mismatch
+        continue-on-error: true
+        run: |
+          set +e
+          python3 scripts/stable-release.py resolve dispatch \
+            --nightly-tag v0.3.6-nightly.20261009073656 \
+            --version 9.9.9 > "$RUNNER_TEMP/negative-mismatch.txt" 2>&1
+          code=$?
+          cat "$RUNNER_TEMP/negative-mismatch.txt"
+          exit "$code"
+
+      - name: Assert version mismatch failed closed
+        run: |
+          set -euo pipefail
+          test "${{ steps.mismatch.outcome }}" = "failure"
+          grep -F -x "RESOLVE_FAIL reason=version_mismatch tag=v0.3.6-nightly.20261009073656 cargo_version=0.3.6 input_version=9.9.9" "$RUNNER_TEMP/negative-mismatch.txt"
+          echo "NEGATIVE_VERSION_MISMATCH outcome=failure"
+
+      - name: Resolve tag push without nightly
+        id: no_nightly
+        continue-on-error: true
+        run: |
+          set +e
+          python3 scripts/stable-release.py resolve tag \
+            --tag-name v0.3.4 \
+            --tag-sha fc62f167d0c98ee3896457d5d55a3a19e9762b5e > "$RUNNER_TEMP/negative-tag.txt" 2>&1
+          code=$?
+          cat "$RUNNER_TEMP/negative-tag.txt"
+          exit "$code"
+
+      - name: Assert tag push without nightly failed closed
+        run: |
+          set -euo pipefail
+          test "${{ steps.no_nightly.outcome }}" = "failure"
+          grep -F -x "RESOLVE_FAIL reason=sha_has_no_nightly tag=v0.3.4 sha=0a1d972696c268106af05864b2edc4ed224f9057" "$RUNNER_TEMP/negative-tag.txt"
+          echo "NEGATIVE_TAG_WITHOUT_NIGHTLY outcome=failure"
+
+      - name: Confirm stable tag refuses a different commit
+        id: tag_mismatch
+        continue-on-error: true
+        run: |
+          set +e
+          python3 scripts/stable-release.py confirm-tag \
+            --tag v0.3.6 \
+            --commit dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16 > "$RUNNER_TEMP/negative-confirm.txt" 2>&1
+          code=$?
+          cat "$RUNNER_TEMP/negative-confirm.txt"
+          exit "$code"
+
+      - name: Assert stable tag mismatch failed closed
+        run: |
+          set -euo pipefail
+          test "${{ steps.tag_mismatch.outcome }}" = "failure"
+          grep -F -x "PUBLISH_FAIL reason=tag_sha_mismatch tag=v0.3.6 tag_commit=e8095d63d269099c8709a8083952e2dcdfbc6640 build_commit=dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16" "$RUNNER_TEMP/negative-confirm.txt"
+          echo "NEGATIVE_TAG_SHA_MISMATCH outcome=failure"
+
+  stable-release-dry-run:
+    name: Stable release dry run
+    needs: stable-release-preflight
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/stable-release.yml
+    with:
+      mode: dispatch
+      nightly_tag: ${{ needs.stable-release-preflight.outputs.nightly_tag }}
+      version: ${{ needs.stable-release-preflight.outputs.version }}
+      dry_run: true
+      publish: false
+    secrets:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

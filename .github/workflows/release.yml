@@ -6,153 +6,45 @@ on:
       - "v*"
       # Nightlies use vX.Y.Z-nightly.STAMP (see nightly.yml). Do not republish them as Stable.
       - "!v*-nightly.*"
+  workflow_dispatch:
+    inputs:
+      nightly_tag:
+        description: Published nightly tag (vX.Y.Z-nightly.STAMP)
+        required: true
+        type: string
+      version:
+        description: Cargo.toml version on that nightly, for example 0.4.0
+        required: true
+        type: string
+      dry_run:
+        description: Build and record checksums only; do not tag or publish
+        required: false
+        type: boolean
+        default: true
+
+# Tag pushes publish after the nightly check. A manual run publishes only when
+# dry_run is explicitly false. The called workflow drops publish for every other case.
+concurrency:
+  group: stable-release
+  cancel-in-progress: false
 
 permissions:
   contents: write
-
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: --cfg reqwest_unstable
+  actions: write
 
 jobs:
-  release-windows:
-    name: Build & publish (Windows)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: apps/extension/package-lock.json
-
-      - name: Build Rust release binaries
-        run: |
-          cargo build --release -p rusticdl
-          cargo build --release -p rusticdl-updater
-          cargo build --release -p rusticdl-native-host
-
-      - name: Install cargo-packager
-        run: cargo install cargo-packager --locked --version 0.11.8
-
-      - name: Build browser extension
-        working-directory: apps/extension
-        run: |
-          npm ci
-          npm run build
-
-      - name: Package release assets
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          powershell -ExecutionPolicy Bypass -File scripts/package-release-assets.ps1
-
-      - name: Upload Windows SHA256SUMS line
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-sha256sums
-          path: dist-release/SHA256SUMS.windows
-          if-no-files-found: error
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          make_latest: true
-          prerelease: false
-          files: |
-            dist-release/RusticDL-windows-x64-setup.exe
-            dist-release/RusticDL-windows-x64.zip
-            dist-release/RusticDL-full-windows-x64.zip
-            dist-release/extension-chromium.zip
-            dist-release/extension-firefox.zip
-          body: |
-            ## RusticDL ${{ github.ref_name }}
-
-            Local-first HTTP(S) download manager for Windows and Linux.
-
-            ### Downloads
-            | Asset | Contents |
-            | --- | --- |
-            | **RusticDL-windows-x64-setup.exe** | **Recommended** — NSIS installer (app + native host + browser host registration) |
-            | **RusticDL-windows-x64.zip** | Portable desktop app only |
-            | **RusticDL-full-windows-x64.zip** | Portable app + native host + scripts + extensions |
-            | **RusticDL-linux-x64.tar.gz** | Linux app + native host + updater + install.sh |
-            | **SHA256SUMS** | GNU sha256sum listing (Linux tarball + Windows setup.exe) |
-            | **extension-chromium.zip** | Chromium / Edge / Brave extension |
-            | **extension-firefox.zip** | Firefox extension |
-
-            ### Quick start
-            1. Download **RusticDL-windows-x64-setup.exe**
-            2. Run the installer (per-user, no admin required)
-            3. Launch RusticDL from the Start Menu
-
-            Browser handoff still requires loading the extension (see README). The installer registers the native messaging host automatically.
-
-            See the [README](https://github.com/JustNak/RusticDL#readme) for portable ZIP and build-from-source docs.
-
-            **Linux:** extract `RusticDL-linux-x64.tar.gz` and run `./install-linux.sh` (per-user, no sudo). In-app updates replace that prefix. Snap/Flatpak browsers may not see the native messaging host.
-
-            **License:** MIT — commercial use allowed; keep attribution (copyright notice).
-
-  release-linux:
-    name: Build & publish (Linux)
-    needs: release-windows
-    if: github.repository == 'JustNak/RusticDL'
-    runs-on: ubuntu-latest
-    env:
-      RUSTICDL_VERSION: ${{ github.ref_name }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libstdc++6 g++ libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.89
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build Linux release binaries
-        run: |
-          cargo build --release -p rusticdl
-          cargo build --release -p rusticdl-native-host
-          cargo build --release -p rusticdl-updater
-
-      - name: Verify ELF
-        run: |
-          for bin in rusticdl rusticdl-native-host rusticdl-updater; do
-            readelf -h target/release/$bin | grep -q 'Class: *ELF64'
-            readelf -h target/release/$bin | grep -Eq 'Type: *(EXEC|DYN)'
-            test -x target/release/$bin
-          done
-
-      - name: Download Windows SHA256SUMS line
-        uses: actions/download-artifact@v4
-        with:
-          name: windows-sha256sums
-          path: dist-release
-
-      - name: Package tarball
-        run: bash scripts/package-linux.sh
-
-      - name: Upload Linux tarball
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload ${{ github.ref_name }} \
-            dist-release/RusticDL-linux-x64.tar.gz \
-            dist-release/SHA256SUMS
+  stable:
+    permissions:
+      contents: write
+      actions: write
+    uses: ./.github/workflows/stable-release.yml
+    with:
+      mode: ${{ github.event_name == 'push' && 'tag' || 'dispatch' }}
+      nightly_tag: ${{ github.event_name == 'workflow_dispatch' && inputs.nightly_tag || '' }}
+      version: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
+      dry_run: ${{ github.event_name != 'push' && (github.event_name != 'workflow_dispatch' || inputs.dry_run != false) }}
+      publish: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
+      tag_name: ${{ github.event_name == 'push' && github.ref_name || '' }}
+      tag_sha: ${{ github.event_name == 'push' && github.sha || '' }}
+    secrets:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
