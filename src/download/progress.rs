@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -23,6 +24,13 @@ pub struct ProgressTick {
     pub active_connections: Option<u32>,
     pub reconnect_count: Option<u32>,
     pub segment_written: Option<Vec<u64>>,
+    /// Commit generation this sample was sent under. Older than the latest
+    /// byte-count commit means the sample must not overwrite that commit.
+    pub observed_epoch: u64,
+    /// The sender loaded `observed_epoch` before reading the byte counter.
+    /// A later stamp must not replace it: that would label a stale count
+    /// with the generation the commit just published.
+    pub epoch_sampled: bool,
 }
 
 impl ProgressTick {
@@ -39,6 +47,16 @@ impl ProgressTick {
     }
 
     pub fn merge(self, later: Self) -> Self {
+        // Different commit generations must not mix. Keeping the max epoch
+        // while later `Some` fields win pairs an old byte count with a new
+        // epoch, and the reverse pairs a new count with an old epoch that
+        // suppress then drops. The merged tick is the newer sample whole.
+        if later.observed_epoch > self.observed_epoch {
+            return later;
+        }
+        if later.observed_epoch < self.observed_epoch {
+            return self;
+        }
         Self {
             downloaded_bytes: later.downloaded_bytes.or(self.downloaded_bytes),
             total_bytes: later.total_bytes.or(self.total_bytes),
@@ -49,8 +67,38 @@ impl ProgressTick {
             active_connections: later.active_connections.or(self.active_connections),
             reconnect_count: later.reconnect_count.or(self.reconnect_count),
             segment_written: later.segment_written.or(self.segment_written),
+            observed_epoch: self.observed_epoch,
+            epoch_sampled: self.epoch_sampled || later.epoch_sampled,
         }
     }
+}
+
+/// Fill in the commit generation for a tick that did not sample one.
+///
+/// A tick that already loaded the epoch before its byte counter keeps that
+/// generation. Reloading here would run after a concurrent commit and stamp
+/// the new epoch onto the old count.
+pub fn stamp_unsampled_epoch(tick: &mut ProgressTick, epoch: &AtomicU64) {
+    if tick.epoch_sampled {
+        return;
+    }
+    tick.observed_epoch = epoch.load(Ordering::Acquire);
+    tick.epoch_sampled = true;
+}
+
+/// Drop byte, percent, and rate fields sampled before `current_epoch`.
+/// Reconnect bookkeeping on the same tick still applies.
+pub fn suppress_stale_sample(mut tick: ProgressTick, current_epoch: u64) -> ProgressTick {
+    if tick.observed_epoch < current_epoch {
+        tick.downloaded_bytes = None;
+        tick.total_bytes = None;
+        tick.progress = None;
+        tick.speed = None;
+        tick.eta_secs = None;
+        tick.state_hint = None;
+        tick.active_connections = None;
+    }
+    tick
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,24 +383,153 @@ mod tests {
     }
 
     #[test]
-    fn merge_zero_speed_clears_stale_live_sample() {
+    fn stamp_keeps_an_epoch_sampled_before_the_byte_read() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let epoch = AtomicU64::new(3);
+        let sampled = epoch.load(Ordering::Acquire);
+        epoch.fetch_add(1, Ordering::Release);
+        let mut early = ProgressTick {
+            downloaded_bytes: Some(1_000),
+            observed_epoch: sampled,
+            epoch_sampled: true,
+            ..Default::default()
+        };
+        stamp_unsampled_epoch(&mut early, &epoch);
+        assert_eq!(early.observed_epoch, 3);
+        let suppressed = suppress_stale_sample(early, epoch.load(Ordering::Acquire));
+        assert_eq!(suppressed.downloaded_bytes, None);
+
+        let mut late = ProgressTick {
+            downloaded_bytes: Some(1_000),
+            ..Default::default()
+        };
+        stamp_unsampled_epoch(&mut late, &epoch);
+        assert_eq!(late.observed_epoch, 4);
+        assert!(late.epoch_sampled);
+    }
+
+    #[test]
+    fn merge_stall_zero_clears_live_speed() {
+        // A confirmed stall publishes an explicit zero. Pause and cancel do
+        // not: they leave speed unset until the state change clears it, so a
+        // live sample survives that merge.
         let live = ProgressTick {
             speed: Some(1_140_000),
             eta_secs: Some(12),
             ..Default::default()
         };
-        let reconnect = ProgressTick {
+        let stall = ProgressTick {
             speed: Some(0),
             eta_secs: Some(0),
-            reconnect_count: Some(1),
-            state_hint: Some(ProgressHint::Starting),
             ..Default::default()
         };
-        let merged = live.merge(reconnect);
+        let merged = live.clone().merge(stall);
         assert_eq!(merged.speed, Some(0));
         assert_eq!(merged.eta_secs, Some(0));
-        assert_eq!(merged.reconnect_count, Some(1));
-        assert_eq!(merged.state_hint, Some(ProgressHint::Starting));
+        let pause = ProgressTick {
+            downloaded_bytes: Some(100),
+            state_hint: Some(ProgressHint::Downloading),
+            ..Default::default()
+        };
+        let kept = live.merge(pause);
+        assert_eq!(kept.speed, Some(1_140_000));
+        assert_eq!(kept.eta_secs, Some(12));
+        assert_eq!(kept.downloaded_bytes, Some(100));
+    }
+
+    #[test]
+    fn merge_keeps_newer_epoch_when_the_later_tick_is_older() {
+        let newer = ProgressTick {
+            observed_epoch: 5,
+            downloaded_bytes: Some(1_000),
+            speed: Some(80_000),
+            ..Default::default()
+        };
+        let older = ProgressTick {
+            observed_epoch: 1,
+            downloaded_bytes: Some(10),
+            speed: Some(1),
+            ..Default::default()
+        };
+        let merged = newer.merge(older);
+        assert_eq!(merged.observed_epoch, 5);
+        assert_eq!(merged.downloaded_bytes, Some(1_000));
+        assert_eq!(merged.speed, Some(80_000));
+    }
+
+    #[test]
+    fn merge_drops_older_bytes_instead_of_pairing_them_with_the_new_epoch() {
+        let older = ProgressTick {
+            observed_epoch: 1,
+            downloaded_bytes: Some(10),
+            speed: Some(80_000),
+            ..Default::default()
+        };
+        let newer = ProgressTick {
+            observed_epoch: 4,
+            speed: Some(90_000),
+            ..Default::default()
+        };
+        let merged = older.merge(newer);
+        assert_eq!(merged.observed_epoch, 4);
+        assert_eq!(merged.downloaded_bytes, None);
+        assert_eq!(merged.speed, Some(90_000));
+    }
+
+    #[test]
+    fn stale_tick_does_not_overwrite_committed_downloaded_bytes() {
+        let mut job = sample_job(JobState::Downloading);
+        job.downloaded_bytes = 65_536;
+        job.total_bytes = 65_536;
+        job.progress = 100.0;
+        job.speed = 109_032;
+        job.eta_secs = 4;
+        let tick = suppress_stale_sample(
+            ProgressTick {
+                observed_epoch: 1,
+                downloaded_bytes: Some(0),
+                total_bytes: Some(65_536),
+                progress: Some(0.0),
+                speed: Some(0),
+                eta_secs: Some(0),
+                state_hint: Some(ProgressHint::Downloading),
+                reconnect_count: Some(2),
+                ..Default::default()
+            },
+            2,
+        );
+        assert!(apply_tick(&mut job, tick));
+        assert_eq!(job.downloaded_bytes, 65_536);
+        assert_eq!(job.total_bytes, 65_536);
+        assert_eq!(job.progress, 100.0);
+        assert_eq!(job.speed, 109_032);
+        assert_eq!(job.eta_secs, 4);
+        assert_eq!(job.state, JobState::Downloading);
+        assert_eq!(job.reconnect_count, 2);
+    }
+
+    #[test]
+    fn current_epoch_tick_still_advances_downloaded_bytes() {
+        let mut job = sample_job(JobState::Downloading);
+        job.downloaded_bytes = 100;
+        job.total_bytes = 1_000;
+        job.progress = 10.0;
+        job.speed = 1;
+        let tick = suppress_stale_sample(
+            ProgressTick {
+                observed_epoch: 2,
+                downloaded_bytes: Some(140),
+                progress: Some(14.0),
+                speed: Some(50_000),
+                ..Default::default()
+            },
+            2,
+        );
+        assert!(apply_tick(&mut job, tick));
+        assert_eq!(job.downloaded_bytes, 140);
+        assert_eq!(job.progress, 14.0);
+        assert_eq!(job.speed, 50_000);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -93,6 +94,24 @@ pub(super) async fn persist_live_jobs(inner: &Arc<Mutex<EngineInner>>) -> Result
 
 pub(crate) struct EngineIdentity {
     pub(super) inner: Arc<Mutex<EngineInner>>,
+    progress_epoch: Arc<AtomicU64>,
+}
+
+impl EngineIdentity {
+    #[cfg(test)]
+    pub(super) fn new(inner: Arc<Mutex<EngineInner>>) -> Self {
+        Self::with_epoch(inner, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub(super) fn with_epoch(
+        inner: Arc<Mutex<EngineInner>>,
+        progress_epoch: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            inner,
+            progress_epoch,
+        }
+    }
 }
 
 #[async_trait]
@@ -110,6 +129,16 @@ impl IdentityCommit for EngineIdentity {
                 if identity_wiped {
                     false
                 } else {
+                    // Bump under the same lock that publishes the new byte count.
+                    // A tick that already passed an earlier check cannot land after
+                    // this write: it is still waiting on this lock, and it re-reads
+                    // the epoch once it holds it.
+                    if c.downloaded_bytes.is_some()
+                        || c.total_bytes.is_some()
+                        || c.progress.is_some()
+                    {
+                        self.progress_epoch.fetch_add(1, Ordering::Release);
+                    }
                     apply_commit_identity(canonical, &c);
                     bump_jobs(&mut guard);
                     emit_jobs_locked(&guard);
@@ -244,9 +273,7 @@ mod tests {
         let store = Arc::new(MemoryJobStore::default());
         let mut job = sample_job("id-a");
         let inner = inner_with_store(vec![job.clone()], store.clone()).await;
-        let committer = EngineIdentity {
-            inner: inner.clone(),
-        };
+        let committer = EngineIdentity::new(inner.clone());
         committer.commit(&mut job, v1_commit(1000)).await.unwrap();
 
         let snaps = store.snapshots.lock().unwrap();
@@ -465,9 +492,7 @@ mod tests {
         }
         persist_live_jobs(&inner).await.unwrap();
 
-        let committer = EngineIdentity {
-            inner: inner.clone(),
-        };
+        let committer = EngineIdentity::new(inner.clone());
         committer.commit(&mut job, v1_commit(1000)).await.unwrap();
 
         {
@@ -503,9 +528,7 @@ mod tests {
         persist_live_jobs(&inner).await.unwrap();
         let snaps_after_wipe = store.snapshots.lock().unwrap().len();
 
-        let committer = EngineIdentity {
-            inner: inner.clone(),
-        };
+        let committer = EngineIdentity::new(inner.clone());
         committer
             .commit(
                 &mut job,
@@ -559,9 +582,7 @@ mod tests {
         let job = sample_job("discard-id");
         let job_id = job.id.clone();
         let inner = inner_with_store(vec![job], store).await;
-        let committer = EngineIdentity {
-            inner: inner.clone(),
-        };
+        let committer = EngineIdentity::new(inner.clone());
         assert!(!committer.output_discarded(&job_id).await);
 
         {
@@ -606,9 +627,7 @@ mod tests {
         let job = sample_job("produced-id");
         let job_id = job.id.clone();
         let inner = inner_with_store(vec![job], store).await;
-        let committer = EngineIdentity {
-            inner: inner.clone(),
-        };
+        let committer = EngineIdentity::new(inner.clone());
         let path = PathBuf::from("C:\\downloads\\file.bin");
         committer.note_produced_file(&job_id, path.clone()).await;
         {

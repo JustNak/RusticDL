@@ -44,6 +44,15 @@ impl EtaSmoother {
         self.shown_eta
     }
 
+    /// Drop the displayed rate so the next real sample starts clean.
+    ///
+    /// A confirmed stall uses this. Leaving the old EMA in place lets another
+    /// segment republish it on the next progress tick.
+    pub fn clear(&mut self) {
+        self.ema_bps = None;
+        self.shown_eta = None;
+    }
+
     fn push_speed(&mut self, instant_bps: u64) -> u64 {
         if instant_bps == 0 {
             return self.ema_bps.map(|s| s.round() as u64).unwrap_or(0);
@@ -76,6 +85,23 @@ impl EtaSmoother {
         self.shown_eta = Some(shown);
         shown
     }
+}
+
+/// Rate to publish for one progress window.
+///
+/// An empty window leaves speed and ETA unset. It does not feed the smoother
+/// a zero and does not refresh the displayed ETA. The job keeps the last
+/// rate until a real sample, or until a confirmed stall publishes zero.
+pub fn sample_live_speed(
+    smoother: &mut EtaSmoother,
+    raw_bps: u64,
+    remaining: u64,
+) -> (Option<u64>, Option<u64>) {
+    if raw_bps == 0 {
+        return (None, None);
+    }
+    let (speed, eta) = smoother.observe(raw_bps, remaining);
+    (Some(speed), Some(eta))
 }
 
 #[cfg(test)]
@@ -119,6 +145,28 @@ mod tests {
         let (speed, eta) = s.observe(0, 18_000);
         assert!(speed > 0, "EMA should survive one empty window");
         assert!(eta > 0);
+    }
+
+    #[test]
+    fn empty_window_leaves_speed_and_eta_unset() {
+        let mut smoother = EtaSmoother::new();
+        let (first_speed, first_eta) = sample_live_speed(&mut smoother, 109_000, 1_000_000);
+        assert_eq!(first_speed, Some(109_000));
+        assert_eq!(first_eta, Some(9));
+        // A remaining this large would move the displayed ETA if observe(0) ran.
+        let (speed, eta) = sample_live_speed(&mut smoother, 0, 10_000_000);
+        assert_eq!(speed, None);
+        assert_eq!(eta, None);
+        assert_eq!(smoother.last_speed(), Some(109_000));
+        assert_eq!(smoother.last_eta(), Some(9));
+    }
+
+    #[test]
+    fn empty_window_without_history_omits_speed() {
+        let mut smoother = EtaSmoother::new();
+        let (speed, eta) = sample_live_speed(&mut smoother, 0, 900_000);
+        assert_eq!(speed, None);
+        assert_eq!(eta, None);
     }
 
     #[test]

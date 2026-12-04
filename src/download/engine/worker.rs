@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use super::super::filesystem::{
 };
 use super::super::handoff::HandoffAuth;
 use super::super::job::{DownloadError, DownloadOutcome, Job, JobState, WorkerControl};
-use super::super::progress::{TransferEvent, TransferEventCallback};
+use super::super::progress::{stamp_unsampled_epoch, TransferEvent, TransferEventCallback};
 use super::super::resume::{resume_oracle, ResumeOracle};
 use super::super::transfer::run_transfer;
 use super::persist::persist_live_jobs;
@@ -89,13 +89,29 @@ async fn run_attempts(
         }
 
         let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel::<TransferEvent>();
-        let progress_pump = spawn_progress_pump(inner.clone(), job_id.clone(), progress_rx);
+        let progress_epoch = Arc::new(AtomicU64::new(0));
+        let progress_pump = spawn_progress_pump(
+            inner.clone(),
+            job_id.clone(),
+            progress_rx,
+            progress_epoch.clone(),
+        );
+        let epoch_for_ticks = progress_epoch.clone();
+        let epoch_for_samples = progress_epoch.clone();
         let on_progress: TransferEventCallback = Arc::new(move |event: TransferEvent| {
+            let event = match event {
+                TransferEvent::Tick(mut tick) => {
+                    // Keep an epoch the sender loaded before its byte counter.
+                    // Loading again here is after that read, so a commit that
+                    // already bumped would label the stale count as new.
+                    stamp_unsampled_epoch(&mut tick, &epoch_for_ticks);
+                    TransferEvent::Tick(tick)
+                }
+                other => other,
+            };
             let _ = progress_tx.send(event);
         });
-        let committer = Arc::new(EngineIdentity {
-            inner: inner.clone(),
-        });
+        let committer = Arc::new(EngineIdentity::with_epoch(inner.clone(), progress_epoch));
 
         let (config, conn_budget, occupied_paths) = {
             let guard = inner.lock().await;
@@ -122,6 +138,7 @@ async fn run_attempts(
             &config,
         );
         ctx.occupied_paths = occupied_paths;
+        ctx.progress_epoch = epoch_for_samples;
         let attempt_result = run_transfer(ctx).await;
 
         drop(on_progress);
@@ -175,13 +192,13 @@ async fn run_attempts(
                     {
                         let mut guard = inner.lock().await;
                         if let Some(job) = find_job_mut(&mut guard.jobs, &job_id) {
-                            job.retry_attempts = retry_attempts;
-                            job.state = JobState::Starting;
-                            job.error = Some(format!(
-                                "Retry {retry_attempts}/{max_retry} in {}s: {}",
-                                delay.as_secs().max(1),
-                                error.message
-                            ));
+                            apply_retry_backoff(
+                                job,
+                                retry_attempts,
+                                max_retry,
+                                delay,
+                                &error.message,
+                            );
                             bump_jobs(&mut guard);
                             emit_jobs_locked(&guard);
                         }
@@ -212,6 +229,23 @@ async fn run_attempts(
             }
         }
     }
+}
+
+fn apply_retry_backoff(
+    job: &mut Job,
+    retry_attempts: u32,
+    max_retry: u32,
+    delay: Duration,
+    message: &str,
+) {
+    job.retry_attempts = retry_attempts;
+    job.state = JobState::Starting;
+    job.speed = 0;
+    job.eta_secs = 0;
+    job.error = Some(format!(
+        "Retry {retry_attempts}/{max_retry} in {}s: {message}",
+        delay.as_secs().max(1),
+    ));
 }
 
 fn durable_progress(job: &Job) -> u64 {
@@ -426,6 +460,29 @@ mod tests {
         assert!(!sparse_preallocate_hole(0, 0, 100));
         assert!(sparse_preallocate_hole(0, 100, 100));
         assert!(!sparse_preallocate_hole(1, 100, 100));
+    }
+
+    #[test]
+    fn retry_backoff_clears_speed_and_eta() {
+        use crate::download::job::Job;
+        let mut job = Job::new(
+            "https://example.com/file.bin".into(),
+            "file.bin".into(),
+            std::path::PathBuf::from("file.bin"),
+            std::path::PathBuf::from("file.bin.part"),
+        );
+        job.state = JobState::Downloading;
+        job.speed = 80_000;
+        job.eta_secs = 15;
+        apply_retry_backoff(&mut job, 1, 6, Duration::from_secs(45), "connection reset");
+        assert_eq!(job.state, JobState::Starting);
+        assert_eq!(job.speed, 0);
+        assert_eq!(job.eta_secs, 0);
+        assert_eq!(job.retry_attempts, 1);
+        assert_eq!(
+            job.error.as_deref(),
+            Some("Retry 1/6 in 45s: connection reset")
+        );
     }
 
     #[test]

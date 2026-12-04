@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use super::conn_budget::ConnectionBudget;
 use super::filesystem::FilenameConflictPolicy;
 use super::handoff::{EnqueueOutcome, HandoffAuth};
 use super::job::{Job, JobState};
-use super::progress::{apply_tick, ProgressTick, TransferEvent};
+use super::progress::{apply_tick, suppress_stale_sample, ProgressTick, TransferEvent};
 use crate::settings::Settings;
 
 mod commands;
@@ -316,6 +316,7 @@ fn spawn_progress_pump(
     inner: Arc<Mutex<EngineInner>>,
     job_id: String,
     mut progress_rx: mpsc::UnboundedReceiver<TransferEvent>,
+    progress_epoch: Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut pending: Option<ProgressTick> = None;
@@ -333,7 +334,7 @@ fn spawn_progress_pump(
                     }
                     None => {
                         if let Some(tick) = pending.take() {
-                            apply_tick_event(&inner, &job_id, tick).await;
+                            apply_tick_event(&inner, &job_id, &progress_epoch, tick).await;
                         }
                         break;
                     }
@@ -350,7 +351,7 @@ fn spawn_progress_pump(
                                 }
                                 None => {
                                     if let Some(tick) = pending.take() {
-                                        apply_tick_event(&inner, &job_id, tick).await;
+                                        apply_tick_event(&inner, &job_id, &progress_epoch, tick).await;
                                     }
                                     break;
                                 }
@@ -358,7 +359,7 @@ fn spawn_progress_pump(
                         }
                         _ = sleep_until(deadline) => {
                             if let Some(tick) = pending.take() {
-                                apply_tick_event(&inner, &job_id, tick).await;
+                                apply_tick_event(&inner, &job_id, &progress_epoch, tick).await;
                             }
                             flush_at = None;
                         }
@@ -376,8 +377,14 @@ fn coalesce_push(pending: &mut Option<ProgressTick>, tick: ProgressTick) {
     });
 }
 
-async fn apply_tick_event(inner: &Arc<Mutex<EngineInner>>, id: &str, tick: ProgressTick) {
+async fn apply_tick_event(
+    inner: &Arc<Mutex<EngineInner>>,
+    id: &str,
+    progress_epoch: &AtomicU64,
+    tick: ProgressTick,
+) {
     let mut guard = inner.lock().await;
+    let tick = suppress_stale_sample(tick, progress_epoch.load(Ordering::Acquire));
     if let Some(job) = find_job_mut(&mut guard.jobs, id) {
         if apply_tick(job, tick) {
             emit_jobs_locked(&guard);
@@ -808,7 +815,12 @@ mod tests {
         let inner = test_inner(job, event_tx);
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let pump = spawn_progress_pump(inner.clone(), job_id.clone(), rx);
+        let pump = spawn_progress_pump(
+            inner.clone(),
+            job_id.clone(),
+            rx,
+            Arc::new(AtomicU64::new(0)),
+        );
 
         tx.send(TransferEvent::Tick(ProgressTick::downloading(
             10, 100, 1, 90, 10.0,
@@ -851,7 +863,12 @@ mod tests {
         let inner = test_inner(job, event_tx);
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let pump = spawn_progress_pump(inner.clone(), job_id.clone(), rx);
+        let pump = spawn_progress_pump(
+            inner.clone(),
+            job_id.clone(),
+            rx,
+            Arc::new(AtomicU64::new(0)),
+        );
         tx.send(TransferEvent::Tick(ProgressTick::downloading(
             80, 100, 10, 2, 80.0,
         )))
@@ -887,9 +904,7 @@ mod tests {
         let job_id = job.id.clone();
         let inner = test_inner(job, event_tx);
 
-        let committer = EngineIdentity {
-            inner: inner.clone(),
-        };
+        let committer = EngineIdentity::new(inner.clone());
         let mut worker_job = {
             let guard = inner.lock().await;
             guard.jobs.iter().find(|j| j.id == job_id).unwrap().clone()
@@ -909,7 +924,12 @@ mod tests {
             .unwrap();
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let pump = spawn_progress_pump(inner.clone(), job_id.clone(), rx);
+        let pump = spawn_progress_pump(
+            inner.clone(),
+            job_id.clone(),
+            rx,
+            Arc::new(AtomicU64::new(0)),
+        );
         tx.send(TransferEvent::Tick(ProgressTick {
             segment_written: Some(vec![80]),
             ..Default::default()
@@ -947,9 +967,7 @@ mod tests {
             .requeue_on_cancel
             .insert(job_id.clone(), ());
 
-        let committer = EngineIdentity {
-            inner: inner.clone(),
-        };
+        let committer = EngineIdentity::new(inner.clone());
         committer
             .commit(
                 &mut job,
@@ -996,9 +1014,7 @@ mod tests {
             .pending_partial_deletes
             .insert(job_id.clone(), temp_path);
 
-        let committer = EngineIdentity {
-            inner: inner.clone(),
-        };
+        let committer = EngineIdentity::new(inner.clone());
         committer
             .commit(
                 &mut job,
@@ -1046,9 +1062,7 @@ mod tests {
             .requeue_on_cancel
             .insert(job_id.clone(), ());
 
-        let committer = EngineIdentity {
-            inner: inner.clone(),
-        };
+        let committer = EngineIdentity::new(inner.clone());
         committer
             .commit(
                 &mut job,
@@ -1080,9 +1094,7 @@ mod tests {
         let mut job = sample_job(JobState::Queued);
         job.id = "commit-test".into();
         let inner = test_inner(job.clone(), event_tx);
-        let committer = EngineIdentity {
-            inner: inner.clone(),
-        };
+        let committer = EngineIdentity::new(inner.clone());
         committer
             .commit(
                 &mut job,
@@ -1469,5 +1481,385 @@ mod tests {
             !open_path_non_windows.contains("open::that("),
             "open_path on Linux must not call blocking open::that"
         );
+    }
+
+    async fn read_http_headers(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = match socket.read(&mut byte).await {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if n == 0 {
+                break;
+            }
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") || buf.len() > 64 * 1024 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Local HTTP server. `gap` sleeps between 32 KiB body slices so a transfer
+    /// spans more than one progress interval.
+    async fn spawn_body_server(body: Vec<u8>, gap: Option<Duration>) -> String {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let headers = read_http_headers(&mut socket).await;
+                    let head = headers.starts_with("HEAD ");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if socket.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if head {
+                        return;
+                    }
+                    if let Some(gap) = gap {
+                        for chunk in body.chunks(32 * 1024) {
+                            if socket.write_all(chunk).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(gap).await;
+                        }
+                    } else if socket.write_all(&body).await.is_err() {
+                        return;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/payload.bin")
+    }
+
+    async fn collect_download(url: &str, timeout: Duration) -> (Vec<Job>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rusticdl-progress-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("payload.bin");
+        let mut job = Job::new(
+            url.to_string(),
+            "payload.bin".into(),
+            target.clone(),
+            dir.join("payload.bin.part"),
+        );
+        job.state = JobState::Queued;
+        let job_id = job.id.clone();
+        let config = EngineRuntimeConfig {
+            auto_retry: 0,
+            ..EngineRuntimeConfig::default()
+        };
+        let (handle, mut event_rx) =
+            spawn_engine(vec![job], config, Arc::new(MemoryJobStore::default()));
+        let mut snaps = Vec::new();
+        let finished = tokio::time::timeout(timeout, async {
+            loop {
+                match event_rx.recv().await {
+                    Some(EngineEvent::JobsChanged(jobs)) => {
+                        if let Some(job) = jobs.iter().find(|job| job.id == job_id).cloned() {
+                            let done = matches!(
+                                job.state,
+                                JobState::Completed | JobState::Failed | JobState::Canceled
+                            );
+                            snaps.push(job);
+                            if done {
+                                break;
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await;
+        handle.send(EngineCommand::Shutdown);
+        finished.expect("download timed out");
+        (snaps, target)
+    }
+
+    #[tokio::test]
+    async fn fast_download_keeps_committed_downloaded_bytes() {
+        let body = vec![9u8; 65_536];
+        let url = spawn_body_server(body.clone(), None).await;
+        let (snaps, target) = collect_download(&url, Duration::from_secs(15)).await;
+        let file = std::fs::read(&target).expect("finished file");
+        assert_eq!(file.len(), 65_536);
+        assert_eq!(file, body);
+        let last = snaps.last().expect("job snapshots");
+        assert_eq!(last.state, JobState::Completed);
+        assert_eq!(last.downloaded_bytes, 65_536);
+        assert_eq!(last.total_bytes, 65_536);
+        assert_eq!(last.progress, 100.0);
+        let mut saw_full = false;
+        let mut prev_bytes = 0u64;
+        let mut prev_progress = 0.0f64;
+        for snap in &snaps {
+            assert!(
+                snap.downloaded_bytes >= prev_bytes,
+                "downloaded_bytes went from {prev_bytes} to {} in {:?}",
+                snap.downloaded_bytes,
+                snap.state
+            );
+            assert!(
+                snap.progress >= prev_progress,
+                "progress went from {prev_progress} to {} in {:?}",
+                snap.progress,
+                snap.state
+            );
+            prev_bytes = snap.downloaded_bytes;
+            prev_progress = snap.progress;
+            if snap.downloaded_bytes == 65_536 {
+                saw_full = true;
+            }
+            if saw_full {
+                assert_eq!(
+                    snap.downloaded_bytes, 65_536,
+                    "downloaded_bytes regressed in state {:?}",
+                    snap.state
+                );
+            }
+        }
+        assert!(
+            saw_full,
+            "identity commit must publish downloaded_bytes 65536"
+        );
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn chunk_gap_does_not_reset_speed_to_zero() {
+        let len = 128 * 1024;
+        let body = vec![4u8; len];
+        let url = spawn_body_server(body.clone(), Some(Duration::from_millis(800))).await;
+        let (snaps, target) = collect_download(&url, Duration::from_secs(20)).await;
+        let file = std::fs::read(&target).expect("finished file");
+        assert_eq!(file.len(), len);
+        assert_eq!(file, body);
+        let last = snaps.last().expect("job snapshots");
+        assert_eq!(last.state, JobState::Completed);
+        assert_eq!(last.downloaded_bytes, len as u64);
+        assert_eq!(last.total_bytes, len as u64);
+        assert_eq!(last.progress, 100.0);
+
+        let mut prev_bytes = 0u64;
+        let mut prev_speed = 0u64;
+        let mut saw_live = false;
+        for snap in snaps
+            .iter()
+            .filter(|snap| matches!(snap.state, JobState::Downloading | JobState::Starting))
+        {
+            if saw_live {
+                assert_ne!(
+                    snap.speed, 0,
+                    "speed at downloaded_bytes {}",
+                    snap.downloaded_bytes
+                );
+                if snap.downloaded_bytes == prev_bytes {
+                    assert_eq!(snap.speed, prev_speed);
+                }
+                assert_eq!(
+                    snap.downloaded_bytes.max(prev_bytes),
+                    snap.downloaded_bytes,
+                    "downloaded_bytes moved backward"
+                );
+            }
+            if snap.speed > 0 {
+                saw_live = true;
+                prev_speed = snap.speed;
+            }
+            prev_bytes = snap.downloaded_bytes;
+        }
+        assert!(saw_live, "expected a non-zero speed sample");
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn pump_drops_tick_sampled_before_byte_commit() {
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut job = sample_job(JobState::Downloading);
+        job.id = "stale-bytes".into();
+        job.downloaded_bytes = 1_000;
+        job.total_bytes = 65_536;
+        job.progress = 1.5;
+        job.speed = 109_032;
+        job.eta_secs = 4;
+        let job_id = job.id.clone();
+        let inner = test_inner(job, event_tx);
+        let epoch = Arc::new(AtomicU64::new(0));
+        let committer = EngineIdentity::with_epoch(inner.clone(), epoch.clone());
+        let mut worker_job = {
+            let guard = inner.lock().await;
+            guard.jobs.iter().find(|j| j.id == job_id).unwrap().clone()
+        };
+        committer
+            .commit(
+                &mut worker_job,
+                CommitIdentity {
+                    downloaded_bytes: Some(65_536),
+                    total_bytes: Some(65_536),
+                    progress: Some(100.0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(epoch.load(Ordering::Acquire), 1);
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pump = spawn_progress_pump(inner.clone(), job_id.clone(), rx, epoch);
+        tx.send(TransferEvent::Tick(ProgressTick {
+            observed_epoch: 0,
+            downloaded_bytes: Some(0),
+            total_bytes: Some(65_536),
+            progress: Some(0.0),
+            speed: Some(0),
+            eta_secs: Some(0),
+            state_hint: Some(ProgressHint::Downloading),
+            ..Default::default()
+        }))
+        .unwrap();
+        drop(tx);
+        pump.await.expect("pump join");
+
+        let guard = inner.lock().await;
+        let job = guard.jobs.iter().find(|j| j.id == job_id).unwrap();
+        assert_eq!(job.downloaded_bytes, 65_536);
+        assert_eq!(job.total_bytes, 65_536);
+        assert_eq!(job.progress, 100.0);
+        assert_eq!(job.speed, 109_032);
+        assert_eq!(job.eta_secs, 4);
+        assert_eq!(job.state, JobState::Downloading);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commit_bumps_epoch_only_while_holding_the_job_lock() {
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let job = Job::new(
+            "http://127.0.0.1/payload.bin".into(),
+            "payload.bin".into(),
+            PathBuf::from("payload.bin"),
+            PathBuf::from("payload.bin.part"),
+        );
+        let inner = test_inner(job, event_tx);
+        let epoch = Arc::new(AtomicU64::new(0));
+        let committer = EngineIdentity::with_epoch(inner.clone(), epoch.clone());
+        let guard = inner.lock().await;
+        let mut worker_job = guard.jobs[0].clone();
+        let commit = tokio::spawn(async move {
+            committer
+                .commit(
+                    &mut worker_job,
+                    CommitIdentity {
+                        downloaded_bytes: Some(65_536),
+                        total_bytes: Some(65_536),
+                        progress: Some(100.0),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            epoch.load(Ordering::Acquire),
+            0,
+            "epoch bumped before the job lock"
+        );
+        drop(guard);
+        commit.await.unwrap();
+        assert_eq!(epoch.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tick_cannot_sample_the_epoch_before_the_job_lock() {
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut job = Job::new(
+            "http://127.0.0.1/payload.bin".into(),
+            "payload.bin".into(),
+            PathBuf::from("payload.bin"),
+            PathBuf::from("payload.bin.part"),
+        );
+        job.state = JobState::Downloading;
+        job.downloaded_bytes = 100;
+        job.total_bytes = 65_536;
+        job.progress = 1.0;
+        job.speed = 40_000;
+        job.eta_secs = 9;
+        let job_id = job.id.clone();
+        let inner = test_inner(job, event_tx);
+        let epoch = Arc::new(AtomicU64::new(0));
+        let mut guard = inner.lock().await;
+        let inner_tick = inner.clone();
+        let epoch_tick = epoch.clone();
+        let id_tick = job_id.clone();
+        let apply = tokio::spawn(async move {
+            apply_tick_event(
+                &inner_tick,
+                &id_tick,
+                &epoch_tick,
+                ProgressTick {
+                    observed_epoch: 0,
+                    downloaded_bytes: Some(0),
+                    total_bytes: Some(65_536),
+                    progress: Some(0.0),
+                    speed: Some(0),
+                    eta_secs: Some(0),
+                    state_hint: Some(ProgressHint::Downloading),
+                    ..Default::default()
+                },
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        epoch.fetch_add(1, Ordering::Release);
+        {
+            let job = find_job_mut(&mut guard.jobs, &job_id).unwrap();
+            job.downloaded_bytes = 65_536;
+            job.progress = 100.0;
+        }
+        drop(guard);
+        apply.await.unwrap();
+        let guard = inner.lock().await;
+        let job = guard.jobs.iter().find(|job| job.id == job_id).unwrap();
+        assert_eq!(job.downloaded_bytes, 65_536);
+        assert_eq!(job.progress, 100.0);
+        assert_eq!(job.speed, 40_000);
+        assert_eq!(job.eta_secs, 9);
+    }
+
+    #[tokio::test]
+    async fn worker_stamps_ticks_so_bytes_advance_after_preflight() {
+        let len = 96 * 1024;
+        let body = vec![7u8; len];
+        let url = spawn_body_server(body, Some(Duration::from_millis(450))).await;
+        let (snaps, target) = collect_download(&url, Duration::from_secs(15)).await;
+        let file = std::fs::read(&target).expect("finished file");
+        assert_eq!(file.len(), len);
+        assert!(
+            snaps.iter().any(|snap| {
+                snap.total_bytes == len as u64
+                    && snap.downloaded_bytes > 0
+                    && snap.downloaded_bytes < len as u64
+            }),
+            "a stamped tick must advance downloaded_bytes after the preflight commit, got {:?}",
+            snaps
+                .iter()
+                .map(|snap| (snap.state, snap.downloaded_bytes, snap.total_bytes))
+                .collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
     }
 }
