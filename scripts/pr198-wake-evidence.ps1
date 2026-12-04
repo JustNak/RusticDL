@@ -141,7 +141,8 @@ if ($SelfTest) {
         @{ File = "header-only.csv"; Result = "header-only file"; Body = "# sha=$expect`r`n$header`r`n" },
         @{ File = "maximized-ends-normal.csv"; Result = "maximized ends normal"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,1,-8,-8,1032,728`r`n0,wake,1,0,1,-8,-8,1032,728`r`n100,settled,1,0,0,0,0,10,10`r`n" },
         @{ File = "open-ends-iconic.csv"; Result = "open ends iconic"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,0,0,0,10,10`r`n0,wake,1,0,0,0,0,10,10`r`n100,settled,1,1,0,0,0,10,10`r`n" },
-        @{ File = "maximized-wrong-rect.csv"; Result = "maximized wrong rect"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,1,-8,-8,1032,728`r`n0,wake,1,0,1,-8,-8,1032,728`r`n100,settled,1,0,1,0,0,100,100`r`n" }
+        @{ File = "maximized-wrong-rect.csv"; Result = "maximized wrong rect"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,1,-8,-8,1032,728`r`n0,wake,1,0,1,-8,-8,1032,728`r`n100,settled,1,0,1,0,0,100,100`r`n" },
+        @{ File = "wake-rect-mismatch.csv"; Result = "wake rect mismatch"; Body = "# sha=$expect`r`n$header`r`n-1,baseline,1,0,0,0,0,10,10`r`n0,wake,1,0,0,1,0,10,10`r`n100,settled,1,0,0,0,0,10,10`r`n" }
     )
     $mismatches = 0
     foreach ($case in $cases) {

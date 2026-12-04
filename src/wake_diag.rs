@@ -87,7 +87,10 @@ pub fn record(row: &WakeDiagRow) {
         match open_diag_file() {
             Ok(file) => *guard = Some(file),
             Err(err) => {
-                eprintln!("rusticdl: wake diagnostic log could not be opened: {err}");
+                eprintln!(
+                    "rusticdl: wake diagnostic log could not be opened: {}",
+                    err.kind()
+                );
                 ENABLED.store(false, Ordering::Relaxed);
                 return;
             }
