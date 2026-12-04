@@ -154,6 +154,12 @@ jobs:
         run: |
           set -euo pipefail
           test -s "${RUNNER_TEMP}/stable-release.py"
+          "$PY" -c 'import sys; print(sys.version)'
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$COMMIT" ]; then
+            echo "MANIFEST_FAIL reason=commit_mismatch head=${head} expected=${COMMIT}"
+            exit 1
+          fi
           echo "VERSION_SOURCE rusticdl_version=${RUSTICDL_VERSION} commit=${COMMIT}"
           if [ "$PUBLISH" = "true" ]; then
             echo "PUBLISH_SCHEDULED dry_run=${DRY_RUN} publish=${PUBLISH} release_tag=${RELEASE_TAG} commit=${COMMIT}"
@@ -365,6 +371,11 @@ jobs:
         run: |
           set -euo pipefail
           test -s "${RUNNER_TEMP}/stable-release.py"
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$COMMIT" ]; then
+            echo "MANIFEST_FAIL reason=commit_mismatch head=${head} expected=${COMMIT}"
+            exit 1
+          fi
           echo "VERSION_SOURCE rusticdl_version=${RUSTICDL_VERSION} commit=${COMMIT}"
           if [ "$PUBLISH" = "true" ]; then
             echo "PUBLISH_SCHEDULED dry_run=${DRY_RUN} publish=${PUBLISH} release_tag=${RELEASE_TAG} commit=${COMMIT}"
