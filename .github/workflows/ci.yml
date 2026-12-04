@@ -198,6 +198,8 @@ jobs:
           persist-credentials: false
 
       - name: Resolve known nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 scripts/stable-release.py resolve dispatch \
@@ -207,6 +209,8 @@ jobs:
 
       - name: Resolve latest published nightly
         id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 scripts/stable-release.py resolve latest | tee "$RUNNER_TEMP/latest.txt"
@@ -227,6 +231,8 @@ jobs:
       - name: Resolve nightly release (missing tag)
         id: missing
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set +e
           python3 scripts/stable-release.py resolve dispatch \
@@ -246,6 +252,8 @@ jobs:
       - name: Resolve nightly release (version mismatch)
         id: mismatch
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set +e
           python3 scripts/stable-release.py resolve dispatch \
@@ -265,6 +273,8 @@ jobs:
       - name: Resolve tag push without nightly
         id: no_nightly
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set +e
           python3 scripts/stable-release.py resolve tag \
@@ -284,6 +294,8 @@ jobs:
       - name: Confirm stable tag refuses a different commit
         id: tag_mismatch
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set +e
           python3 scripts/stable-release.py confirm-tag \
