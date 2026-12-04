@@ -455,14 +455,67 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *other.bin
         assert_eq!(hash, SETUP_HASH);
     }
 
-    #[test]
-    fn listed_sha256sums_fetch_error_fails() {
-        let fetch_error = "GitHub returned 502 while downloading SHA256SUMS.";
-        let err = match setup_sha256_from_loaded(Err(fetch_error.to_string()), SETUP_ASSET_NAME) {
-            Ok(got) => panic!("expected {fetch_error}, got success {got}"),
+    /// One HTTP response, same shape as the updater's download fixture.
+    fn spawn_http_status(status: u16, reason: &str, body: &[u8]) -> u16 {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let reason = reason.to_string();
+        let body = body.to_vec();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = [0u8; 2048];
+            let mut got = Vec::new();
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        got.extend_from_slice(&buf[..n]);
+                        if got.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn listed_sha256sums_fetch_error_fails() {
+        let expected = "GitHub returned 502 Bad Gateway while downloading SHA256SUMS.";
+        let port = spawn_http_status(502, "Bad Gateway", b"");
+        let release = GhRelease {
+            tag_name: "v9.9.9".into(),
+            name: None,
+            html_url: format!("http://127.0.0.1:{port}/release"),
+            body: None,
+            assets: vec![GhAsset {
+                name: CHECKSUMS_ASSET_NAME.into(),
+                browser_download_url: format!("http://127.0.0.1:{port}/SHA256SUMS"),
+                size: 0,
+            }],
+            draft: false,
+            prerelease: false,
+        };
+        let client = github_client().expect("client");
+        let err = match fetch_setup_sha256(&client, &release, SETUP_ASSET_NAME).await {
+            Ok(got) => panic!("expected {expected}, got success {got}"),
             Err(err) => err,
         };
-        assert_eq!(err, fetch_error, "expected {fetch_error}, got {err}");
+        assert_eq!(err, expected, "expected {expected}, got {err}");
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     }
 
     #[test]
