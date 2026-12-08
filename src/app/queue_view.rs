@@ -219,6 +219,7 @@ impl DownloadApp {
                             .map(|job| ((*job as *const Job) as usize - base_ptr) / stride)
                             .collect();
                         let item_count = visible_indices.len();
+                        let list_jobs = Arc::clone(&jobs);
                         el.child(
                             uniform_list(
                                 "queue-rows",
@@ -230,7 +231,7 @@ impl DownloadApp {
                                             let Some(&job_ix) = visible_indices.get(ix) else {
                                                 return div().into_any_element();
                                             };
-                                            let Some(job) = this.jobs.get(job_ix) else {
+                                            let Some(job) = list_jobs.get(job_ix) else {
                                                 return div().into_any_element();
                                             };
                                             let is_selected = this.is_selected(job.id.as_str());

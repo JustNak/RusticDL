@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use reqwest::Version;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
 use super::bandwidth::GlobalBandwidthLimiter;
 use super::fetch::{
@@ -19,9 +19,8 @@ use super::segment_io::SegmentFileWriter;
 pub(crate) use super::fetch::stall_error;
 pub use super::fetch::STALL_TIMEOUT;
 
-// 64 KiB balances syscall overhead with minimal per-download heap footprint
-// (the OS page cache already coalesces sequential file writes).
-const WRITE_BUF: usize = 64 * 1024;
+const WRITE_BUF: usize = 1024 * 1024;
+const SEGMENT_WRITE_BUF: usize = 512 * 1024;
 
 #[async_trait]
 pub trait BodySink: Send {
@@ -207,15 +206,20 @@ impl BodySink for CountingSink {
     }
 }
 
-const POSITIONED_SCRATCH_CAP: usize = 64 * 1024;
+type InFlightWrite =
+    tokio::task::JoinHandle<std::io::Result<(Vec<u8>, usize, std::thread::ThreadId)>>;
 
 pub struct PositionedSink {
     writer: Arc<SegmentFileWriter>,
     offset: u64,
+    buf_start: u64,
     end_inclusive: u64,
-    /// Reusable chunk buffer moved into `spawn_blocking` and returned so
-    /// steady-state multi-segment writes do not heap-allocate on every chunk.
-    scratch: Option<Vec<u8>>,
+    dynamic_end: Option<Arc<AtomicU64>>,
+    accepted_cursor: Option<Arc<AtomicU64>>,
+    committed_offset: Option<Arc<AtomicU64>>,
+    buf: Vec<u8>,
+    spare_buf: Option<Vec<u8>>,
+    in_flight: Option<InFlightWrite>,
     #[cfg(test)]
     last_write_off_worker: bool,
 }
@@ -225,16 +229,90 @@ impl PositionedSink {
         Self {
             writer,
             offset,
+            buf_start: offset,
             end_inclusive,
-            scratch: None,
+            dynamic_end: None,
+            accepted_cursor: None,
+            committed_offset: None,
+            buf: Vec::new(),
+            spare_buf: None,
+            in_flight: None,
             #[cfg(test)]
             last_write_off_worker: false,
         }
     }
 
+    pub(crate) fn with_coordination(
+        mut self,
+        dynamic_end: Arc<AtomicU64>,
+        accepted_cursor: Arc<AtomicU64>,
+        committed_offset: Arc<AtomicU64>,
+    ) -> Self {
+        self.dynamic_end = Some(dynamic_end);
+        self.accepted_cursor = Some(accepted_cursor);
+        self.committed_offset = Some(committed_offset);
+        self
+    }
+
     #[cfg(test)]
     pub fn last_write_used_blocking_pool(&self) -> bool {
         self.last_write_off_worker
+    }
+
+    async fn await_in_flight(&mut self) -> Result<(), DownloadError> {
+        let Some(handle) = self.in_flight.take() else {
+            return Ok(());
+        };
+        let worker_thread = std::thread::current().id();
+        let (mut recycled, _n, write_thread) = handle
+            .await
+            .map_err(|error| {
+                download_error(
+                    FailureCategory::Disk,
+                    format!("Segment write task failed: {error}"),
+                    false,
+                )
+            })?
+            .map_err(disk_write_error)?;
+        #[cfg(test)]
+        {
+            self.last_write_off_worker = write_thread != worker_thread;
+        }
+        let _ = (write_thread, worker_thread);
+        recycled.clear();
+        if recycled.capacity() > SEGMENT_WRITE_BUF * 2 {
+            recycled.shrink_to(SEGMENT_WRITE_BUF);
+        }
+        self.spare_buf = Some(recycled);
+        Ok(())
+    }
+
+    async fn submit_buf(&mut self) -> Result<(), DownloadError> {
+        self.await_in_flight().await?;
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let next_buf = self
+            .spare_buf
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(SEGMENT_WRITE_BUF));
+        let mut to_write = std::mem::replace(&mut self.buf, next_buf);
+        let write_offset = self.buf_start;
+        let end_inclusive = self.end_inclusive;
+        let writer = self.writer.clone();
+        let committed = self.committed_offset.clone();
+        let guard = writer.begin_write();
+        let handle = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let n = writer.write_at(write_offset, &to_write, end_inclusive)?;
+            if let Some(ref committed) = committed {
+                committed.fetch_max(write_offset.saturating_add(n as u64), Ordering::Release);
+            }
+            to_write.clear();
+            Ok((to_write, n, std::thread::current().id()))
+        });
+        self.in_flight = Some(handle);
+        Ok(())
     }
 }
 
@@ -244,48 +322,62 @@ impl BodySink for PositionedSink {
         if data.is_empty() {
             return Ok(0);
         }
-        let writer = self.writer.clone();
-        let offset = self.offset;
-        let end_inclusive = self.end_inclusive;
-        let mut owned = self.scratch.take().unwrap_or_default();
-        owned.clear();
-        owned.extend_from_slice(data);
-        let worker_thread = std::thread::current().id();
-        let (result, mut returned_buf, write_thread) = tokio::task::spawn_blocking(move || {
-            let res = writer.write_at(offset, &owned, end_inclusive);
-            (res, owned, std::thread::current().id())
-        })
-        .await
-        .map_err(|error| {
+
+        let effective_end =
+            if let (Some(cursor), Some(dyn_end)) = (&self.accepted_cursor, &self.dynamic_end) {
+                let proposed = self.offset.saturating_add(data.len() as u64);
+                cursor.store(proposed, Ordering::SeqCst);
+                let cap = dyn_end.load(Ordering::SeqCst).min(self.end_inclusive);
+                if self.offset > cap {
+                    cursor.store(self.offset, Ordering::SeqCst);
+                    return Ok(0);
+                }
+                cap
+            } else {
+                self.end_inclusive
+            };
+
+        let end_exclusive = effective_end.checked_add(1).ok_or_else(|| {
             download_error(
                 FailureCategory::Disk,
-                format!("Segment write task failed: {error}"),
+                "Could not write download data: segment end overflow".into(),
                 false,
             )
         })?;
-        if returned_buf.capacity() > POSITIONED_SCRATCH_CAP {
-            returned_buf.clear();
-            returned_buf.shrink_to(POSITIONED_SCRATCH_CAP);
-        }
-        self.scratch = Some(returned_buf);
-        let n = result.map_err(|error| {
-            download_error(
+
+        if self.offset >= end_exclusive {
+            if self.dynamic_end.is_some() {
+                return Ok(0);
+            }
+            return Err(download_error(
                 FailureCategory::Disk,
-                format!("Could not write download data: {error}"),
+                "Could not write download data: write offset past segment end".into(),
                 false,
-            )
-        })?;
-        #[cfg(test)]
-        {
-            self.last_write_off_worker = write_thread != worker_thread;
+            ));
         }
-        let _ = (write_thread, worker_thread);
-        self.offset = self.offset.saturating_add(n as u64);
-        Ok(n)
+
+        let max_len = (end_exclusive - self.offset).min(data.len() as u64) as usize;
+        let slice = &data[..max_len];
+
+        if self.buf.is_empty() {
+            self.buf_start = self.offset;
+            if self.buf.capacity() == 0 {
+                self.buf.reserve(SEGMENT_WRITE_BUF);
+            }
+        }
+        self.buf.extend_from_slice(slice);
+        self.offset = self.offset.saturating_add(max_len as u64);
+
+        if self.buf.len() >= SEGMENT_WRITE_BUF {
+            self.submit_buf().await?;
+        }
+
+        Ok(max_len)
     }
 
     async fn flush(&mut self) -> Result<(), DownloadError> {
-        Ok(())
+        self.submit_buf().await?;
+        self.await_in_flight().await
     }
 
     fn offset(&self) -> u64 {
@@ -293,7 +385,11 @@ impl BodySink for PositionedSink {
     }
 
     fn target_offset(&self) -> Option<u64> {
-        Some(self.end_inclusive.saturating_add(1))
+        let end = match &self.dynamic_end {
+            Some(dyn_end) => dyn_end.load(Ordering::Acquire).min(self.end_inclusive),
+            None => self.end_inclusive,
+        };
+        Some(end.saturating_add(1))
     }
 }
 
@@ -557,14 +653,26 @@ pub async fn stream_body(
     limiter: &GlobalBandwidthLimiter,
     on_chunk: impl FnMut(u64),
 ) -> Result<StreamEnd, DownloadError> {
+    stream_body_interruptible(response, sink, control, None, limiter, on_chunk).await
+}
+
+pub(crate) async fn stream_body_interruptible(
+    response: reqwest::Response,
+    sink: &mut impl BodySink,
+    control: &AtomicU8,
+    recycle: Option<&AtomicBool>,
+    limiter: &GlobalBandwidthLimiter,
+    on_chunk: impl FnMut(u64),
+) -> Result<StreamEnd, DownloadError> {
     // Last gate for every writer (`http` single-stream, lengthless confirm,
     // and multi-segment). Headers are checked before the body is pulled.
     reject_encoded_body(response.headers())?;
     let policy = eos_policy_for_response(&response, sink.target_offset());
-    stream_body_with_stall(
+    stream_body_with_stall_and_recycle(
         response,
         sink,
         control,
+        recycle,
         limiter,
         STALL_TIMEOUT,
         policy,
@@ -604,10 +712,35 @@ fn eos_policy(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn stream_body_with_stall(
     response: reqwest::Response,
     sink: &mut impl BodySink,
     control: &AtomicU8,
+    limiter: &GlobalBandwidthLimiter,
+    stall_timeout: Duration,
+    policy: EosPolicy,
+    on_chunk: impl FnMut(u64),
+) -> Result<StreamEnd, DownloadError> {
+    stream_body_with_stall_and_recycle(
+        response,
+        sink,
+        control,
+        None,
+        limiter,
+        stall_timeout,
+        policy,
+        on_chunk,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_body_with_stall_and_recycle(
+    response: reqwest::Response,
+    sink: &mut impl BodySink,
+    control: &AtomicU8,
+    recycle: Option<&AtomicBool>,
     limiter: &GlobalBandwidthLimiter,
     stall_timeout: Duration,
     policy: EosPolicy,
@@ -622,10 +755,11 @@ pub(crate) async fn stream_body_with_stall(
         )),
     });
     futures_util::pin_mut!(stream);
-    stream_body_loop(
+    stream_body_loop_inner(
         stream,
         sink,
         control,
+        recycle,
         limiter,
         stall_timeout,
         policy,
@@ -634,10 +768,39 @@ pub(crate) async fn stream_body_with_stall(
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn stream_body_loop<S, B>(
+    stream: S,
+    sink: &mut impl BodySink,
+    control: &AtomicU8,
+    limiter: &GlobalBandwidthLimiter,
+    stall_timeout: Duration,
+    policy: EosPolicy,
+    on_chunk: impl FnMut(u64),
+) -> Result<StreamEnd, DownloadError>
+where
+    S: Stream<Item = Result<B, DownloadError>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    stream_body_loop_inner(
+        stream,
+        sink,
+        control,
+        None,
+        limiter,
+        stall_timeout,
+        policy,
+        on_chunk,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_body_loop_inner<S, B>(
     mut stream: S,
     sink: &mut impl BodySink,
     control: &AtomicU8,
+    recycle: Option<&AtomicBool>,
     limiter: &GlobalBandwidthLimiter,
     stall_timeout: Duration,
     policy: EosPolicy,
@@ -648,60 +811,109 @@ where
     B: AsRef<[u8]>,
 {
     let mut last_byte = Instant::now();
+    let mut got_data_since_poll = false;
+    let poll_interval = stall_timeout.min(CONTROL_POLL);
+    let poll_sleep = sleep(poll_interval);
+    tokio::pin!(poll_sleep);
 
     loop {
         if let Some(outcome) = control_outcome(control) {
             sink.flush().await?;
             return Ok(StreamEnd::Control(outcome));
         }
-
-        let idle = last_byte.elapsed();
-        if idle >= stall_timeout {
+        if recycle.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             sink.flush().await?;
-            return Err(stall_error(stall_timeout));
+            return Ok(StreamEnd::Exhausted {
+                downloaded: sink.offset(),
+            });
         }
-        let wait = stall_timeout.saturating_sub(idle).min(CONTROL_POLL);
 
-        match timeout(wait, stream.next()).await {
-            Err(_elapsed) => {
-                on_chunk(0);
+        tokio::select! {
+            biased;
+            item = stream.next() => {
+                match item {
+                    None => break,
+                    Some(Err(error)) => {
+                        sink.flush().await?;
+                        // A reset after the last byte is a finished body, not a failed one.
+                        if target_reached(sink) {
+                            return Ok(StreamEnd::Exhausted {
+                                downloaded: sink.offset(),
+                            });
+                        }
+                        return Err(error);
+                    }
+                    Some(Ok(chunk)) => {
+                        let data = chunk.as_ref();
+                        if data.is_empty() {
+                            if got_data_since_poll {
+                                last_byte = Instant::now();
+                                got_data_since_poll = false;
+                            }
+                            let idle = last_byte.elapsed();
+                            if idle >= stall_timeout {
+                                sink.flush().await?;
+                                return Err(stall_error(stall_timeout));
+                            }
+                            on_chunk(0);
+                            // Empty frames are idle. Sleep the remaining poll slice so a
+                            // ready empty stream cannot starve the stall clock or the runtime.
+                            let wait = stall_timeout.saturating_sub(idle).min(CONTROL_POLL);
+                            sleep(wait).await;
+                            continue;
+                        }
+
+                        let limited = limiter.is_limited();
+                        let acquired = limiter.acquire(data.len(), Some(control)).await;
+                        let n = sink.write_chunk(data).await?;
+                        if limited {
+                            last_byte = Instant::now();
+                            got_data_since_poll = false;
+                            poll_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + poll_interval);
+                        } else {
+                            got_data_since_poll = true;
+                        }
+                        if n > 0 {
+                            on_chunk(n as u64);
+                        }
+
+                        if !acquired {
+                            sink.flush().await?;
+                            let outcome = control_outcome(control).unwrap_or(DownloadOutcome::Paused);
+                            return Ok(StreamEnd::Control(outcome));
+                        }
+
+                        if n == 0 || n < data.len() {
+                            break;
+                        }
+                    }
+                }
             }
-            Ok(None) => break,
-            Ok(Some(Err(error))) => {
-                sink.flush().await?;
-                // A reset after the last byte is a finished body, not a failed one.
-                if target_reached(sink) {
-                    return Ok(StreamEnd::Exhausted {
-                        downloaded: sink.offset(),
-                    });
-                }
-                return Err(error);
-            }
-            Ok(Some(Ok(chunk))) => {
-                let data = chunk.as_ref();
-                if data.is_empty() {
-                    on_chunk(0);
-                    // Empty frames are idle. Sleep the remaining poll slice so a
-                    // ready empty stream cannot starve the stall clock or the runtime.
-                    sleep(wait).await;
-                    continue;
-                }
-
-                let acquired = limiter.acquire(data.len(), Some(control)).await;
-                let n = sink.write_chunk(data).await?;
-                last_byte = Instant::now();
-                if n > 0 {
-                    on_chunk(n as u64);
-                }
-
-                if !acquired {
+            _ = &mut poll_sleep => {
+                if let Some(outcome) = control_outcome(control) {
                     sink.flush().await?;
-                    let outcome = control_outcome(control).unwrap_or(DownloadOutcome::Paused);
                     return Ok(StreamEnd::Control(outcome));
                 }
-
-                if n == 0 || n < data.len() {
-                    break;
+                let now = Instant::now();
+                if got_data_since_poll {
+                    last_byte = now;
+                    got_data_since_poll = false;
+                    poll_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + poll_interval);
+                } else {
+                    let idle = now.duration_since(last_byte);
+                    if idle >= stall_timeout {
+                        sink.flush().await?;
+                        return Err(stall_error(stall_timeout));
+                    }
+                    on_chunk(0);
+                    let wait = stall_timeout.saturating_sub(idle).min(CONTROL_POLL);
+                    poll_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + wait);
                 }
             }
         }
@@ -1311,54 +1523,6 @@ mod tests {
         );
         drop(sink);
         assert_eq!(tokio::fs::read(&path).await.unwrap(), payload);
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn positioned_sink_reuses_and_caps_scratch_buffer() {
-        let dir = std::env::temp_dir().join(format!(
-            "rusticdl-positioned-scratch-{}",
-            uuid::Uuid::new_v4()
-        ));
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let path = dir.join("out.bin.part");
-        let total = (POSITIONED_SCRATCH_CAP * 2 + 1024) as u64;
-        tokio::fs::write(&path, vec![0u8; total as usize])
-            .await
-            .unwrap();
-        let writer = Arc::new(SegmentFileWriter::open(&path).unwrap());
-        let mut sink = PositionedSink::new(writer, 0, total - 1);
-
-        // First write allocates scratch buffer.
-        let n1 = sink.write_chunk(&vec![0xAA; 1024]).await.expect("write 1");
-        assert_eq!(n1, 1024);
-        assert!(sink.last_write_used_blocking_pool());
-        let ptr_after_first = sink.scratch.as_ref().expect("scratch").as_ptr();
-
-        // Second same-size write reuses the same buffer without reallocating.
-        let n2 = sink.write_chunk(&vec![0xBB; 1024]).await.expect("write 2");
-        assert_eq!(n2, 1024);
-        let ptr_after_second = sink.scratch.as_ref().expect("scratch").as_ptr();
-        assert_eq!(
-            ptr_after_first, ptr_after_second,
-            "steady-state writes should reuse the scratch buffer"
-        );
-
-        // Oversized burst write is shrunk back to POSITIONED_SCRATCH_CAP afterward.
-        let big = vec![0xCC; POSITIONED_SCRATCH_CAP + 4096];
-        let n3 = sink.write_chunk(&big).await.expect("write big");
-        assert_eq!(n3, big.len());
-        let cap_after_big = sink.scratch.as_ref().expect("scratch").capacity();
-        assert!(
-            cap_after_big <= POSITIONED_SCRATCH_CAP,
-            "scratch buffer capacity {cap_after_big} should be capped at {POSITIONED_SCRATCH_CAP}"
-        );
-
-        drop(sink);
-        let written = tokio::fs::read(&path).await.unwrap();
-        assert!(written[..1024].iter().all(|&b| b == 0xAA));
-        assert!(written[1024..2048].iter().all(|&b| b == 0xBB));
-        assert!(written[2048..2048 + big.len()].iter().all(|&b| b == 0xCC));
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

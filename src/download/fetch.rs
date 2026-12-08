@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT_ENCODING, IF_RANGE, RANGE, REFERER};
+use reqwest::header::{ACCEPT_ENCODING, IF_RANGE, RANGE, REFERER, RETRY_AFTER};
 use reqwest::{Client, StatusCode, Version};
 use tokio::time::sleep;
 
@@ -109,10 +109,23 @@ pub struct FetchRequest<'a> {
     pub header_timeout: Duration,
 }
 
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
 pub struct FetchOutcome {
     pub response: reqwest::Response,
     pub final_url: String,
     pub status: RangeStatus,
+    pub retry_after: Option<Duration>,
+}
+
+/// Parse a numeric `Retry-After` delta-seconds header, capped to keep retries bounded.
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs: u64 = raw.parse().ok()?;
+    if secs == 0 {
+        return None;
+    }
+    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,16 +201,19 @@ pub async fn fetch_range(req: FetchRequest<'_>) -> Result<FetchOutcome, Download
                 response,
                 final_url: req.url.to_string(),
                 status: RangeStatus::RedirectWhenPinned,
+                retry_after: None,
             });
         }
         (response, req.url.to_string())
     };
 
     let status = classify_range_status(&response, req.range);
+    let retry_after = parse_retry_after(response.headers());
     Ok(FetchOutcome {
         response,
         final_url,
         status,
+        retry_after,
     })
 }
 
@@ -463,6 +479,7 @@ async fn send_with_header_stall(
         }
         let slice = (deadline - now).min(HEADER_CONTROL_POLL);
         tokio::select! {
+            biased;
             result = send.as_mut() => {
                 return result.map_err(HeaderSendError::Reqwest);
             }
@@ -581,7 +598,7 @@ fn classify_range_status(response: &reqwest::Response, range: RangeSpec) -> Rang
     }
 }
 
-fn should_try_http3(error: &reqwest::Error) -> bool {
+pub(crate) fn should_try_http3(error: &reqwest::Error) -> bool {
     should_try_http3_decision(
         error.is_timeout(),
         error.is_connect(),
@@ -1672,5 +1689,26 @@ Content-Length: 1\r\n\
         let control = AtomicU8::new(CONTROL_CONTINUE);
         let outcome = sleep_interruptible(&control, Duration::from_millis(30)).await;
         assert!(outcome.is_none());
+    }
+
+    #[test]
+    fn parse_retry_after_handles_valid_zero_cap_and_non_numeric() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+
+        headers.insert(RETRY_AFTER, "5".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(5)));
+
+        headers.insert(RETRY_AFTER, "9999".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(MAX_RETRY_AFTER));
+
+        headers.insert(RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), None);
+
+        headers.insert(
+            RETRY_AFTER,
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(parse_retry_after(&headers), None);
     }
 }

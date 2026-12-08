@@ -578,8 +578,14 @@ mod tests {
         assert!(matches!(glassy, WindowBackgroundAppearance::Transparent));
     }
 
+    /// Serialize tests that mutate the process-global `grain_cache()`.
+    static GRAIN_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn grain_texture_is_dense_not_stars() {
+        let _guard = GRAIN_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let low = film_grain_image(10);
         let high = film_grain_image(100);
         assert!(low.frame_count() >= 1 && high.frame_count() >= 1);
@@ -618,6 +624,9 @@ mod tests {
 
     #[test]
     fn film_grain_cache_evicts_on_change_and_clear() {
+        let _guard = GRAIN_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _ = clear_film_grain_cache();
         let (first, evicted0) = film_grain_image_with_eviction(20);
         assert!(evicted0.is_none());
