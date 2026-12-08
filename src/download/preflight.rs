@@ -123,7 +123,7 @@ pub async fn run_preflight_planned(
             || (plan.prove_ranges && !below_min && accept_ranges != Some(false));
 
         if need_zero_probe {
-            if let Some((probe_response, probe_url)) = send_with_redirects(
+            if let Some((mut probe_response, probe_url)) = send_with_redirects(
                 client,
                 TransferRequestKind::RangeProbe,
                 job_url,
@@ -134,6 +134,7 @@ pub async fn run_preflight_planned(
             .await
             {
                 resolved = probe_url;
+                let one_byte_206 = closed_slice_matches(&probe_response, 0, 0);
                 apply_zero_range_probe(
                     &probe_response,
                     &mut total_bytes,
@@ -142,6 +143,11 @@ pub async fn run_preflight_planned(
                     &mut last_modified,
                     &mut filename,
                 );
+                if one_byte_206 {
+                    // Drain the 1-byte body so HTTP/1.1 keep-alive returns the warm
+                    // TCP/TLS socket to the pool instead of tearing it down.
+                    let _ = probe_response.chunk().await;
+                }
                 drop(probe_response);
             } else if !head_ok {
                 return None;
@@ -157,7 +163,7 @@ pub async fn run_preflight_planned(
             && total_bytes.is_some_and(|n| n > 1)
             && control_outcome(control).is_none()
         {
-            if let Some((mid_response, mid_url)) = send_with_redirects(
+            if let Some((mut mid_response, mid_url)) = send_with_redirects(
                 client,
                 TransferRequestKind::GetClosed { start: 1, end: 1 },
                 job_url,
@@ -168,7 +174,9 @@ pub async fn run_preflight_planned(
             .await
             {
                 resolved = mid_url;
-                if !closed_slice_matches(&mid_response, 1, 1) {
+                if closed_slice_matches(&mid_response, 1, 1) {
+                    let _ = mid_response.chunk().await;
+                } else {
                     accept_ranges = Some(false);
                 }
                 drop(mid_response);
@@ -328,16 +336,35 @@ async fn send_with_redirects(
     control: &AtomicU8,
 ) -> Option<(reqwest::Response, String)> {
     send_following_redirects(url, control, |current| {
+        let current_owned = current.to_string();
         let request = build_transfer_request(client, kind, job_url, current, handoff_auth)
             .timeout(PREFLIGHT_TIMEOUT);
         async move {
-            request.send().await.map_err(|error| {
-                super::job::download_error(
+            match request.send().await {
+                Ok(resp) => Ok(resp),
+                Err(error)
+                    if super::fetch::should_try_http3(&error)
+                        && current_owned.starts_with("https://") =>
+                {
+                    build_transfer_request(client, kind, job_url, &current_owned, handoff_auth)
+                        .timeout(PREFLIGHT_TIMEOUT)
+                        .version(reqwest::Version::HTTP_3)
+                        .send()
+                        .await
+                        .map_err(|h3_err| {
+                            super::job::download_error(
+                                super::job::FailureCategory::Network,
+                                h3_err.to_string(),
+                                true,
+                            )
+                        })
+                }
+                Err(error) => Err(super::job::download_error(
                     super::job::FailureCategory::Network,
                     error.to_string(),
                     true,
-                )
-            })
+                )),
+            }
         }
     })
     .await
