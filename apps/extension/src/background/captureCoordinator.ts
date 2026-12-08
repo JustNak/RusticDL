@@ -19,17 +19,22 @@ import {
   downloadCreatedAction,
   filenameExtension,
   handoffUrlForCapturedDownload,
+  hasProvenMinBytes,
   isWeakSuggestedFilename,
   knownDownloadBytes,
   lookupRedirectSessionUrl,
   MIN_CAPTURE_BYTES,
   normalizeCaptureUrl,
+  preferredSuggestedFilename,
   rememberDownloadRedirect,
+  shouldCaptureDownloadItem,
   shouldPauseDownloadItem,
+  shouldWaitForDownloadName,
 } from './captureFilter';
 import {
   attachToSession,
   beginHandoff,
+  beginPending,
   CAPTURE_SESSIONS_STORAGE_KEY,
   createCaptureSessionStore,
   decideCreatedAction,
@@ -49,10 +54,16 @@ import {
 } from './captureSession';
 import {
   applyDeterminedFilename,
+  hasDeterminedFilename,
+  lookupDeterminedFilename,
+  lookupDownloadAttrHint,
   lookupFilenameHint,
   lookupOriginAuth,
+  lookupResponseMeta,
+  rememberDownloadAttrHint,
   rememberRequestAuth,
   rememberResponseFilenameHint,
+  rememberResponseMeta,
   resolveSuggestedFilename,
   type ChromiumBeforeSendHeadersDetails,
   type ChromiumDeterminingFilenameItem,
@@ -75,8 +86,10 @@ import {
 import { setHostError, setLastResult } from './state';
 import type { PopupStateResponse } from '../shared/messages';
 
-/** Wait for size (Firefox stubs) and/or a real filename (Chromium CDN tokens). */
+/** Wait for size (chunked / Firefox stubs). */
 const SIZE_WAIT_MS = 1_500;
+/** Fast wait when only waiting for Chromium's onDeterminingFilename. */
+const NAME_WAIT_MS = 500;
 
 export type CapturedDownloadItem = browser.downloads.DownloadItem & {
   finalUrl?: string;
@@ -85,6 +98,8 @@ export type CapturedDownloadItem = browser.downloads.DownloadItem & {
   fileSize?: number;
   bytesReceived?: number;
   hasAttachment?: boolean;
+  httpMethod?: string;
+  statusCode?: number;
 };
 
 type PendingSizeWait = {
@@ -103,6 +118,7 @@ type DownloadChangeDelta = {
   state?: { current?: string };
   totalBytes?: { current?: number };
   fileSize?: { current?: number };
+  bytesReceived?: { current?: number };
 };
 
 type HandoffAttempt = 'accepted' | 'already_claimed' | 'dismissed' | 'rejected';
@@ -114,9 +130,10 @@ type CoordinatorHostHooks = {
 
 const pendingSizeWaits = new Map<number, PendingSizeWait>();
 const pausedForCapture = new Set<number>();
+const erasingDownloads = new Map<number, Promise<void>>();
 
 type QueuedCaptureEvent =
-  | { kind: 'redirect'; from: string; to: string; requestId?: string }
+  | { kind: 'redirect'; from: string; to: string; requestId?: string; method?: string }
   | {
       kind: 'firefox-handoff';
       source: 'before-request' | 'headers-received';
@@ -196,6 +213,7 @@ export function resetCaptureCoordinatorForTests(): void {
   queuedCaptureEvents.length = 0;
   pendingSizeWaits.clear();
   pausedForCapture.clear();
+  erasingDownloads.clear();
 }
 
 export function flushQueuedCaptureEvents(
@@ -206,7 +224,7 @@ export function flushQueuedCaptureEvents(
   for (const event of events) {
     switch (event.kind) {
       case 'redirect':
-        followCaptureRedirect(event.from, event.to, event.requestId);
+        followCaptureRedirect(event.from, event.to, event.requestId, event.method);
         break;
       case 'firefox-handoff':
         // Same as the live webRequest path: claim/restore is sync, the
@@ -235,10 +253,11 @@ export function followCaptureRedirect(
   from: string,
   to: string,
   requestId?: string,
+  method?: string,
 ): void {
-  rememberDownloadRedirect(from, to);
+  rememberDownloadRedirect(from, to, method);
   if (!sessionsReady) {
-    enqueueCaptureEvent({ kind: 'redirect', from, to, requestId });
+    enqueueCaptureEvent({ kind: 'redirect', from, to, requestId, method });
     return;
   }
   const sessionUrl =
@@ -253,6 +272,9 @@ export function followCaptureRedirect(
 
 function withHeaderSize(item: CapturedDownloadItem): CapturedDownloadItem {
   const hint = lookupFilenameHint(item.finalUrl || item.url) ?? lookupFilenameHint(item.url);
+  const meta = lookupResponseMeta(item.finalUrl || item.url) ?? lookupResponseMeta(item.url);
+  const determined = lookupDeterminedFilename(item.id);
+  const attrHint = lookupDownloadAttrHint(item.finalUrl) ?? lookupDownloadAttrHint(item.url);
   const next: CapturedDownloadItem = { ...item };
   if (knownDownloadBytes(item) == null && hint?.totalBytes != null) {
     next.totalBytes = hint.totalBytes;
@@ -260,12 +282,34 @@ function withHeaderSize(item: CapturedDownloadItem): CapturedDownloadItem {
   if (hint?.hasAttachment) {
     next.hasAttachment = true;
   }
+  if (!next.mime && (hint?.mime || meta?.mime)) {
+    next.mime = hint?.mime || meta?.mime;
+  }
+  if (!next.httpMethod && meta?.method) {
+    next.httpMethod = meta.method;
+  }
+  if (next.statusCode == null && meta?.statusCode != null) {
+    next.statusCode = meta.statusCode;
+  }
+  if (isWeakSuggestedFilename(next.filename)) {
+    const better = preferredSuggestedFilename(hint?.filename, determined, attrHint, next.filename);
+    if (better) next.filename = better;
+  }
   return next;
 }
 
 function needsFilenameHint(item: CapturedDownloadItem): boolean {
+  if (hasDeterminedFilename(item.id)) return false;
   const resolved = resolveSuggestedFilename(item);
   return isWeakSuggestedFilename(resolved) || filenameExtension(resolved) == null;
+}
+
+function needsChromiumNameWait(
+  item: CapturedDownloadItem,
+  settings: ExtensionIntegrationSettings,
+): boolean {
+  if (hasDeterminedFilename(item.id)) return false;
+  return shouldWaitForDownloadName(item, settings);
 }
 
 function isCaptureSizeStub(item: CapturedDownloadItem): boolean {
@@ -304,7 +348,19 @@ async function resumeBrowserDownload(id: number): Promise<void> {
   }
 }
 
-async function eraseBrowserDownload(id: number): Promise<void> {
+function eraseBrowserDownload(id: number): Promise<void> {
+  const existing = erasingDownloads.get(id);
+  if (existing) return existing;
+  const task = eraseBrowserDownloadOnce(id).finally(() => {
+    if (erasingDownloads.get(id) === task) {
+      erasingDownloads.delete(id);
+    }
+  });
+  erasingDownloads.set(id, task);
+  return task;
+}
+
+async function eraseBrowserDownloadOnce(id: number): Promise<void> {
   pausedForCapture.delete(id);
   try {
     await browser.downloads.cancel(id);
@@ -320,6 +376,9 @@ async function eraseBrowserDownload(id: number): Promise<void> {
     try {
       const erased = await browser.downloads.erase({ id });
       if (erased.length > 0) return;
+      // Already erased by an earlier call (e.g. pauseIfLikelyCapture): stop immediately.
+      const remaining = await browser.downloads.search({ id });
+      if (remaining.length === 0) return;
     } catch {
       // Firefox sometimes rejects erase until state settles after cancel
     }
@@ -521,7 +580,12 @@ async function handoffBrowserDownload(
   settings: ExtensionIntegrationSettings,
   sessionId?: string,
 ) {
-  const url = handoffUrlForCapturedDownload(item);
+  const originalMethod = lookupResponseMeta(item.url)?.method;
+  const url = handoffUrlForCapturedDownload({
+    url: item.url,
+    finalUrl: item.finalUrl,
+    originalMethod,
+  });
   if (!url) {
     if (sessionId) dropCaptureSession(store, sessionId);
     persistSessions();
@@ -570,14 +634,18 @@ function mergeDownloadDelta(
 ): CapturedDownloadItem {
   const totalBytes = deltaCurrent(delta.totalBytes);
   const fileSize = deltaCurrent(delta.fileSize);
+  const bytesReceived = deltaCurrent(delta.bytesReceived);
   const filename = deltaCurrent(delta.filename);
   const mime = deltaCurrent(delta.mime);
   const url = deltaCurrent(delta.url);
+  const state = deltaCurrent(delta.state);
   const next: CapturedDownloadItem = {
     ...item,
     ...(url ? { url } : {}),
     ...(filename ? { filename } : {}),
     ...(mime ? { mime } : {}),
+    ...(state ? { state: state as CapturedDownloadItem['state'] } : {}),
+    ...(typeof bytesReceived === 'number' && bytesReceived > 0 ? { bytesReceived } : {}),
     ...(typeof fileSize === 'number' && fileSize > 0 ? { fileSize } : {}),
     ...(typeof totalBytes === 'number' && totalBytes > 0 ? { totalBytes } : {}),
   };
@@ -634,11 +702,29 @@ async function finalizePendingCapture(
     return;
   }
 
+  // User or network already canceled the browser download while we waited.
+  if (tracked.state === 'interrupted') {
+    pausedForCapture.delete(item.id);
+    if (sessionId) dropCaptureSession(store, sessionId);
+    persistSessions();
+    return;
+  }
+
+  const resolvedFilename = resolveSuggestedFilename(tracked);
+  const candidateForCheck: CapturedDownloadItem = {
+    ...tracked,
+    ...(resolvedFilename ? { filename: resolvedFilename } : {}),
+    // For chunked transfers that reached the wait deadline without Content-Length,
+    // allow capture if size was not proven to be a tiny stub.
+    ...(knownDownloadBytes(tracked) == null ? { totalBytes: MIN_CAPTURE_BYTES } : {}),
+  };
+
   if (
     !settings.enabled
     || settings.downloadHandoffMode === 'off'
     || isCaptureSizeStub(tracked)
-    || ignoredResolvedExtension(resolveSuggestedFilename(tracked), settings)
+    || ignoredResolvedExtension(resolvedFilename, settings)
+    || !shouldCaptureDownloadItem(candidateForCheck, settings)
   ) {
     if (sessionId) dropCaptureSession(store, sessionId);
     persistSessions();
@@ -654,7 +740,9 @@ function stillWaitingForCaptureSignals(
   item: CapturedDownloadItem,
   pending: PendingSizeWait,
 ): boolean {
-  if (pending.waitingForSize && knownDownloadBytes(item) == null) return true;
+  if (pending.waitingForSize && knownDownloadBytes(item) == null && !hasProvenMinBytes(item)) {
+    return true;
+  }
   return pending.waitingForName && needsFilenameHint(item);
 }
 
@@ -670,7 +758,11 @@ export function pauseIfLikelyCapture(
   if (!sessionsReady) {
     // Pause on the waking onCreated turn; do not touch the session store
     // until hydrate finishes (peek/follow would write into an empty store).
-    if (shouldPauseDownloadItem(tracked, heuristicCaptureSettings(settings))) {
+    const heuristic = heuristicCaptureSettings(settings);
+    if (
+      shouldPauseDownloadItem(tracked, heuristic)
+      || needsChromiumNameWait(tracked, heuristic)
+    ) {
       requestPause(item.id);
     }
     return;
@@ -680,13 +772,17 @@ export function pauseIfLikelyCapture(
   persistSessions();
   switch (decision) {
     case 'skip-restore':
+      return;
     case 'ignore':
+      if (needsChromiumNameWait(tracked, settings)) {
+        requestPause(item.id);
+      }
       return;
     case 'erase-ghost':
       void eraseBrowserDownload(item.id);
       return;
     case 'handoff':
-      if (!needsFilenameHint(tracked)) {
+      if (!needsFilenameHint(tracked) && !needsChromiumNameWait(tracked, settings)) {
         void eraseBrowserDownload(item.id);
         return;
       }
@@ -709,7 +805,25 @@ export async function onDownloadCreated(
   if (!sessionsReady) return;
   const tracked = withHeaderSize(item);
   const extra = familyProbe(tracked);
-  const decision = decideCreatedAction(store, tracked, settings, extra);
+  const waitForName = needsChromiumNameWait(tracked, settings);
+  let decision = decideCreatedAction(store, tracked, settings, extra);
+
+  if (waitForName && (decision === 'ignore' || decision === 'handoff')) {
+    if (decision === 'ignore') {
+      const claim = beginPending(store, extra);
+      decision = claim.ok
+        ? 'wait'
+        : claim.session.phase === 'restoring'
+          ? 'skip-restore'
+          : 'erase-ghost';
+    } else {
+      const session = followCaptureFamily(store, extra);
+      if (session && session.phase === 'handoff') {
+        session.phase = 'pending';
+        decision = 'wait';
+      }
+    }
+  }
   persistSessions();
 
   switch (decision) {
@@ -730,6 +844,12 @@ export async function onDownloadCreated(
     case 'wait': {
       const session = followCaptureFamily(store, extra);
       requestPause(tracked.id);
+      const waitingForSize =
+        knownDownloadBytes(tracked) == null
+        && !hasProvenMinBytes(tracked)
+        && (downloadCreatedAction(tracked, settings) === 'wait' || waitForName);
+      const waitingForName = waitForName || needsFilenameHint(tracked);
+      const delayMs = waitingForSize ? SIZE_WAIT_MS : NAME_WAIT_MS;
       const timer = setTimeout(() => {
         const pending = pendingSizeWaits.get(tracked.id);
         if (!pending) return;
@@ -737,13 +857,13 @@ export async function onDownloadCreated(
         void latestDownloadSnapshot(pending.item).then((latest) =>
           finalizePendingCapture(latest, settings, pending.sessionId),
         );
-      }, SIZE_WAIT_MS);
+      }, delayMs);
       pendingSizeWaits.set(tracked.id, {
         item: tracked,
         sessionId: session?.id ?? '',
         timer,
-        waitingForSize: downloadCreatedAction(tracked, settings) === 'wait',
-        waitingForName: needsFilenameHint(tracked),
+        waitingForSize,
+        waitingForName,
       });
       return;
     }
@@ -764,6 +884,17 @@ export function onDownloadChanged(
 
   const merged = mergeDownloadDelta(pending.item, delta);
   pending.item = merged;
+  const state = deltaCurrent(delta.state);
+
+  // User canceled on the browser shelf (or network aborted) while we waited.
+  if (state === 'interrupted') {
+    clearPendingSizeWait(delta.id);
+    pausedForCapture.delete(delta.id);
+    if (pending.sessionId) dropCaptureSession(store, pending.sessionId);
+    persistSessions();
+    return;
+  }
+
   const existing = followCaptureFamily(store, familyProbe(merged));
   persistSessions();
   if (existing && existing.phase !== 'pending' && existing.phase !== 'handoff') {
@@ -777,14 +908,14 @@ export function onDownloadChanged(
   }
 
   const known = knownDownloadBytes(merged);
-  const state = deltaCurrent(delta.state);
-  if (known == null && state !== 'complete') return;
+  const provenMin = hasProvenMinBytes(merged);
+  if (known == null && !provenMin && state !== 'complete') return;
   if (state !== 'complete' && stillWaitingForCaptureSignals(merged, pending)) {
     return;
   }
 
   clearPendingSizeWait(delta.id);
-  if (known == null && state === 'complete') {
+  if (known == null && !provenMin && state === 'complete') {
     void latestDownloadSnapshot(merged).then((latest) =>
       finalizePendingCapture(latest, settings, pending.sessionId),
     );
@@ -816,6 +947,15 @@ export function onChromiumHeadersReceived(
   flushPendingFilenameHint(details.url, settings);
 }
 
+export function onDownloadAttrHint(
+  url: string,
+  filename: string,
+  settings: ExtensionIntegrationSettings | null,
+): void {
+  if (!rememberDownloadAttrHint(url, filename)) return;
+  flushPendingFilenameHint(url, settings);
+}
+
 export function onChromiumBeforeSendHeaders(details: ChromiumBeforeSendHeadersDetails): void {
   rememberRequestAuth(details);
 }
@@ -826,17 +966,40 @@ export function onChromiumDeterminingFilename(
   settings: ExtensionIntegrationSettings | null,
 ): void {
   const name = applyDeterminedFilename(item, suggest);
+  if (!settings || !sessionsReady) return;
+  onChromiumDeterminingFilenameReady(item, settings, name);
+}
+
+export function onChromiumDeterminingFilenameReady(
+  item: ChromiumDeterminingFilenameItem,
+  settings: ExtensionIntegrationSettings,
+  resolvedName?: string,
+): void {
+  if (!sessionsReady) return;
+  const name = resolvedName ?? resolveSuggestedFilename(item);
   const pending = pendingSizeWaits.get(item.id);
-  if (!pending || !settings) return;
-  pending.item = {
-    ...pending.item,
+  if (pending) {
+    pending.item = {
+      ...pending.item,
+      ...(name ? { filename: name } : {}),
+    };
+    // Chrome has finished determining the filename (even extension-less names like `get`).
+    pending.waitingForName = false;
+    followCaptureFamily(store, familyProbe(pending.item));
+    persistSessions();
+    if (stillWaitingForCaptureSignals(pending.item, pending)) return;
+    clearPendingSizeWait(item.id);
+    void finalizePendingCapture(pending.item, settings, pending.sessionId);
+    return;
+  }
+
+  // Fallback for downloads onCreated ignored solely because filename was empty
+  // (e.g. `<a download="clip.mp4">` with video/mp4 when user added `mp4` to captured extensions).
+  const candidateItem = {
+    ...(item as CapturedDownloadItem),
     ...(name ? { filename: name } : {}),
   };
-  followCaptureFamily(store, familyProbe(pending.item));
-  persistSessions();
-  if (stillWaitingForCaptureSignals(pending.item, pending)) return;
-  clearPendingSizeWait(item.id);
-  void finalizePendingCapture(pending.item, settings, pending.sessionId);
+  void onDownloadCreated(candidateItem, settings);
 }
 
 async function restoreIfHandoffRejected(
@@ -1058,6 +1221,15 @@ export function handleFirefoxHeadersReceivedSync(
   settings: ExtensionIntegrationSettings | null,
 ): { cancel?: boolean } {
   try {
+    const contentTypeHeader = details.responseHeaders?.find(
+      (header) => header.name.toLowerCase() === 'content-type',
+    )?.value;
+    rememberResponseMeta(details.url, {
+      method: details.method,
+      statusCode: details.statusCode,
+      mime: contentTypeHeader?.split(';')[0].trim().toLowerCase(),
+      type: details.type,
+    });
     if (!sessionsReady) {
       const candidate = firefoxWebRequestDownloadCandidate(
         details,

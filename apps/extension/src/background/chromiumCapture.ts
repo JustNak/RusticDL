@@ -7,6 +7,7 @@
  * can send the real name the way Firefox webRequest already does.
  */
 import {
+  downloadBasename,
   filenameFromContentDisposition,
   httpOrigin,
   mimeLooksLikeDownload,
@@ -16,16 +17,35 @@ import {
 import browser from './browser';
 
 const HINT_TTL_MS = 15_000;
+const MAX_CACHE_ENTRIES = 500;
+
+/**
+ * Resource types that can become a browser download. Excludes XHR/fetch/media/
+ * image/script/CSS so background page fetches (e.g. fetch() with attachment)
+ * never pollute download metadata or method tracking.
+ */
+export const DOWNLOAD_REQUEST_TYPES = ['main_frame', 'sub_frame', 'other', 'object'] as const;
 
 export type FilenameHint = {
   filename?: string;
   totalBytes?: number;
   hasAttachment?: boolean;
+  mime?: string;
+  ts: number;
+};
+
+export type ResponseMeta = {
+  method?: string;
+  statusCode?: number;
+  mime?: string;
   ts: number;
 };
 
 export type ChromiumHeadersReceivedDetails = {
   url: string;
+  method?: string;
+  statusCode?: number;
+  type?: string;
   responseHeaders?: Array<{ name: string; value?: string }>;
 };
 
@@ -58,7 +78,9 @@ export type ChromiumDeterminingFilenameItem = {
 type SuggestFn = (suggestion?: { filename?: string }) => void;
 
 const filenameHints = new Map<string, FilenameHint>();
+const responseMetaByUrl = new Map<string, ResponseMeta>();
 const determinedFilenames = new Map<number, { filename: string; ts: number }>();
+const downloadAttrHints = new Map<string, { filename: string; ts: number }>();
 const REQUEST_AUTH_NAMES = new Set(['cookie', 'authorization']);
 type StoredRequestAuth = CapturedOriginAuth & {
   ts: number;
@@ -86,6 +108,10 @@ export function setTabIncognitoResolverForTests(resolver: TabIncognitoResolver):
 export function resetRequestAuthForTests(): void {
   requestAuthByUrl.clear();
   requestAuthByOrigin.clear();
+  responseMetaByUrl.clear();
+  filenameHints.clear();
+  determinedFilenames.clear();
+  downloadAttrHints.clear();
 }
 
 function headerValue(
@@ -103,19 +129,95 @@ function contentLength(headers: ChromiumHeadersReceivedDetails['responseHeaders'
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
 }
 
+function pruneMap<K, V extends { ts: number }>(map: Map<K, V>, now: number): void {
+  for (const [key, entry] of map) {
+    if (now - entry.ts > HINT_TTL_MS) map.delete(key);
+  }
+  while (map.size > MAX_CACHE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 function pruneFilenameHints(now = Date.now()): void {
-  for (const [key, hint] of filenameHints) {
-    if (now - hint.ts > HINT_TTL_MS) filenameHints.delete(key);
+  pruneMap(filenameHints, now);
+  pruneMap(responseMetaByUrl, now);
+  pruneMap(determinedFilenames, now);
+  pruneMap(downloadAttrHints, now);
+  pruneMap(requestAuthByUrl, now);
+  pruneMap(requestAuthByOrigin, now);
+}
+
+/**
+ * Remember the filename from a same-origin `<a download="...">` click.
+ * Sanitized to basename; lower priority than Content-Disposition or Chrome's
+ * onDeterminingFilename, higher than a URL path or UUID temp name.
+ */
+export function rememberDownloadAttrHint(url: string, filename: string): string | undefined {
+  if (!url.startsWith('http://') && !url.startsWith('https://')) return undefined;
+  const clean = downloadBasename(filename.replace(/[\r\n\0]/g, '').trim());
+  if (!clean) return undefined;
+  const ts = Date.now();
+  pruneFilenameHints(ts);
+  downloadAttrHints.set(normalizeCaptureUrl(url), { filename: clean, ts });
+  return clean;
+}
+
+export function lookupDownloadAttrHint(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  pruneFilenameHints();
+  return downloadAttrHints.get(normalizeCaptureUrl(url))?.filename;
+}
+
+/** Last non-empty decoded pathname segment (e.g. `/C3/file.zip` → `file.zip`, `/get?id=5` → `get`). */
+export function urlPathnameBasename(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    const raw = parsed.pathname.split('/').filter(Boolean).pop();
+    if (!raw) return undefined;
+    try {
+      return downloadBasename(decodeURIComponent(raw));
+    } catch {
+      return downloadBasename(raw);
+    }
+  } catch {
+    return undefined;
   }
-  for (const [id, entry] of determinedFilenames) {
-    if (now - entry.ts > HINT_TTL_MS) determinedFilenames.delete(id);
-  }
-  for (const [key, entry] of requestAuthByUrl) {
-    if (now - entry.ts > HINT_TTL_MS) requestAuthByUrl.delete(key);
-  }
-  for (const [key, entry] of requestAuthByOrigin) {
-    if (now - entry.ts > HINT_TTL_MS) requestAuthByOrigin.delete(key);
-  }
+}
+
+function isDownloadRequestType(type: string | undefined): boolean {
+  if (!type) return true;
+  return (DOWNLOAD_REQUEST_TYPES as readonly string[]).includes(type.toLowerCase());
+}
+
+/**
+ * Record the HTTP method / status / MIME observed on webRequest so
+ * downloads.onCreated (Chromium primary + Firefox fallback) never captures
+ * non-GET responses (e.g. form POST downloads) or HTTP error pages.
+ */
+export function rememberResponseMeta(
+  url: string,
+  meta: { method?: string; statusCode?: number; mime?: string; type?: string },
+): void {
+  if (!url.startsWith('http://') && !url.startsWith('https://')) return;
+  if (!isDownloadRequestType(meta.type)) return;
+  const ts = Date.now();
+  pruneFilenameHints(ts);
+  responseMetaByUrl.set(normalizeCaptureUrl(url), {
+    method: meta.method ? meta.method.toUpperCase() : undefined,
+    statusCode: meta.statusCode,
+    mime: meta.mime || undefined,
+    ts,
+  });
+}
+
+export function lookupResponseMeta(url: string | undefined): ResponseMeta | undefined {
+  if (!url) return undefined;
+  pruneFilenameHints();
+  return responseMetaByUrl.get(normalizeCaptureUrl(url));
 }
 
 /**
@@ -191,22 +293,37 @@ export function rememberResponseFilenameHint(
   if (!url.startsWith('http://') && !url.startsWith('https://')) {
     return undefined;
   }
+  if (!isDownloadRequestType(details.type)) {
+    return undefined;
+  }
   const disposition = headerValue(details.responseHeaders, 'content-disposition') ?? '';
   const filename = filenameFromContentDisposition(disposition);
   const mime = (headerValue(details.responseHeaders, 'content-type') ?? '')
     .toLowerCase()
     .split(';')[0]
     .trim();
+  rememberResponseMeta(url, {
+    method: details.method,
+    statusCode: details.statusCode,
+    mime,
+    type: details.type,
+  });
+  if (details.method && details.method.toUpperCase() !== 'GET') {
+    return undefined;
+  }
+  if (details.statusCode != null && details.statusCode !== 200 && details.statusCode !== 206) {
+    return undefined;
+  }
   const totalBytes = contentLength(details.responseHeaders);
   const hasAttachment = /\battachment\b/i.test(disposition);
   const downloadLike =
     Boolean(filename)
     || hasAttachment
     || mimeLooksLikeDownload(mime);
-  if (!downloadLike || (!filename && totalBytes == null)) {
+  if (!downloadLike || (!filename && totalBytes == null && !hasAttachment)) {
     return undefined;
   }
-  const hint: FilenameHint = { filename, totalBytes, hasAttachment, ts: Date.now() };
+  const hint: FilenameHint = { filename, totalBytes, hasAttachment, mime: mime || undefined, ts: Date.now() };
   pruneFilenameHints(hint.ts);
   filenameHints.set(normalizeCaptureUrl(url), hint);
   return hint;
@@ -231,6 +348,10 @@ export function lookupDeterminedFilename(id: number | undefined): string | undef
   return determinedFilenames.get(id)?.filename;
 }
 
+export function hasDeterminedFilename(id: number | undefined): boolean {
+  return lookupDeterminedFilename(id) !== undefined;
+}
+
 function hintNamesForDownload(item: {
   id?: number;
   url?: string;
@@ -240,6 +361,8 @@ function hintNamesForDownload(item: {
     lookupFilenameHint(item.finalUrl)?.filename,
     lookupFilenameHint(item.url)?.filename,
     lookupDeterminedFilename(item.id),
+    lookupDownloadAttrHint(item.finalUrl),
+    lookupDownloadAttrHint(item.url),
   ];
 }
 
@@ -249,14 +372,19 @@ export function resolveSuggestedFilename(item: {
   finalUrl?: string;
   filename?: string;
 }): string | undefined {
-  return preferredSuggestedFilename(...hintNamesForDownload(item), item.filename);
+  return preferredSuggestedFilename(
+    ...hintNamesForDownload(item),
+    item.filename,
+    urlPathnameBasename(item.finalUrl),
+    urlPathnameBasename(item.url),
+  );
 }
 
 type ChromiumWebRequestApi = {
   onHeadersReceived?: {
     addListener(
       listener: (details: ChromiumHeadersReceivedDetails) => void,
-      filter: { urls: string[] },
+      filter: { urls: string[]; types?: string[] },
       extraInfoSpec: string[],
     ): void;
   };
@@ -269,8 +397,8 @@ type ChromiumWebRequestApi = {
   };
   onBeforeRedirect?: {
     addListener(
-      listener: (details: { url: string; redirectUrl?: string }) => void,
-      filter: { urls: string[] },
+      listener: (details: { url: string; redirectUrl?: string; method?: string; type?: string }) => void,
+      filter: { urls: string[]; types?: string[] },
     ): void;
   };
 };

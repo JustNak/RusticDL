@@ -27,6 +27,15 @@ const chromiumIdentity = JSON.parse(
 );
 export const CHROMIUM_EXTENSION_ID = chromiumIdentity.id;
 
+const contentScripts = [
+  {
+    matches: ['http://*/*', 'https://*/*'],
+    js: ['download-attr-hint.js'],
+    run_at: 'document_start',
+    all_frames: true,
+  },
+];
+
 const targets = [
   {
     name: 'chromium',
@@ -52,6 +61,7 @@ const targets = [
         service_worker: 'background.js',
         type: 'module',
       },
+      content_scripts: contentScripts,
       action: {
         default_title: 'RusticDL',
         default_popup: 'popup.html',
@@ -95,6 +105,7 @@ const targets = [
         // would otherwise suspend the event page mid-handoff.
         persistent: true,
       },
+      content_scripts: contentScripts,
       browser_action: {
         default_title: 'RusticDL',
         default_popup: 'popup.html',
@@ -137,6 +148,20 @@ for (const target of targets) {
     bundle: true,
     outdir: outDir,
     format: target.format,
+    platform: 'browser',
+    target: target.name === 'firefox' ? ['firefox140'] : ['chrome110'],
+    sourcemap: true,
+    logLevel: 'info',
+  });
+
+  // Content scripts are always classic IIFE scripts in both MV3 and MV2.
+  await build({
+    entryPoints: {
+      'download-attr-hint': path.join(appRoot, 'src/content/downloadAttrHint.ts'),
+    },
+    bundle: true,
+    outdir: outDir,
+    format: 'iife',
     platform: 'browser',
     target: target.name === 'firefox' ? ['firefox140'] : ['chrome110'],
     sourcemap: true,

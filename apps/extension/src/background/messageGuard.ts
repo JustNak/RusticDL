@@ -1,4 +1,11 @@
 import type { PopupRequest } from '../shared/messages';
+import { httpOrigin } from './captureFilter';
+
+export type DownloadAttrHintMessage = {
+  type: 'download_attr_hint';
+  url: string;
+  filename: string;
+};
 
 const POPUP_REQUEST_TYPES: ReadonlySet<string> = new Set<PopupRequest['type']>([
   'popup_ping',
@@ -11,9 +18,8 @@ const POPUP_REQUEST_TYPES: ReadonlySet<string> = new Set<PopupRequest['type']>([
 
 /**
  * Only this extension's own pages (popup / options) may drive the
- * background. There are no content scripts, so anything else — another
- * extension, or a page if `externally_connectable` is ever added — is
- * dropped before it can change capture settings or open the app.
+ * background popup API. Content scripts may only send read-only same-origin
+ * `<a download>` filename hints (never settings, open_app, or enqueue).
  */
 export function isTrustedPopupSender(
   sender: { id?: string; url?: string; tab?: unknown } | undefined,
@@ -34,4 +40,29 @@ export function isPopupRequest(message: unknown): message is PopupRequest {
     return Boolean(settings && typeof settings === 'object');
   }
   return true;
+}
+
+export function isDownloadAttrHintMessage(message: unknown): message is DownloadAttrHintMessage {
+  if (!message || typeof message !== 'object') return false;
+  const raw = message as Partial<DownloadAttrHintMessage>;
+  if (raw.type !== 'download_attr_hint') return false;
+  if (typeof raw.url !== 'string' || typeof raw.filename !== 'string') return false;
+  const filename = raw.filename.trim();
+  return filename.length > 0 && filename.length <= 255 && Boolean(httpOrigin(raw.url));
+}
+
+/**
+ * Validate a content-script `<a download>` filename hint. Requires our own
+ * extension id, a real tab sender, and a same-origin URL (matching the HTML
+ * `<a download>` spec so one site cannot spoof filenames for another origin).
+ */
+export function isTrustedDownloadAttrHintSender(
+  sender: { id?: string; url?: string; tab?: unknown } | undefined,
+  extensionId: string,
+  targetUrl: string,
+): boolean {
+  if (!sender || sender.id !== extensionId || !sender.tab) return false;
+  const senderOrigin = httpOrigin(sender.url);
+  const targetOrigin = httpOrigin(targetUrl);
+  return Boolean(senderOrigin && targetOrigin && senderOrigin === targetOrigin);
 }
