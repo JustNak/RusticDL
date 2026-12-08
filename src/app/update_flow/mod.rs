@@ -314,17 +314,27 @@ pub(crate) fn spawn_update_check(
     };
 
     let (tx, rx) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
-        }
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("Could not start update runtime: {e}"))
-            .and_then(|rt| rt.block_on(check_for_update(channel)));
-        let _ = tx.send_blocking(result);
-    });
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let result = check_for_update(channel).await;
+            let _ = tx.send(result).await;
+        });
+    } else {
+        std::thread::spawn(move || {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("Could not start update runtime: {e}"))
+                .and_then(|rt| rt.block_on(check_for_update(channel)));
+            let _ = tx.send_blocking(result);
+        });
+    }
 
     cx.spawn(async move |this, cx| {
         let result = rx

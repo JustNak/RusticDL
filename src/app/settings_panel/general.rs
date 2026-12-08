@@ -23,9 +23,13 @@ impl DownloadApp {
         let update_busy = self.update_busy;
         let update_label = self.update_action_label();
         let organize = self.settings.organize_by_file_type;
-        let preview_root = PathBuf::from(self.dir_input.read(cx).value().to_string());
+        let form = self
+            .settings_form
+            .as_ref()
+            .expect("settings form initialized");
+        let preview_root = PathBuf::from(form.dir_input.read(cx).value().to_string());
         let audio_idx = FileTypeKind::Audio.index();
-        let audio_folder = self.category_folder_inputs[audio_idx].read(cx).value();
+        let audio_folder = form.category_folder_inputs[audio_idx].read(cx).value();
         let audio_folder = if audio_folder.trim().is_empty() {
             FileTypeKind::Audio.default_folder_name().to_string()
         } else {
@@ -49,19 +53,21 @@ impl DownloadApp {
                             .child(
                                 h_flex()
                                     .gap_2()
-                                    .child(Input::new(&self.dir_input).w_full().flex_1())
+                                    .child(Input::new(&form.dir_input).w_full().flex_1())
                                     .child(
                                         Button::new("browse-settings-dir")
                                             .label("Browse...")
                                             .icon(IconName::FolderOpen)
                                             .outline()
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                browse_directory(
-                                                    this.dir_input.clone(),
-                                                    cx.entity().clone(),
-                                                    window,
-                                                    cx,
-                                                );
+                                                if let Some(form) = this.settings_form.as_ref() {
+                                                    browse_directory(
+                                                        form.dir_input.clone(),
+                                                        cx.entity().clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
                                             })),
                                     ),
                             ),
@@ -88,10 +94,10 @@ impl DownloadApp {
                 FileTypeKind::ALL.into_iter().map(|kind| {
                     let i = kind.index();
                     let enabled = self.settings.category_folders.get(kind).enabled;
-                    let current = self.category_folder_inputs[i].read(cx).value().to_string();
+                    let current = form.category_folder_inputs[i].read(cx).value().to_string();
                     TypeFolderStrip::new(
                         kind,
-                        &self.category_folder_inputs[i],
+                        &form.category_folder_inputs[i],
                         &current,
                         enabled,
                         organize,

@@ -6,7 +6,7 @@ mod system;
 
 use gpui::{
     div, px, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled,
+    StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -17,7 +17,12 @@ use super::settings_category::SettingsCategory;
 use super::DownloadApp;
 
 impl DownloadApp {
-    pub(super) fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.ensure_settings_form(window, cx);
         let theme = cx.theme().clone();
         let settings_pad = self.settings.ui_density.settings_pad();
         let category = self.settings_category;

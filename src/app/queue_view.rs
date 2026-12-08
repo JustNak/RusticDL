@@ -209,17 +209,28 @@ impl DownloadApp {
                         el.child(self.render_filter_empty(has_query, cx))
                     })
                     .when(!filtered.is_empty(), |el| {
-                        let item_count = filtered.len();
+                        // Reuse the already filtered+sorted order inside `uniform_list`
+                        // instead of re-filtering and re-sorting `self.jobs` a second
+                        // time on every frame.
+                        let base_ptr = jobs.as_ptr() as usize;
+                        let stride = std::mem::size_of::<Job>();
+                        let visible_indices: Vec<usize> = filtered
+                            .iter()
+                            .map(|job| ((*job as *const Job) as usize - base_ptr) / stride)
+                            .collect();
+                        let item_count = visible_indices.len();
                         el.child(
                             uniform_list(
                                 "queue-rows",
                                 item_count,
                                 cx.processor(move |this, range: Range<usize>, _window, cx| {
-                                    let jobs = Arc::clone(&this.jobs);
-                                    let visible = this.visible_jobs_in(&jobs, cx);
+                                    let row_theme = cx.theme().clone();
                                     range
                                         .map(|ix| {
-                                            let Some(job) = visible.get(ix) else {
+                                            let Some(&job_ix) = visible_indices.get(ix) else {
+                                                return div().into_any_element();
+                                            };
+                                            let Some(job) = this.jobs.get(job_ix) else {
                                                 return div().into_any_element();
                                             };
                                             let is_selected = this.is_selected(job.id.as_str());
@@ -230,6 +241,7 @@ impl DownloadApp {
                                                 main_w,
                                                 density,
                                                 progress_style,
+                                                &row_theme,
                                                 cx,
                                             )
                                             .into_any_element()

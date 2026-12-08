@@ -47,6 +47,10 @@ impl DownloadApp {
             AppTheme::Light | AppTheme::Dark => None,
         };
         let app = cx.entity();
+        let form = self
+            .settings_form
+            .as_ref()
+            .expect("settings form initialized");
 
         settings_bays()
             .child(
@@ -176,19 +180,19 @@ impl DownloadApp {
                                         .child(accent_hsl_slider_row(
                                             "Hue",
                                             format!("{:.0}°", accent_hue),
-                                            Slider::new(&self.hue_slider).horizontal().w_full(),
+                                            Slider::new(&form.hue_slider).horizontal().w_full(),
                                             &theme,
                                         ))
                                         .child(accent_hsl_slider_row(
                                             "Saturation",
                                             format!("{:.0}%", accent_sat),
-                                            Slider::new(&self.sat_slider).horizontal().w_full(),
+                                            Slider::new(&form.sat_slider).horizontal().w_full(),
                                             &theme,
                                         ))
                                         .child(accent_hsl_slider_row(
                                             "Lightness",
                                             format!("{:.0}%", accent_light),
-                                            Slider::new(&self.light_slider)
+                                            Slider::new(&form.light_slider)
                                                 .horizontal()
                                                 .w_full(),
                                             &theme,
@@ -255,7 +259,7 @@ impl DownloadApp {
                                             .child(format!("{transparency_pct}%")),
                                     ),
                             )
-                            .child(Slider::new(&self.opacity_slider).horizontal().w_full())
+                            .child(Slider::new(&form.opacity_slider).horizontal().w_full())
                             .child(field_hint(
                                 "0% solid. Higher values glass the window; blur softens the backdrop when transparent.",
                                 cx,
@@ -288,7 +292,7 @@ impl DownloadApp {
                                             .child(format!("{noise_pct}%")),
                                     ),
                             )
-                            .child(Slider::new(&self.noise_slider).horizontal().w_full()),
+                            .child(Slider::new(&form.noise_slider).horizontal().w_full()),
                     )
                     .child(
                         v_flex()
@@ -304,7 +308,7 @@ impl DownloadApp {
                                             .child(format!("{vignette_pct}%")),
                                     ),
                             )
-                            .child(Slider::new(&self.vignette_slider).horizontal().w_full()),
+                            .child(Slider::new(&form.vignette_slider).horizontal().w_full()),
                     ),
             )
             .child(

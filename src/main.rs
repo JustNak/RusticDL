@@ -75,7 +75,17 @@ fn main() {
         }
     };
 
-    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    // Bound Tokio workers and blocking pool for minimal idle thread/stack overhead:
+    // 2 async workers saturate multi-Gbps HTTP/2+HTTP/3 I/O and IPC, while the
+    // blocking pool scales up to 16 for disk writes and shrinks back after 5s idle.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(16)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
+        .thread_name("rusticdl-rt")
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
     let _guard = runtime.enter();
 
     let (engine, mut event_rx) = spawn_engine(
@@ -91,9 +101,9 @@ fn main() {
     start_ipc_server(ipc_bridge.clone());
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
-    std::thread::spawn(move || {
-        while let Some(event) = event_rx.blocking_recv() {
-            if ui_tx.send_blocking(event).is_err() {
+    runtime.spawn(async move {
+        while let Some(event) = event_rx.recv().await {
+            if ui_tx.send(event).await.is_err() {
                 break;
             }
         }

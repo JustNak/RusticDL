@@ -19,7 +19,9 @@ use super::segment_io::SegmentFileWriter;
 pub(crate) use super::fetch::stall_error;
 pub use super::fetch::STALL_TIMEOUT;
 
-const WRITE_BUF: usize = 256 * 1024;
+// 64 KiB balances syscall overhead with minimal per-download heap footprint
+// (the OS page cache already coalesces sequential file writes).
+const WRITE_BUF: usize = 64 * 1024;
 
 #[async_trait]
 pub trait BodySink: Send {
@@ -205,10 +207,15 @@ impl BodySink for CountingSink {
     }
 }
 
+const POSITIONED_SCRATCH_CAP: usize = 64 * 1024;
+
 pub struct PositionedSink {
     writer: Arc<SegmentFileWriter>,
     offset: u64,
     end_inclusive: u64,
+    /// Reusable chunk buffer moved into `spawn_blocking` and returned so
+    /// steady-state multi-segment writes do not heap-allocate on every chunk.
+    scratch: Option<Vec<u8>>,
     #[cfg(test)]
     last_write_off_worker: bool,
 }
@@ -219,6 +226,7 @@ impl PositionedSink {
             writer,
             offset,
             end_inclusive,
+            scratch: None,
             #[cfg(test)]
             last_write_off_worker: false,
         }
@@ -239,12 +247,13 @@ impl BodySink for PositionedSink {
         let writer = self.writer.clone();
         let offset = self.offset;
         let end_inclusive = self.end_inclusive;
-        let owned = data.to_vec();
+        let mut owned = self.scratch.take().unwrap_or_default();
+        owned.clear();
+        owned.extend_from_slice(data);
         let worker_thread = std::thread::current().id();
-        let (n, write_thread) = tokio::task::spawn_blocking(move || {
-            writer
-                .write_at(offset, &owned, end_inclusive)
-                .map(|n| (n, std::thread::current().id()))
+        let (result, mut returned_buf, write_thread) = tokio::task::spawn_blocking(move || {
+            let res = writer.write_at(offset, &owned, end_inclusive);
+            (res, owned, std::thread::current().id())
         })
         .await
         .map_err(|error| {
@@ -253,8 +262,13 @@ impl BodySink for PositionedSink {
                 format!("Segment write task failed: {error}"),
                 false,
             )
-        })?
-        .map_err(|error| {
+        })?;
+        if returned_buf.capacity() > POSITIONED_SCRATCH_CAP {
+            returned_buf.clear();
+            returned_buf.shrink_to(POSITIONED_SCRATCH_CAP);
+        }
+        self.scratch = Some(returned_buf);
+        let n = result.map_err(|error| {
             download_error(
                 FailureCategory::Disk,
                 format!("Could not write download data: {error}"),
@@ -1297,6 +1311,54 @@ mod tests {
         );
         drop(sink);
         assert_eq!(tokio::fs::read(&path).await.unwrap(), payload);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn positioned_sink_reuses_and_caps_scratch_buffer() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusticdl-positioned-scratch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("out.bin.part");
+        let total = (POSITIONED_SCRATCH_CAP * 2 + 1024) as u64;
+        tokio::fs::write(&path, vec![0u8; total as usize])
+            .await
+            .unwrap();
+        let writer = Arc::new(SegmentFileWriter::open(&path).unwrap());
+        let mut sink = PositionedSink::new(writer, 0, total - 1);
+
+        // First write allocates scratch buffer.
+        let n1 = sink.write_chunk(&vec![0xAA; 1024]).await.expect("write 1");
+        assert_eq!(n1, 1024);
+        assert!(sink.last_write_used_blocking_pool());
+        let ptr_after_first = sink.scratch.as_ref().expect("scratch").as_ptr();
+
+        // Second same-size write reuses the same buffer without reallocating.
+        let n2 = sink.write_chunk(&vec![0xBB; 1024]).await.expect("write 2");
+        assert_eq!(n2, 1024);
+        let ptr_after_second = sink.scratch.as_ref().expect("scratch").as_ptr();
+        assert_eq!(
+            ptr_after_first, ptr_after_second,
+            "steady-state writes should reuse the scratch buffer"
+        );
+
+        // Oversized burst write is shrunk back to POSITIONED_SCRATCH_CAP afterward.
+        let big = vec![0xCC; POSITIONED_SCRATCH_CAP + 4096];
+        let n3 = sink.write_chunk(&big).await.expect("write big");
+        assert_eq!(n3, big.len());
+        let cap_after_big = sink.scratch.as_ref().expect("scratch").capacity();
+        assert!(
+            cap_after_big <= POSITIONED_SCRATCH_CAP,
+            "scratch buffer capacity {cap_after_big} should be capped at {POSITIONED_SCRATCH_CAP}"
+        );
+
+        drop(sink);
+        let written = tokio::fs::read(&path).await.unwrap();
+        assert!(written[..1024].iter().all(|&b| b == 0xAA));
+        assert!(written[1024..2048].iter().all(|&b| b == 0xBB));
+        assert!(written[2048..2048 + big.len()].iter().all(|&b| b == 0xCC));
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

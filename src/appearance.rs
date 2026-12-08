@@ -1,14 +1,15 @@
 //! Appearance pipeline: resolve theme mode, tint accents, apply surface opacity,
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
     hsla, px, App, Hsla, RenderImage, Window, WindowAppearance, WindowBackgroundAppearance,
 };
 use gpui_component::{ColorName, Colorize, Theme, ThemeMode};
-use image::{Frame, Rgba, RgbaImage};
+use image::{imageops::FilterType, Frame, ImageFormat, Rgba, RgbaImage};
 use smallvec::SmallVec;
 
+#[cfg(not(windows))]
 use crate::hyprland;
 use crate::settings::{
     AccentPreset, AppTheme, Settings, MAX_NOISE_INTENSITY, MAX_VIGNETTE_INTENSITY,
@@ -340,24 +341,92 @@ fn noise_strength(intensity: u8) -> f32 {
     (former_t.powf(0.85) * 0.78).clamp(0.0, 1.0)
 }
 
-/// Cached grain texture for a given slider intensity (0 → empty / unused).
-/// Holds only the current intensity key.
-pub fn film_grain_image(intensity: u8) -> Arc<RenderImage> {
-    use std::sync::Mutex;
-    type GrainCache = Option<(u8, Arc<RenderImage>)>;
-    static CACHE: OnceLock<Mutex<GrainCache>> = OnceLock::new();
+/// Sidebar brand logo target pixel size (3× HiDPI for a 32×32 px slot).
+///
+/// The source `logo.png` / `logo-light.png` files are 1024×1024 (4 MiB raw RGBA
+/// each, occupying a full 1024×1024 GPU atlas page). Decoding and downsampling
+/// to 96×96 cuts both CPU RAM and GPU atlas usage by ~113× (36 KiB vs 4 MiB)
+/// with identical crispness up to 300% display scaling.
+const SIDEBAR_LOGO_PX: u32 = 96;
 
+/// Film-grain seamless tile dimension. 256×256 cuts CPU + GPU texture footprint
+/// 4× vs 512×512 (256 KiB vs 1 MiB) with identical random tile coverage.
+const FILM_GRAIN_TILE_PX: u32 = 256;
+
+type GrainCache = Option<(u8, Arc<RenderImage>)>;
+
+fn grain_cache() -> &'static Mutex<GrainCache> {
+    static CACHE: OnceLock<Mutex<GrainCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Cached grain texture for a given slider intensity, plus any previously
+/// cached image that should be evicted from GPUI's GPU sprite atlas via
+/// `window.drop_image`.
+pub fn film_grain_image_with_eviction(
+    intensity: u8,
+) -> (Arc<RenderImage>, Option<Arc<RenderImage>>) {
     let key = noise_cache_key(intensity);
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_ref() {
-        Some((cached_key, image)) if *cached_key == key => Arc::clone(image),
-        _ => {
-            let image = Arc::new(build_film_grain_texture(512, noise_strength(key)));
-            *guard = Some((key, Arc::clone(&image)));
-            image
+    let mut guard = grain_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_key, image)) = guard.as_ref() {
+        if *cached_key == key {
+            return (Arc::clone(image), None);
         }
     }
+    let image = Arc::new(build_film_grain_texture(
+        FILM_GRAIN_TILE_PX,
+        noise_strength(key),
+    ));
+    let evicted = guard.replace((key, Arc::clone(&image))).map(|(_, old)| old);
+    (image, evicted)
+}
+
+/// Drop any cached film-grain texture (e.g. when noise is turned off) and
+/// return it so the caller can evict it from GPUI's GPU sprite atlas.
+pub fn clear_film_grain_cache() -> Option<Arc<RenderImage>> {
+    let mut guard = grain_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.take().map(|(_, old)| old)
+}
+
+/// Cached grain texture for a given slider intensity (0 → empty / unused).
+/// Holds only the current intensity key.
+#[cfg(test)]
+pub fn film_grain_image(intensity: u8) -> Arc<RenderImage> {
+    film_grain_image_with_eviction(intensity).0
+}
+
+type LogoCache = Option<(bool, Arc<RenderImage>)>;
+
+fn logo_cache() -> &'static Mutex<LogoCache> {
+    static CACHE: OnceLock<Mutex<LogoCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Cached downsampled sidebar brand mark for the active theme (`is_dark`), plus
+/// any replaced theme variant that should be evicted via `window.drop_image`.
+pub fn sidebar_brand_logo(is_dark: bool) -> Option<(Arc<RenderImage>, Option<Arc<RenderImage>>)> {
+    let mut guard = logo_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_dark, image)) = guard.as_ref() {
+        if *cached_dark == is_dark {
+            return Some((Arc::clone(image), None));
+        }
+    }
+    let png_bytes = crate::assets::embedded_logo_bytes(is_dark);
+    let decoded = image::load_from_memory_with_format(png_bytes, ImageFormat::Png).ok()?;
+    let mut resized = decoded
+        .resize_exact(SIDEBAR_LOGO_PX, SIDEBAR_LOGO_PX, FilterType::CatmullRom)
+        .to_rgba8();
+    // RGBA → BGRA for GPUI RenderImage.
+    for px in resized.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let mut frames: SmallVec<[Frame; 1]> = SmallVec::new();
+    frames.push(Frame::new(resized));
+    let image = Arc::new(RenderImage::new(frames));
+    let evicted = guard
+        .replace((is_dark, Arc::clone(&image)))
+        .map(|(_, old)| old);
+    Some((image, evicted))
 }
 
 /// Dense dual-polarity film grain (BGRA for [`RenderImage`]).
@@ -376,52 +445,52 @@ fn build_film_grain_texture(size: u32, strength: f32) -> RenderImage {
         (state & 0xFFFF) as f32 / 65535.0
     };
 
-    let mut field = vec![0.0f32; (size * size) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let fine = next_u01() * 2.0 - 1.0;
-            let mid = next_u01() * 2.0 - 1.0;
-            field[(y * size + x) as usize] = fine * 0.78 + mid * 0.22;
-        }
-    }
-
-    let mut soft = vec![0.0f32; field.len()];
-    for y in 0..size as i32 {
-        for x in 0..size as i32 {
-            let c = field[(y as u32 * size + x as u32) as usize];
-            let mut acc = c * 5.0;
-            let mut wsum = 5.0;
-            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                let xx = (x + dx).rem_euclid(size as i32) as u32;
-                let yy = (y + dy).rem_euclid(size as i32) as u32;
-                acc += field[(yy * size + xx) as usize];
-                wsum += 1.0;
-            }
-            soft[(y as u32 * size + x as u32) as usize] = acc / wsum;
-        }
+    // Quantize the raw noise field to i16 (-32767..=32767) and compute the
+    // 5-tap wrap blur on the fly — cuts temporary scratch memory ~16× vs two
+    // full-resolution f32 buffers.
+    let len = (size * size) as usize;
+    let mut field = vec![0i16; len];
+    for sample in &mut field {
+        let fine = next_u01() * 2.0 - 1.0;
+        let mid = next_u01() * 2.0 - 1.0;
+        let v = (fine * 0.78 + mid * 0.22).clamp(-1.0, 1.0);
+        *sample = (v * 32767.0).round() as i16;
     }
 
     let max_a = 28.0 + strength * 72.0; // ~28 at tiny, ~100 at full
+    let inv_scale = 1.0 / (9.0 * 32767.0);
+    let size_usize = size as usize;
 
     let mut img = RgbaImage::new(size, size);
-    for (i, pixel) in img.pixels_mut().enumerate() {
-        let n = soft[i].clamp(-1.0, 1.0);
-        let mag = n.abs().powf(0.62);
-        let a = (mag * max_a * strength).round().clamp(0.0, 255.0) as u8;
-        if a < 2 {
-            *pixel = Rgba([0, 0, 0, 0]);
-            continue;
-        }
-        if n >= 0.0 {
-            *pixel = Rgba([255, 255, 255, a]);
-        } else {
-            *pixel = Rgba([0, 0, 0, a]);
-        }
-    }
+    for y in 0..size_usize {
+        let y_up = if y == 0 { size_usize - 1 } else { y - 1 };
+        let y_dn = if y + 1 == size_usize { 0 } else { y + 1 };
+        let row = y * size_usize;
+        let row_up = y_up * size_usize;
+        let row_dn = y_dn * size_usize;
 
-    // RGBA → BGRA for GPUI.
-    for px in img.chunks_exact_mut(4) {
-        px.swap(0, 2);
+        for x in 0..size_usize {
+            let x_lt = if x == 0 { size_usize - 1 } else { x - 1 };
+            let x_rt = if x + 1 == size_usize { 0 } else { x + 1 };
+
+            let acc = (field[row + x] as i32) * 5
+                + field[row + x_lt] as i32
+                + field[row + x_rt] as i32
+                + field[row_up + x] as i32
+                + field[row_dn + x] as i32;
+            let n = (acc as f32 * inv_scale).clamp(-1.0, 1.0);
+            let mag = n.abs().powf(0.62);
+            let a = (mag * max_a * strength).round().clamp(0.0, 255.0) as u8;
+            // BGRA layout for GPUI (black and white flecks are symmetric in B/R).
+            let pixel = if a < 2 {
+                Rgba([0, 0, 0, 0])
+            } else if n >= 0.0 {
+                Rgba([255, 255, 255, a])
+            } else {
+                Rgba([0, 0, 0, a])
+            };
+            img.put_pixel(x as u32, y as u32, pixel);
+        }
     }
 
     let frame = Frame::new(img);
@@ -539,6 +608,62 @@ mod tests {
         assert!(
             ratio > 0.35,
             "expected dense grain coverage, fleck_ratio={ratio}"
+        );
+        assert_eq!(
+            bytes.len(),
+            (FILM_GRAIN_TILE_PX * FILM_GRAIN_TILE_PX * 4) as usize,
+            "grain tile must stay compact ({FILM_GRAIN_TILE_PX}x{FILM_GRAIN_TILE_PX})"
+        );
+    }
+
+    #[test]
+    fn film_grain_cache_evicts_on_change_and_clear() {
+        let _ = clear_film_grain_cache();
+        let (first, evicted0) = film_grain_image_with_eviction(20);
+        assert!(evicted0.is_none());
+
+        let (same, evicted_same) = film_grain_image_with_eviction(20);
+        assert!(evicted_same.is_none());
+        assert!(Arc::ptr_eq(&first, &same));
+
+        let (second, evicted1) = film_grain_image_with_eviction(80);
+        assert!(
+            evicted1
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, &first)),
+            "changing intensity must return previous image for GPU atlas eviction"
+        );
+
+        let cleared = clear_film_grain_cache();
+        assert!(
+            cleared
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, &second)),
+            "clearing cache must return active image for GPU atlas eviction"
+        );
+        assert!(clear_film_grain_cache().is_none());
+    }
+
+    #[test]
+    fn sidebar_brand_logo_is_downsampled_and_evicts_on_theme_switch() {
+        let (dark, _) = sidebar_brand_logo(true).expect("dark logo decodes");
+        let dark_size = dark.size(0);
+        assert_eq!(dark_size.width.0 as u32, SIDEBAR_LOGO_PX);
+        assert_eq!(dark_size.height.0 as u32, SIDEBAR_LOGO_PX);
+
+        let (dark_again, evicted_same) = sidebar_brand_logo(true).expect("dark cache hit");
+        assert!(evicted_same.is_none());
+        assert!(Arc::ptr_eq(&dark, &dark_again));
+
+        let (light, evicted_dark) = sidebar_brand_logo(false).expect("light logo decodes");
+        let light_size = light.size(0);
+        assert_eq!(light_size.width.0 as u32, SIDEBAR_LOGO_PX);
+        assert_eq!(light_size.height.0 as u32, SIDEBAR_LOGO_PX);
+        assert!(
+            evicted_dark
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, &dark)),
+            "switching themes must evict previous logo for GPU atlas drop"
         );
     }
 }

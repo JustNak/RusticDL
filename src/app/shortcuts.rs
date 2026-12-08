@@ -79,25 +79,11 @@ impl DownloadApp {
     }
 
     fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
-        [
-            &self.search_input,
-            &self.dir_input,
-            &self.concurrent_input,
-            &self.retry_input,
-            &self.speed_input,
-            &self.multi_max_segments_input,
-            &self.multi_min_mib_input,
-            &self.max_total_connections_input,
-            &self.max_connections_per_host_input,
-            &self.excluded_hosts_input,
-            &self.captured_extensions_input,
-        ]
-        .into_iter()
-        .any(|input| input.focus_handle(cx).is_focused(window))
+        self.search_input.focus_handle(cx).is_focused(window)
             || self
-                .category_folder_inputs
-                .iter()
-                .any(|input| input.focus_handle(cx).is_focused(window))
+                .settings_form
+                .as_ref()
+                .is_some_and(|form| form.any_input_focused(window, cx))
     }
 
     fn shortcut_select_all_visible(&mut self, cx: &mut Context<Self>) {

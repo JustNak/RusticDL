@@ -123,11 +123,27 @@ impl DownloadApp {
         // is gone.
         if hide_main_window(window) {
             self.window_hidden_to_tray = true;
+            // Reclaim Settings entities if the user hid straight from Settings.
+            self.settings_form = None;
             crate::resume_window::sync_tray_hidden(true);
             self.close_capture_huds(cx);
             if action == CloseAction::HideWithoutTray {
                 self.notify_hidden_without_tray();
             }
+            crate::tray::trim_process_memory_for_background();
+            // Follow-up trim once GPUI finishes processing the posted 1×1
+            // swapchain shrink and entity GC, if still hidden in tray.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let _ = this.update(cx, |app, _cx| {
+                    if app.window_hidden_to_tray {
+                        crate::tray::trim_process_memory_for_background();
+                    }
+                });
+            })
+            .detach();
         }
         cx.notify();
         false

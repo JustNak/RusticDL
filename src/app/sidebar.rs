@@ -1,6 +1,7 @@
 use gpui::{
     div, img, prelude::FluentBuilder, px, Context, Corner, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, WindowControlArea,
+    ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, Window,
+    WindowControlArea,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -15,6 +16,7 @@ use super::layout::sidebar_on_right;
 use super::settings_category::SettingsCategory;
 use super::widgets::{library_parent_nav, nav_item, settings_nav_item, type_nav_item};
 use super::DownloadApp;
+use crate::appearance::sidebar_brand_logo;
 use crate::branding::{APP_LOGO_DARK, APP_LOGO_LIGHT, APP_NAME, APP_VERSION};
 use crate::download::FileTypeKind;
 use crate::format::{count_jobs, count_jobs_by_type};
@@ -24,7 +26,7 @@ use crate::updater::{open_release_page, open_url};
 const SIDEBAR_BRAND_H: f32 = 48.0;
 
 impl DownloadApp {
-    fn sidebar_frame(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn sidebar_frame(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = cx.theme().clone();
         let sidebar_w = self.settings.ui_density.sidebar_w();
         let on_right = sidebar_on_right();
@@ -36,10 +38,14 @@ impl DownloadApp {
             .when(on_right, |el| el.border_l_1())
             .when(!on_right, |el| el.border_r_1())
             .border_color(theme.sidebar_border)
-            .child(self.render_sidebar_brand(cx))
+            .child(self.render_sidebar_brand(window, cx))
     }
 
-    fn render_sidebar_brand(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar_brand(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let update_busy = self.update_busy;
         let update_action_label = self.update_action_label();
@@ -48,10 +54,27 @@ impl DownloadApp {
             .as_ref()
             .map(|info| info.html_url.clone());
         let view = cx.entity();
-        let logo = if theme.is_dark() {
-            APP_LOGO_DARK
-        } else {
-            APP_LOGO_LIGHT
+        let is_dark = theme.is_dark();
+        let logo_img = match sidebar_brand_logo(is_dark) {
+            Some((image, evicted)) => {
+                if let Some(old) = evicted {
+                    let _ = window.drop_image(old);
+                }
+                img(image)
+                    .w(px(32.))
+                    .h(px(32.))
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element()
+            }
+            None => img(if is_dark {
+                APP_LOGO_DARK
+            } else {
+                APP_LOGO_LIGHT
+            })
+            .w(px(32.))
+            .h(px(32.))
+            .object_fit(ObjectFit::Cover)
+            .into_any_element(),
         };
         let brand_menu = {
             let view = view.clone();
@@ -146,12 +169,7 @@ impl DownloadApp {
                                     .rounded(theme.radius)
                                     .overflow_hidden()
                                     .flex_shrink_0()
-                                    .child(
-                                        img(logo)
-                                            .w(px(32.))
-                                            .h(px(32.))
-                                            .object_fit(ObjectFit::Cover),
-                                    ),
+                                    .child(logo_img),
                             )
                             .child(
                                 div()
@@ -173,7 +191,11 @@ impl DownloadApp {
             )
     }
 
-    pub(crate) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let (all, active, completed, failed) = count_jobs(&self.jobs);
         let type_counts = count_jobs_by_type(&self.jobs);
         let theme = cx.theme().clone();
@@ -181,7 +203,7 @@ impl DownloadApp {
         let library_expanded = self.settings.sidebar_library_expanded;
         let all_active = filter == FilterKind::All;
 
-        self.sidebar_frame(cx).child(
+        self.sidebar_frame(window, cx).child(
             v_flex()
                 .flex_1()
                 .min_h_0()
@@ -268,11 +290,15 @@ impl DownloadApp {
         )
     }
 
-    pub(crate) fn render_settings_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_settings_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let category = self.settings_category;
 
-        self.sidebar_frame(cx).id("settings-sidebar").child(
+        self.sidebar_frame(window, cx).id("settings-sidebar").child(
             v_flex()
                 .flex_1()
                 .min_h_0()
