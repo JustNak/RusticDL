@@ -367,6 +367,7 @@ fn github_client() -> Result<reqwest::Client, String> {
         .default_headers(headers)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::limited(10))
         .build()
         .map_err(|e| format!("Could not create HTTP client: {e}"))
