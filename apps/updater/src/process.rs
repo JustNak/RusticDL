@@ -28,19 +28,16 @@ pub fn try_acquire_single_instance() -> bool {
     }
     #[cfg(unix)]
     {
-        use std::fs::OpenOptions;
         use std::os::unix::io::AsRawFd;
         use std::sync::OnceLock;
 
         static LOCK: OnceLock<std::fs::File> = OnceLock::new();
+        // Fixed path on purpose: two updater processes must agree on one lock.
+        // The open itself must not follow a symlink onto another file.
         let path = std::env::temp_dir().join("rusticdl-updater.lock");
-        let file = match OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&path)
-        {
+        let file = match open_updater_lock(&path) {
             Ok(file) => file,
+            // Fail open, but only after a no-follow attempt. No descriptor is held.
             Err(_) => return true,
         };
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -55,6 +52,50 @@ pub fn try_acquire_single_instance() -> bool {
     {
         true
     }
+}
+
+/// Open the single-instance lock without following a symlink.
+///
+/// `O_NOFOLLOW` and no `O_TRUNC`: a pre-planted symlink fails with `ELOOP`
+/// instead of opening the target. The symlink itself is then unlinked (unlink
+/// does not follow) and the create is retried once, so the lock still works.
+/// A second `ELOOP` returns an error and the caller must not use a descriptor.
+#[cfg(unix)]
+fn open_updater_lock(path: &Path) -> Result<std::fs::File, String> {
+    match open_lock_nofollow(path) {
+        Ok(file) => Ok(file),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            if let Err(unlink_err) = std::fs::remove_file(path) {
+                return Err(format!(
+                    "refusing to follow symlink: {}: {unlink_err}",
+                    path.display()
+                ));
+            }
+            open_lock_nofollow(path).map_err(|retry_err| {
+                format!(
+                    "refusing to follow symlink: {}: {retry_err}",
+                    path.display()
+                )
+            })
+        }
+        Err(err) => Err(format!(
+            "Could not open updater lock {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn open_lock_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
 }
 
 pub fn wait_for_process_exit(
@@ -454,5 +495,52 @@ mod tests {
         ));
         assert!(!is_target_app_exe_name("notepad.exe", "rusticdl.exe"));
         assert!(!is_target_app_exe_name("", "rusticdl.exe"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_open_does_not_follow_symlink() {
+        use std::io::Write;
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let scratch = std::env::temp_dir().join(format!(
+            "rusticdl-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir(&scratch).expect("scratch");
+        let secret = scratch.join("secret");
+        std::fs::write(&secret, b"SECRET").unwrap();
+        let lock_path = scratch.join("rusticdl-updater.lock");
+        symlink(&secret, &lock_path).unwrap();
+
+        let mut file = open_updater_lock(&lock_path).expect("lock open");
+        let secret_ino = std::fs::metadata(&secret).unwrap().ino();
+        let opened_ino = file.metadata().unwrap().ino();
+        assert_ne!(
+            secret_ino,
+            opened_ino,
+            "lock fd is the symlink target {}",
+            secret.display()
+        );
+        writeln!(file, "clobber").unwrap();
+        assert_eq!(
+            std::fs::read(&secret).unwrap(),
+            b"SECRET",
+            "lock open clobbered {}",
+            secret.display()
+        );
+        assert!(
+            !std::fs::symlink_metadata(&lock_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "lock path still a symlink: {}",
+            lock_path.display()
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

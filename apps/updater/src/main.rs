@@ -9,6 +9,8 @@
 mod args;
 mod download;
 mod install;
+#[path = "../../../src/updater/private_dir.rs"]
+mod private_dir;
 mod process;
 mod ui;
 mod work;
@@ -34,6 +36,13 @@ fn main() {
             std::process::exit(EXIT_BAD_ARGS);
         }
     };
+
+    if let Err(message) = validate_sha256_args(&args) {
+        eprintln!("RusticDL Updater: {message}");
+        #[cfg(windows)]
+        ui::show_error_message("RusticDL Updater", &message, None);
+        std::process::exit(EXIT_BAD_ARGS);
+    }
 
     if !process::try_acquire_single_instance() {
         let message = "An update is already in progress.";
@@ -83,4 +92,48 @@ fn main() {
     }
 
     std::process::exit(code);
+}
+
+/// Check `--expected-sha256` before the single-instance lock or the progress window.
+/// A local installer with a missing or malformed hash never takes either.
+fn validate_sha256_args(args: &UpdaterArgs) -> Result<(), String> {
+    if args.installer_path.is_some() || args.expected_sha256.is_some() {
+        download::require_expected_sha256(args.expected_sha256.as_deref())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installer_path_without_sha256_is_rejected_before_the_lock() {
+        let args =
+            UpdaterArgs::parse(["--app-exe", "rusticdl.exe", "--installer-path", "setup.bin"])
+                .unwrap();
+        let err = validate_sha256_args(&args).expect_err("missing hash");
+        assert_eq!(
+            err,
+            "Update is missing SHA-256. Refuse to install an unverified archive."
+        );
+    }
+
+    #[test]
+    fn malformed_expected_sha256_is_rejected_before_the_lock() {
+        let args = UpdaterArgs::parse([
+            "--app-exe",
+            "rusticdl.exe",
+            "--download-url",
+            "http://127.0.0.1/setup.bin",
+            "--expected-sha256",
+            "abcd",
+        ])
+        .unwrap();
+        let err = validate_sha256_args(&args).expect_err("short hash");
+        assert_eq!(
+            err,
+            "Update SHA-256 must be 64 hex characters. Refuse to install an unverified archive."
+        );
+    }
 }
