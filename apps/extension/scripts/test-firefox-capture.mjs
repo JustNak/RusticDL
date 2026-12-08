@@ -55,11 +55,18 @@ await esbuild.build({
 const {
   rememberResponseFilenameHint,
   lookupFilenameHint,
+  rememberResponseMeta,
+  lookupResponseMeta,
+  rememberDownloadAttrHint,
+  lookupDownloadAttrHint,
+  urlPathnameBasename,
   rememberDeterminedFilename,
+  hasDeterminedFilename,
   resolveSuggestedFilename,
   applyDeterminedFilename,
   rememberRequestAuth,
   lookupOriginAuth,
+  resetRequestAuthForTests,
 } = require(chromiumOutfile);
 const sessionOutfile = join(tmp, 'captureSession.cjs');
 await esbuild.build({
@@ -115,11 +122,13 @@ const {
   cookieStoreIdForHandoff,
   cookieUrlsForHandoff,
   handoffUrlForCapturedDownload,
+  hasProvenMinBytes,
   isEphemeralSignedUrl,
   isSessionGatewayUrl,
   lookupRedirectSessionUrl,
   rememberDownloadRedirect,
   resetDownloadRedirectsForTests,
+  shouldWaitForDownloadName,
   MIN_CAPTURE_BYTES,
   MIN_XHR_CAPTURE_BYTES,
 } = require(outfile);
@@ -345,13 +354,57 @@ assert(
 );
 
 assert(
-  'captures main_frame pdf navigation by MIME',
+  'keeps main_frame inline pdf in browser viewer when Content-Disposition is omitted (EXT-SCOPE G2)',
   candidate({
     url: 'https://files.example.com/docs/manual.pdf',
     type: 'main_frame',
     statusCode: 200,
     responseHeaders: [
       { name: 'content-type', value: 'application/pdf' },
+      { name: 'content-length', value: '250000' },
+    ],
+  }) === null,
+);
+
+assert(
+  'keeps main_frame inline pdf in browser viewer when Content-Disposition is inline (N2)',
+  candidate({
+    url: 'https://files.example.com/docs/inline.pdf',
+    type: 'main_frame',
+    statusCode: 200,
+    responseHeaders: [
+      { name: 'content-type', value: 'application/pdf' },
+      { name: 'content-disposition', value: 'inline; filename="inline.pdf"' },
+      { name: 'content-length', value: '250000' },
+    ],
+  }) === null,
+);
+
+assert(
+  'captures main_frame pdf when Content-Disposition is attachment',
+  candidate({
+    url: 'https://files.example.com/docs/manual.pdf',
+    type: 'main_frame',
+    statusCode: 200,
+    responseHeaders: [
+      { name: 'content-type', value: 'application/pdf' },
+      { name: 'content-disposition', value: 'attachment; filename="manual.pdf"' },
+      { name: 'content-length', value: '250000' },
+    ],
+  })?.reason === 'attachment_disposition',
+);
+
+assert(
+  'captures main_frame docx navigation by MIME (browsers cannot render Office inline)',
+  candidate({
+    url: 'https://files.example.com/docs/report.docx',
+    type: 'main_frame',
+    statusCode: 200,
+    responseHeaders: [
+      {
+        name: 'content-type',
+        value: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      },
       { name: 'content-length', value: '250000' },
     ],
   })?.reason === 'download_mime_navigation',
@@ -397,7 +450,7 @@ assert(
 );
 
 assert(
-  'captures CORS main_frame pdf without Content-Disposition',
+  'keeps CORS main_frame pdf in browser viewer without Content-Disposition',
   candidate({
     url: 'https://cdn.example.com/docs/manual.pdf',
     type: 'main_frame',
@@ -407,7 +460,7 @@ assert(
       { name: 'access-control-allow-origin', value: '*' },
       { name: 'content-length', value: '250000' },
     ],
-  })?.reason === 'download_mime_navigation',
+  }) === null,
 );
 
 assert(
@@ -1275,10 +1328,19 @@ assert(
 );
 
 assert(
-  'handoff keeps same-origin finalUrl (CDN path after redirect)',
+  'handoff preserves original URL across same-origin redirects (C10 / G5)',
   handoffUrlForCapturedDownload({
     url: 'https://cdn.example.com/ticket/abc',
     finalUrl: 'https://cdn.example.com/files/app.zip',
+  }) === 'https://cdn.example.com/ticket/abc',
+);
+
+assert(
+  'handoff uses GET finalUrl when original URL was a POST→303→GET redirect',
+  handoffUrlForCapturedDownload({
+    url: 'https://cdn.example.com/submit',
+    finalUrl: 'https://cdn.example.com/files/app.zip',
+    originalMethod: 'POST',
   }) === 'https://cdn.example.com/files/app.zip',
 );
 
@@ -1863,6 +1925,335 @@ assert(
 assert(
   'MV3 startup does not await hydrate before addListener',
   !/await hydrateCaptureSessions\(\);\s*await getCachedSettings\(\);\s*registerDownloadCaptureListeners/.test(indexSrc),
+);
+
+console.log('\nRobust capture improvements (G1-G5, L1, RFC 5987, sub_frame, MIME)\n');
+
+// --- RFC 6266 / RFC 5987 Content-Disposition parsing ---
+assert(
+  'parses filename* with language tag (UTF-8\'en\'...)',
+  filenameFromContentDisposition("attachment; filename*=UTF-8'en'quarterly%20report.pdf") === 'quarterly report.pdf',
+);
+assert(
+  'parses filename* with ISO-8859-1 charset',
+  filenameFromContentDisposition("attachment; filename*=ISO-8859-1''archive%20v2.zip") === 'archive v2.zip',
+);
+assert(
+  'parses quoted filename containing a semicolon',
+  filenameFromContentDisposition('attachment; filename="part1;part2.zip"; size=100') === 'part1;part2.zip',
+);
+assert(
+  'strips directory traversal from Content-Disposition filename',
+  filenameFromContentDisposition('attachment; filename="../../evil/setup.exe"') === 'setup.exe',
+);
+
+// --- Non-GET / error status protection (C9 / G3) ---
+assert(
+  'rejects POST download on downloads.onCreated (C9 / G3)',
+  shouldCaptureDownloadItem(
+    {
+      url: 'http://127.0.0.1:18765/C9',
+      filename: 'posted.zip',
+      mime: 'application/zip',
+      totalBytes: 65_536,
+      hasAttachment: true,
+      httpMethod: 'POST',
+    },
+    defaultSettings,
+  ) === false,
+);
+assert(
+  'rejects 404/500 error responses on downloads.onCreated',
+  shouldCaptureDownloadItem(
+    {
+      url: 'https://cdn.example.com/missing.zip',
+      filename: 'missing.zip',
+      mime: 'application/zip',
+      totalBytes: 65_536,
+      statusCode: 404,
+    },
+    defaultSettings,
+  ) === false,
+);
+resetRequestAuthForTests();
+rememberResponseFilenameHint({
+  url: 'http://127.0.0.1:18765/C9',
+  method: 'POST',
+  statusCode: 200,
+  type: 'main_frame',
+  responseHeaders: [
+    { name: 'content-type', value: 'application/zip' },
+    { name: 'content-disposition', value: 'attachment; filename="posted.zip"' },
+    { name: 'content-length', value: '65536' },
+  ],
+});
+assert(
+  'records POST method in responseMeta without caching a GET filename hint',
+  lookupResponseMeta('http://127.0.0.1:18765/C9')?.method === 'POST'
+    && lookupFilenameHint('http://127.0.0.1:18765/C9') === undefined,
+);
+rememberResponseFilenameHint({
+  url: 'http://127.0.0.1:18765/N5',
+  method: 'GET',
+  statusCode: 200,
+  type: 'xmlhttprequest',
+  responseHeaders: [
+    { name: 'content-type', value: 'application/zip' },
+    { name: 'content-disposition', value: 'attachment; filename="fetched.zip"' },
+    { name: 'content-length', value: '65536' },
+  ],
+});
+assert(
+  'ignores xmlhttprequest headers in Chromium hint cache (N5)',
+  lookupFilenameHint('http://127.0.0.1:18765/N5') === undefined
+    && lookupResponseMeta('http://127.0.0.1:18765/N5') === undefined,
+);
+
+// --- Extension-less determined name (C4 / G4) & name-wait (C1/C3/C4/C7/C8) ---
+assert(
+  'captures extension-less determined filename with octet-stream (C4 / G4)',
+  shouldCaptureDownloadItem(
+    {
+      url: 'http://127.0.0.1:18765/get?id=5',
+      filename: 'get',
+      mime: 'application/octet-stream',
+      totalBytes: 65_536,
+    },
+    defaultSettings,
+  ) === true,
+);
+assert(
+  'waits for Chromium filename determination on empty-filename application/zip (C1/C3/C7/C8)',
+  shouldWaitForDownloadName(
+    {
+      url: 'http://127.0.0.1:18765/C1',
+      filename: '',
+      mime: 'application/zip',
+      totalBytes: 65_536,
+    },
+    defaultSettings,
+  ) === true,
+);
+assert(
+  'waits for Chromium filename determination on empty-filename octet-stream (C4)',
+  shouldWaitForDownloadName(
+    {
+      url: 'http://127.0.0.1:18765/get?id=5',
+      filename: '',
+      mime: 'application/octet-stream',
+      totalBytes: 65_536,
+    },
+    defaultSettings,
+  ) === true,
+);
+assert(
+  'does not wait for filename determination on POST download (C9)',
+  shouldWaitForDownloadName(
+    {
+      url: 'http://127.0.0.1:18765/C9',
+      filename: '',
+      mime: 'application/zip',
+      totalBytes: 65_536,
+      httpMethod: 'POST',
+    },
+    defaultSettings,
+  ) === false,
+);
+assert(
+  'does not wait for filename determination on tiny 3 KB stub (N6)',
+  shouldWaitForDownloadName(
+    {
+      url: 'http://127.0.0.1:18765/N6',
+      filename: '',
+      mime: 'application/x-rar-compressed',
+      totalBytes: 3072,
+    },
+    defaultSettings,
+  ) === false,
+);
+
+// --- Attachment + binary MIME for non-default extensions (L1 huge.bin, .AppImage, .gguf) ---
+assert(
+  'captures huge.bin attachment on downloads.onCreated (L1)',
+  shouldCaptureDownloadItem(
+    {
+      url: 'http://127.0.0.1:18765/L1',
+      filename: 'huge.bin',
+      mime: 'application/octet-stream',
+      hasAttachment: true,
+      totalBytes: 200 * 1024 * 1024,
+    },
+    defaultSettings,
+  ) === true,
+);
+assert(
+  'captures huge.bin attachment on Firefox webRequest (L1)',
+  candidate({
+    url: 'http://127.0.0.1:18765/L1',
+    type: 'main_frame',
+    statusCode: 200,
+    responseHeaders: [
+      { name: 'content-type', value: 'application/octet-stream' },
+      { name: 'content-disposition', value: 'attachment; filename="huge.bin"' },
+    ],
+  })?.reason === 'attachment_disposition',
+);
+assert(
+  'captures application/force-download on Firefox and onCreated',
+  candidate({
+    url: 'https://files.example.com/dl/release.bin',
+    type: 'main_frame',
+    statusCode: 200,
+    responseHeaders: [
+      { name: 'content-type', value: 'application/force-download' },
+      { name: 'content-disposition', value: 'attachment; filename="release.bin"' },
+      { name: 'content-length', value: '500000' },
+    ],
+  })?.reason === 'attachment_disposition'
+    && shouldCaptureDownloadItem(
+      {
+        url: 'https://files.example.com/dl/release.bin',
+        filename: 'release.bin',
+        mime: 'application/force-download',
+        hasAttachment: true,
+        totalBytes: 500_000,
+      },
+      defaultSettings,
+    ) === true,
+);
+assert(
+  'rejects Content-Length: 0 empty responses on Firefox webRequest',
+  candidate({
+    url: 'https://cdn.example.com/empty.zip',
+    type: 'main_frame',
+    statusCode: 200,
+    responseHeaders: [
+      { name: 'content-type', value: 'application/zip' },
+      { name: 'content-disposition', value: 'attachment; filename="empty.zip"' },
+      { name: 'content-length', value: '0' },
+    ],
+  }) === null,
+);
+assert(
+  'falls back to MIME hints when user clears capturedFileExtensions',
+  shouldCaptureDownloadItem(
+    {
+      url: 'https://cdn.example.com/files/app.zip',
+      filename: 'app.zip',
+      mime: 'application/zip',
+      totalBytes: 500_000,
+    },
+    { ...defaultSettings, capturedFileExtensions: [] },
+  ) === true,
+);
+
+// --- Firefox hidden iframe (sub_frame) capture ---
+assert(
+  'captures hidden-iframe (sub_frame) zip attachment on Firefox with topLevelNavigation=false',
+  (() => {
+    const res = candidate({
+      url: 'https://mirror.example.com/files/installer.zip',
+      type: 'sub_frame',
+      statusCode: 200,
+      responseHeaders: [
+        { name: 'content-type', value: 'application/zip' },
+        { name: 'content-disposition', value: 'attachment; filename="installer.zip"' },
+        { name: 'content-length', value: '12000000' },
+      ],
+    });
+    return res?.reason === 'attachment_disposition' && res.topLevelNavigation === false;
+  })(),
+);
+assert(
+  'keeps sub_frame inline PDF and embedded Office docs in Firefox',
+  candidate({
+    url: 'https://docs.example.com/embed.pdf',
+    type: 'sub_frame',
+    statusCode: 200,
+    responseHeaders: [
+      { name: 'content-type', value: 'application/pdf' },
+      { name: 'content-length', value: '500000' },
+    ],
+  }) === null
+    && candidate({
+      url: 'https://docs.example.com/embed.docx',
+      type: 'sub_frame',
+      statusCode: 200,
+      responseHeaders: [
+        {
+          name: 'content-type',
+          value: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        },
+        { name: 'content-length', value: '500000' },
+      ],
+    }) === null,
+);
+
+// --- Same-origin multi-hop redirect chain (C10 / G5) ---
+resetDownloadRedirectsForTests();
+rememberDownloadRedirect('http://127.0.0.1:18765/C10', 'http://127.0.0.1:18765/C10/hop2', 'GET');
+rememberDownloadRedirect('http://127.0.0.1:18765/C10/hop2', 'http://127.0.0.1:18765/C10/final', 'GET');
+assert(
+  'multi-hop same-origin GET redirect maps back to original /C10 URL',
+  lookupRedirectSessionUrl('http://127.0.0.1:18765/C10/final') === 'http://127.0.0.1:18765/C10',
+);
+rememberDownloadRedirect('http://127.0.0.1:18765/form-post', 'http://127.0.0.1:18765/after-post.zip', 'POST');
+assert(
+  'POST→303→GET redirect is not chained back to the POST URL',
+  lookupRedirectSessionUrl('http://127.0.0.1:18765/after-post.zip') === undefined,
+);
+resetDownloadRedirectsForTests();
+
+// --- <a download> hint + URL basename priority ---
+resetRequestAuthForTests();
+rememberDownloadAttrHint('http://127.0.0.1:18765/C1?nonce=1', 'app.zip');
+assert(
+  'uses <a download> hint over UUID disk name and URL segment (C1/C8)',
+  resolveSuggestedFilename({
+    id: 101,
+    url: 'http://127.0.0.1:18765/C1?nonce=1',
+    filename: 'C:\\tmp\\9ff8a7fc-9b68-4c7e-beae-ea9f4620653e',
+  }) === 'app.zip',
+);
+assert(
+  'falls back to URL pathname basename when Chrome disk filename is a UUID (C3/C4/C7)',
+  resolveSuggestedFilename({
+    id: 102,
+    url: 'http://127.0.0.1:18765/C3/file.zip?nonce=1',
+    filename: 'C:\\tmp\\1cabdcaf-4209-4b07-b4e3-0123b7dd0e49',
+  }) === 'file.zip'
+    && resolveSuggestedFilename({
+      id: 103,
+      url: 'http://127.0.0.1:18765/get?id=5',
+      filename: 'C:\\tmp\\a417f52d-157f-43c3-8a5b-843ddcc7ec6e',
+    }) === 'get'
+    && urlPathnameBasename('http://127.0.0.1:18765/get?id=5') === 'get',
+);
+rememberResponseFilenameHint({
+  url: 'http://127.0.0.1:18765/C1?nonce=1',
+  responseHeaders: [
+    { name: 'content-type', value: 'application/zip' },
+    { name: 'content-disposition', value: 'attachment; filename="server.zip"' },
+    { name: 'content-length', value: '65536' },
+  ],
+});
+assert(
+  'Content-Disposition takes priority over <a download> hint',
+  resolveSuggestedFilename({
+    id: 101,
+    url: 'http://127.0.0.1:18765/C1?nonce=1',
+    filename: '',
+  }) === 'server.zip',
+);
+rememberDeterminedFilename(104, 'get');
+assert(
+  'hasDeterminedFilename tracks settled Chromium determination even without extension',
+  hasDeterminedFilename(104) === true && hasDeterminedFilename(999) === false,
+);
+assert(
+  'hasProvenMinBytes recognizes chunked downloads once bytesReceived >= MIN_CAPTURE_BYTES',
+  hasProvenMinBytes({ url: 'http://127.0.0.1/L1', totalBytes: -1, bytesReceived: MIN_CAPTURE_BYTES }) === true
+    && hasProvenMinBytes({ url: 'http://127.0.0.1/L1', totalBytes: -1, bytesReceived: 1024 }) === false,
 );
 
 console.log(`\n${passed} passed, ${failed} failed`);
