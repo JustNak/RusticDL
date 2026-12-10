@@ -10,7 +10,7 @@
  *
  * Run: node ./scripts/test-popup-browser.mjs   (CHROME_BIN=... to pick a browser)
  */
-import { buildExtension, loadBackground, openBrowser, presetAccents, STATE_NAMES } from './popup-harness.mjs';
+import { buildExtension, CUSTOMIZE_SWATCHES, loadBackground, openBrowser, presetAccents, STATE_NAMES } from './popup-harness.mjs';
 
 const failures = [];
 let checks = 0;
@@ -60,6 +60,7 @@ function checkShot(tag, name, mode, accent, p) {
   const contrastHex = accent ? readable(accent) : d.contrast;
   // Size: exact, every preset and mode (Atlas: 285 offline, 241 otherwise).
   ok(p.box.width === 320, `${tag} width ${p.box.width}`);
+  ok(p.bodyWidth === 320, `${tag} .popup-page body width ${p.bodyWidth} want 320`);
   ok(p.box.height === (e.open ? 285 : 241), `${tag} height ${p.box.height} want ${e.open ? 285 : 241}`);
   ok(p.popup.borderTopWidth === '1px' && p.popup.borderTopColor === rgb(d.border) && p.popup.borderRadius === '12px', `${tag} border`);
   for (const r of p.rows) {
@@ -238,6 +239,190 @@ try {
     await page.load({ state: await bg.state('connected-idle', undefined) });
     p = await page.probe();
     ok(p.rows.every((r) => r.transition.split(', ').every((x) => x === '0.14s')) && p.switches.every((sw) => sw.trkTransition === '0.14s' && sw.thmTransition.split(', ').every((x) => x === '0.14s')), `motion 140ms ${JSON.stringify(p.rows.map((r) => r.transition))}`);
+  }
+
+  // ---- B3: Customize accents are contrast-guarded per mode (never adjusted, fall back to Default tokens).
+  // Independent of the extension's own guard: 4.5:1 on surface and hover, 3:1 for the thumb.
+  const FALLS_BACK = {
+    light: ['Blue', 'Cyan', 'Emerald', 'Amber', 'Rose', 'Orange'],
+    dark: ['Rose'],
+  };
+  const customizeRows = [];
+  for (const sw of CUSTOMIZE_SWATCHES) {
+    for (const mode of ['dark', 'light']) {
+      const hex = sw[mode];
+      const d = DEFAULT_TOKENS[mode];
+      const unsafe = ratio(rgb(hex), rgb(d.surface)) < 4.5 || ratio(rgb(hex), rgb(d.hover)) < 4.5 || ratio(rgb(readable(hex)), rgb(hex)) < 3;
+      ok(unsafe === FALLS_BACK[mode].includes(sw.name), `Customize ${sw.name} ${mode} ${hex}: computed unsafe=${unsafe}, table says ${FALLS_BACK[mode].includes(sw.name)}`);
+      await page.media(mode);
+      const appearance = { theme: mode, accentColorLight: sw.light, accentColorDark: sw.dark };
+      await page.load({ state: await bg.state('connected-active', appearance) });
+      const probe = await page.probe();
+      checkShot(`customize/${sw.name}/${mode}/connected-active`, 'connected-active', mode, unsafe ? undefined : hex, probe);
+      // First paint from appearance-preload.js alone applies the same guard.
+      await page.load({ blockUrls: ['*popup.js'], appearance, state: {} });
+      const pre = await page.probe();
+      const want = unsafe ? d.accent : hex;
+      ok(pre.tokens['--popup-accent'].toLowerCase() === want.toLowerCase() && pre.tokens['--popup-accent-text'].toLowerCase() === want.toLowerCase(), `customize preload ${sw.name} ${mode} ${pre.tokens['--popup-accent']} want ${want}`);
+      customizeRows.push({ swatch: sw.name, mode, hex, kept: !unsafe, accentToken: probe.tokens['--popup-accent'], accentOnSurface: ratio(rgb(hex), rgb(d.surface)).toFixed(2), accentOnHover: ratio(rgb(hex), rgb(d.hover)).toFixed(2), thumb: ratio(rgb(readable(hex)), rgb(hex)).toFixed(2) });
+    }
+  }
+  console.log('customize swatch results (swatch mode hex kept surface hover thumb):');
+  for (const r of customizeRows) console.log(`  ${r.swatch.padEnd(8)} ${r.mode.padEnd(5)} ${r.hex} ${r.kept ? 'kept' : 'FALLS BACK'}  ${r.accentOnSurface} ${r.accentOnHover} ${r.thumb}  token ${r.accentToken}`);
+  // System theme: the guard runs per mode on every live flip (Amber: dark kept, light falls back).
+  {
+    const amber = CUSTOMIZE_SWATCHES.find((x) => x.name === 'Amber');
+    const appearance = { theme: 'system', accentColorLight: amber.light, accentColorDark: amber.dark };
+    const state = await bg.state('connected-active', appearance);
+    await page.media('dark');
+    await page.load({ state });
+    let p = await page.probe();
+    ok(p.tokens['--popup-accent'] === amber.dark, `Amber system/dark kept ${p.tokens['--popup-accent']}`);
+    await page.media('light');
+    await new Promise((r) => setTimeout(r, 200));
+    p = await page.probe();
+    ok(p.tokens['--popup-accent'].toLowerCase() === DEFAULT_TOKENS.light.accent.toLowerCase() && p.status.actColor === rgb(DEFAULT_TOKENS.light.accent), `Amber system dark->light falls back live ${p.tokens['--popup-accent']} ${p.status.actColor}`);
+    await page.media('dark');
+    await new Promise((r) => setTimeout(r, 200));
+    p = await page.probe();
+    ok(p.tokens['--popup-accent'] === amber.dark, `Amber system light->dark kept again ${p.tokens['--popup-accent']}`);
+  }
+
+  // ---- B1: Options page appearance (options.html, real build). Options takes the accent as sent
+  // (no popup contrast guard) and falls back to #60a5fa (Blue 400, unchanged from master) when none is sent.
+  const OPTIONS_DEFAULT = '#60a5fa';
+  const optionsProbe = () => page.evaluate(`(() => {
+    const root = document.documentElement;
+    const rs = getComputedStyle(root);
+    const save = getComputedStyle(document.querySelector('#save'));
+    return {
+      primary: root.style.getPropertyValue('--color-primary'),
+      ring: root.style.getPropertyValue('--color-ring'),
+      foreground: root.style.getPropertyValue('--color-primary-foreground'),
+      dark: root.classList.contains('dark'),
+      light: root.classList.contains('light'),
+      saveBg: save.backgroundColor,
+      popupTokens: ['--popup-accent', '--popup-accent-text'].map((n) => root.style.getPropertyValue(n)),
+    };
+  })()`);
+  const optAccent = (a, dark) => (dark ? a.accentColorDark : a.accentColorLight) ?? OPTIONS_DEFAULT;
+  const optionsCases = [
+    ['Default', {}],
+    ['Default + old accentColor', { accentColor: '#3b82f6' }],
+    ['Graphite Amber', { accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' }],
+    ['Customize Amber', { accentColorLight: '#d97706', accentColorDark: '#fbbf24' }],
+    ['Customize Rose', { accentColorLight: '#e11d48', accentColorDark: '#fb7185' }],
+  ];
+  for (const [label, extra] of optionsCases) {
+    for (const mode of ['dark', 'light']) {
+      await page.media(mode);
+      const appearance = { theme: mode, ...extra };
+      const want = optAccent(appearance, mode === 'dark');
+      await page.load({ page: 'options.html', state: await bg.state('connected-idle', appearance) });
+      const o = await optionsProbe();
+      ok(o.primary === want && o.ring === want, `options ${label}/${mode} --color-primary ${o.primary} want ${want}`);
+      ok(o.saveBg === rgb(want), `options ${label}/${mode} primary button ${o.saveBg} want ${rgb(want)}`);
+      ok(o.foreground === readable(want), `options ${label}/${mode} foreground ${o.foreground}`);
+      ok(o.dark === (mode === 'dark') && o.light === (mode === 'light'), `options ${label}/${mode} mode classes`);
+      // Options never takes the popup guard: the accent stays even where the popup falls back.
+      ok(o.primary !== '#3b82f6', `options ${label}/${mode} must not fall back to #3b82f6`);
+      // First paint: cache + appearance-preload.js alone (options.js blocked).
+      await page.load({ page: 'options.html', blockUrls: ['*options.js'], appearance, state: {} });
+      const pre = await optionsProbe();
+      ok(pre.primary === want && pre.saveBg === rgb(want), `options preload ${label}/${mode} ${pre.primary} want ${want}`);
+    }
+  }
+  // Default is #60a5fa, the master value, in both modes, and with nothing cached.
+  await page.media('light');
+  await page.load({ page: 'options.html', blockUrls: ['*options.js'], state: {} });
+  ok((await optionsProbe()).primary === '#60a5fa', 'options Default (no cache) is #60a5fa');
+  // System theme: Options follows the browser's own mode live (watchColorScheme in options/index.ts).
+  for (const [first, second] of [['dark', 'light'], ['light', 'dark']]) {
+    const appearance = { theme: 'system', accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' };
+    await page.media(first);
+    await page.load({ page: 'options.html', state: await bg.state('connected-idle', appearance) });
+    let o = await optionsProbe();
+    const wantOf = (m) => (m === 'dark' ? appearance.accentColorDark : appearance.accentColorLight);
+    ok(o.primary === wantOf(first), `options system/${first} ${o.primary}`);
+    await page.media(second);
+    await new Promise((r) => setTimeout(r, 200));
+    o = await optionsProbe();
+    ok(o.primary === wantOf(second) && o.saveBg === rgb(wantOf(second)) && o.dark === (second === 'dark'), `options system ${first}->${second} live ${o.primary} ${o.saveBg}`);
+  }
+
+  // ---- Toggle rows (Atlas 2026-12-10): the whole row toggles, exactly once; the switch stays the only focus stop.
+  {
+    await page.media('light');
+    const updates = () => page.evaluate('window.__updates');
+    const pointOf = (rowId, part) => page.evaluate(`(() => {
+      const part = ${JSON.stringify(part)};
+      const row = document.querySelector('#${rowId}');
+      const el = part === 'switch' ? row.querySelector('.switch') : part === 'icon' ? row.querySelector('.i') : part === 'label' ? row.querySelector('.lbl') : row;
+      const r = el.getBoundingClientRect();
+      return [part === 'row' ? r.x + 170 : r.x + r.width / 2, r.y + r.height / 2];
+    })()`);
+    const ROWS = [
+      { id: 'silent-download-row', toggle: 'silent-download-toggle', name: 'Silent download', key: 'downloadHandoffMode', flipped: 'ask' },
+      { id: 'extension-enabled-row', toggle: 'extension-enabled-toggle', name: 'Capture downloads', key: 'enabled', flipped: false },
+    ];
+    const withChangeCounter = () => page.evaluate(`(() => { window.__changes = 0; document.querySelectorAll('.pop .switch input').forEach((i) => i.addEventListener('change', () => { window.__changes += 1; })); })()`);
+    for (const row of ROWS) {
+      for (const part of ['row', 'label', 'icon', 'switch']) {
+        await page.load({ state: await bg.state('connected-active', undefined) });
+        await withChangeCounter();
+        const [x, y] = await pointOf(row.id, part);
+        await page.click(x, y);
+        const u = await updates();
+        const changes = await page.evaluate('window.__changes');
+        ok(u.length === 1 && u[0][row.key] === row.flipped && changes === 1, `toggle ${row.name}: click on ${part} -> ${u.length} updates, ${changes} change events ${JSON.stringify(u.map((x) => x[row.key]))} (want exactly 1, ${row.key}=${row.flipped})`);
+      }
+      // Accessible name and focus: the input is named by its row label, the row is not a focus stop.
+      await page.load({ state: await bg.state('connected-active', undefined) });
+      const a11y = await page.evaluate(`(() => {
+        const row = document.querySelector('#${row.id}');
+        const input = row.querySelector('input');
+        const label = document.getElementById(input.getAttribute('aria-labelledby'));
+        return { name: label && label.textContent.trim(), rowTabindex: row.getAttribute('tabindex'), rowRole: row.getAttribute('role'), inputs: row.querySelectorAll('input').length, type: input.type };
+      })()`);
+      ok(a11y.name === row.name && a11y.rowTabindex === null && a11y.rowRole === null && a11y.inputs === 1 && a11y.type === 'checkbox', `toggle ${row.name} accessible name/focus ${JSON.stringify(a11y)}`);
+    }
+    // Keyboard: Tab reaches each switch (and nothing else in between), Space and Enter toggle once.
+    for (const key of ['space', 'enter']) {
+      for (const row of ROWS) {
+        await page.load({ state: await bg.state('connected-active', undefined) });
+        await withChangeCounter();
+        await page.tab(ROWS.indexOf(row) + 1);
+        const focused = await page.evaluate('document.activeElement && document.activeElement.id');
+        ok(focused === row.toggle, `toggle keyboard: tab stop ${ROWS.indexOf(row) + 1} is ${focused}, want ${row.toggle}`);
+        if (key === 'space') await page.key(' ', 'Space', 32);
+        else await page.key('Enter', 'Enter', 13);
+        const u = await updates();
+        const changes = await page.evaluate('window.__changes');
+        ok(u.length === 1 && u[0][row.key] === row.flipped && changes === 1, `toggle ${row.name}: ${key} -> ${u.length} updates, ${changes} change events`);
+      }
+    }
+    // Disabled rows stay inert: capture off disables Silent download; "updating" disables both.
+    await page.load({ state: await bg.state('capture-off', undefined) });
+    await withChangeCounter();
+    for (const part of ['row', 'label', 'icon', 'switch']) {
+      const [x, y] = await pointOf('silent-download-row', part);
+      await page.click(x, y);
+    }
+    ok((await updates()).length === 0 && (await page.evaluate('window.__changes')) === 0, 'disabled Silent download row (capture off) ignores clicks');
+    const stillOff = await page.evaluate("document.querySelector('#silent-download-toggle').checked");
+    ok(stillOff === false, 'disabled Silent download row did not change');
+    await page.load({ state: await bg.state('connected-active', undefined), hangPing: true });
+    await withChangeCounter();
+    for (const row of ROWS) for (const part of ['row', 'switch']) {
+      const [x, y] = await pointOf(row.id, part);
+      await page.click(x, y);
+    }
+    ok((await updates()).length === 0 && (await page.evaluate('window.__changes')) === 0, 'updating (disabled) rows ignore clicks');
+    // Space/Enter on a disabled switch: it cannot take focus, so nothing is sent.
+    await page.tab(1);
+    await page.key(' ', 'Space', 32);
+    await page.key('Enter', 'Enter', 13);
+    ok((await updates()).length === 0, 'keyboard does nothing while the rows are disabled');
   }
 } finally {
   await page.close();

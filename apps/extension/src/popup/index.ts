@@ -153,6 +153,29 @@ extensionEnabledToggle?.addEventListener('change', () => {
   void patchSettings({ enabled: extensionEnabledToggle.checked });
 });
 
+/**
+ * The whole toggle row toggles (Atlas 2026-12-10). The switch input stays the one
+ * focusable control, so Space works natively and Enter is added here. A click on
+ * the switch itself already toggles through its label, so only clicks elsewhere on
+ * the row are forwarded, which keeps a click to exactly one change.
+ */
+function wireToggleRow(rowId: string, toggle: HTMLInputElement | null): void {
+  if (!toggle) return;
+  document.querySelector<HTMLElement>(rowId)?.addEventListener('click', (event) => {
+    if (toggle.disabled) return;
+    if (event.target instanceof Element && event.target.closest('.switch')) return;
+    toggle.click();
+  });
+  toggle.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    toggle.click();
+  });
+}
+
+wireToggleRow('#silent-download-row', silentDownloadToggle);
+wireToggleRow('#extension-enabled-row', extensionEnabledToggle);
+
 watchColorScheme();
 
 // Background may refresh appearance on connection health / ping — apply without polling.

@@ -102,8 +102,9 @@ try {
     assert.equal(appearance.accentForMode(s, true), '#e5a63b');
     assert.equal(appearance.accentForMode(s, false), '#8a5a00');
     assert.equal(appearance.accentForMode({ theme: 'dark' }, true), undefined);
-    // Options page keeps its own fallback.
-    assert.equal(appearance.normalizeAccentColor(undefined), '#3b82f6');
+    // Options page Default accent: Blue 400, unchanged from master (Atlas 2026-12-10).
+    assert.equal(appearance.normalizeAccentColor(undefined), '#60a5fa');
+    assert.equal(appearance.DEFAULT_ACCENT_COLOR, '#60a5fa'); // Options Default, same as master
 
     const calls = [];
     const fakeRoot = {
@@ -112,7 +113,7 @@ try {
         removeProperty: (k) => calls.push(['remove', k]),
       },
     };
-    appearance.applyPopupAccent(fakeRoot, undefined);
+    appearance.applyPopupAccent(fakeRoot, undefined, true);
     assert.deepEqual(calls, [
       ['remove', '--popup-accent'],
       ['remove', '--popup-accent-text'],
@@ -120,7 +121,7 @@ try {
       ['remove', '--popup-accent-contrast'],
     ]);
     calls.length = 0;
-    appearance.applyPopupAccent(fakeRoot, '#e5a63b');
+    appearance.applyPopupAccent(fakeRoot, '#e5a63b', true);
     assert.deepEqual(calls, [
       ['set', '--popup-accent', '#e5a63b'],
       ['set', '--popup-accent-text', '#e5a63b'],
@@ -128,8 +129,75 @@ try {
       ['set', '--popup-accent-contrast', '#0a0f14'],
     ]);
     calls.length = 0;
-    appearance.applyPopupAccent(fakeRoot, '#8a5a00');
+    appearance.applyPopupAccent(fakeRoot, '#8a5a00', false);
     assert.deepEqual(calls.at(-1), ['set', '--popup-accent-contrast', '#ffffff']);
+  });
+
+  const REMOVED = [
+    ['remove', '--popup-accent'],
+    ['remove', '--popup-accent-text'],
+    ['remove', '--popup-focus-ring'],
+    ['remove', '--popup-accent-contrast'],
+  ];
+  function applied(hex, dark) {
+    const calls = [];
+    appearance.applyPopupAccent(
+      { style: { setProperty: (k, v) => calls.push(['set', k, v]), removeProperty: (k) => calls.push(['remove', k]) } },
+      hex,
+      dark,
+    );
+    return calls;
+  }
+
+  test('B3 Customize Amber #d97706 in light mode falls back to the Default tokens', () => {
+    assert.equal(appearance.popupAccentIsSafe('#d97706', false), false);
+    assert.deepEqual(applied('#d97706', false), REMOVED);
+    // The same swatch in dark mode (#fbbf24) is fine and kept unchanged.
+    assert.deepEqual(applied('#fbbf24', true)[0], ['set', '--popup-accent', '#fbbf24']);
+  });
+
+  test('B3 Customize Rose dark #fb7185 falls back (thumb 2.69:1), light #e11d48 falls back on hover', () => {
+    assert.ok(appearance.contrastRatio('#0a0a0a', '#fb7185') < 3 || appearance.contrastRatio('#ffffff', '#fb7185') < 3);
+    assert.deepEqual(applied('#fb7185', true), REMOVED);
+    assert.deepEqual(applied('#e11d48', false), REMOVED);
+  });
+
+  test('B3 a passing named-preset accent is kept as sent, never adjusted', () => {
+    const named = [
+      ['#e5a63b', true], ['#8a5a00', false], ['#3fc1ba', true], ['#0a6c68', false], ['#8fa8ff', true], ['#2f54d6', false],
+      ['#d3a1d6', true], ['#7b3f7e', false], ['#6ac059', true], ['#296e1c', false], ['#e08a4f', true], ['#a8501c', false],
+    ];
+    for (const [hex, dark] of named) {
+      const calls = applied(hex, dark);
+      assert.deepEqual(calls[0], ['set', '--popup-accent', hex], `${hex} ${dark ? 'dark' : 'light'}`);
+      assert.deepEqual(calls[1], ['set', '--popup-accent-text', hex]);
+    }
+  });
+
+  test('B3 all 8 Customize swatches, both modes (the exact table the browser test also checks)', () => {
+    const swatches = {
+      Blue: ['#60a5fa', '#2563eb'], Cyan: ['#22d3ee', '#0891b2'], Emerald: ['#34d399', '#059669'], Amber: ['#fbbf24', '#d97706'],
+      Rose: ['#fb7185', '#e11d48'], Violet: ['#a78bfa', '#7c3aed'], Orange: ['#fb923c', '#ea580c'], Slate: ['#d1d5db', '#374151'],
+    };
+    const fallsBack = { dark: ['Rose'], light: ['Blue', 'Cyan', 'Emerald', 'Amber', 'Rose', 'Orange'] };
+    for (const [name, [dark, light]] of Object.entries(swatches)) {
+      assert.equal(!appearance.popupAccentIsSafe(dark, true), fallsBack.dark.includes(name), `${name} dark ${dark}`);
+      assert.equal(!appearance.popupAccentIsSafe(light, false), fallsBack.light.includes(name), `${name} light ${light}`);
+    }
+  });
+
+  test('B3 the guard backdrops equal the Default popup surface and hover tokens in theme.css', () => {
+    const block = (selector) => {
+      const m = css.match(new RegExp(`${selector.replace(/[.:()]/g, '\\$&')}\\s*\\{([^}]*)\\}`));
+      assert.ok(m, selector);
+      return m[1];
+    };
+    const token = (body, name) => body.match(new RegExp(`${name}:\\s*(#[0-9A-Fa-f]{6})`))[1].toLowerCase();
+    for (const [mode, sel] of [['light', ':root.light'], ['dark', ':root.dark']]) {
+      const body = block(sel);
+      assert.equal(token(body, '--popup-surface'), appearance.POPUP_ACCENT_BACKDROPS[mode].surface, `${mode} surface`);
+      assert.equal(token(body, '--popup-hover'), appearance.POPUP_ACCENT_BACKDROPS[mode].hover, `${mode} hover`);
+    }
   });
 
   // Token blocks: light in `:root` and `:root.light`, dark in `:root.dark` and

@@ -44,6 +44,23 @@ export function presetAccents() {
   ];
 }
 
+/**
+ * The 8 Customize swatches and the accent the desktop sends for each, as `#rrggbb`
+ * (src/appearance.rs `resolve_accent_color`: scale 400 dark / 600 light; Slate is
+ * gray 300 / 700). Values are gpui-component 0.5.1 `default-colors.json` (Cargo.lock);
+ * the Rust test `extension_dto_sends_each_customize_swatch_hex` pins the same hex.
+ */
+export const CUSTOMIZE_SWATCHES = [
+  { name: 'Blue', dark: '#60a5fa', light: '#2563eb' },
+  { name: 'Cyan', dark: '#22d3ee', light: '#0891b2' },
+  { name: 'Emerald', dark: '#34d399', light: '#059669' },
+  { name: 'Amber', dark: '#fbbf24', light: '#d97706' },
+  { name: 'Rose', dark: '#fb7185', light: '#e11d48' },
+  { name: 'Violet', dark: '#a78bfa', light: '#7c3aed' },
+  { name: 'Orange', dark: '#fb923c', light: '#ea580c' },
+  { name: 'Slate', dark: '#d1d5db', light: '#374151' },
+];
+
 // ------------------------------------------------- real background states
 
 const queue = (active, total) => ({ total, active, attention: 0, queued: 0, downloading: active, completed: total - active, failed: 0 });
@@ -242,7 +259,8 @@ export async function openBrowser(distDir) {
     }
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const url = `http://127.0.0.1:${server.address().port}/popup.html`;
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const url = `${origin}/popup.html`;
 
   const profile = mkdtempSync(join(tmpdir(), 'popup-chrome-'));
   const chrome = spawn(findChrome(), [
@@ -293,12 +311,12 @@ export async function openBrowser(distDir) {
     async media(scheme, reducedMotion = 'reduce') {
       await S('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }, { name: 'prefers-reduced-motion', value: reducedMotion }] });
     },
-    /** Load the popup with a stubbed runtime; resolves once the popup has asked for its state. */
+    /** Load the popup (or `stub.page`, e.g. `options.html`) with a stubbed runtime; resolves once it has asked for its state. */
     async load(stub) {
       if (scriptId) await S('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId });
       ({ identifier: scriptId } = await S('Page.addScriptToEvaluateOnNewDocument', { source: stubSource(stub) }));
       await S('Network.setBlockedURLs', { urls: stub.blockUrls ?? [] });
-      await S('Page.navigate', { url });
+      await S('Page.navigate', { url: `${origin}/${stub.page ?? 'popup.html'}` });
       const want = stub.blockUrls ? null : (stub.hangMessages ? 'popup_get_state' : 'popup_ping');
       for (let i = 0; want && i < 200; i += 1) {
         const seen = await page.evaluate(`(window.__messages || []).includes(${JSON.stringify(want)})`).catch(() => false);
@@ -308,12 +326,31 @@ export async function openBrowser(distDir) {
       await page.evaluate('document.fonts.ready.then(() => new Promise((r) => setTimeout(r, 30)))');
     },
     async mouse(x, y) { await S('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }); },
+    async click(x, y) {
+      await S('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+      await S('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+      await S('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+      await new Promise((r) => setTimeout(r, 60));
+    },
+    async key(key, code, vk) {
+      await S('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, ...(key === ' ' ? { text: ' ' } : key === 'Enter' ? { text: '\r' } : {}) });
+      await S('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk });
+      await new Promise((r) => setTimeout(r, 60));
+    },
     async tab(times) {
       for (let i = 0; i < times; i += 1) {
         await S('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
         await S('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
       }
       await new Promise((r) => setTimeout(r, 60));
+    },
+    /** Resize the emulated viewport (the popup tests use 320 wide; the Options page is wider). */
+    async viewport(width, height) {
+      await S('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    },
+    async shotFull(width, height) {
+      const r = await S('Page.captureScreenshot', { format: 'png', clip: { x: 0, y: 0, width, height, scale: 1 } });
+      return Buffer.from(r.data, 'base64');
     },
     async shot(height) {
       const r = await S('Page.captureScreenshot', { format: 'png', clip: { x: 0, y: 0, width: 320, height, scale: 1 } });
@@ -342,8 +379,10 @@ function stubSource(stub) {
       else if (cfg.appearance) localStorage.setItem('rusticdl-appearance', JSON.stringify(cfg.appearance));
     } catch {}
     window.__messages = [];
+    window.__updates = [];
     const reply = (msg) => {
       window.__messages.push(msg.type);
+      if (msg.type === 'extension_settings_update') window.__updates.push(msg.settings);
       if (cfg.hangMessages || (cfg.hangPing && msg.type === 'popup_ping')) return new Promise(() => {});
       return Promise.resolve(JSON.parse(JSON.stringify(cfg.state)));
     };
@@ -410,5 +449,6 @@ function probeFn() {
     hint: document.querySelectorAll('.hint').length,
     iconOnlyControls: [...pop.querySelectorAll('button, input')].filter((el) => !el.getAttribute('aria-labelledby') && !el.textContent.trim()).length,
     messages: window.__messages || [],
+    bodyWidth: document.body.getBoundingClientRect().width,
   };
 }

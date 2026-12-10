@@ -1832,6 +1832,32 @@ mod tests {
     }
 
     #[test]
+    fn extension_dto_sends_each_customize_swatch_hex() {
+        // Exact hex per swatch and mode (400 dark / 600 light; Slate is gray 300 / 700).
+        // The extension tests (popup-harness.mjs CUSTOMIZE_SWATCHES) pin the same table.
+        let table = [
+            (AccentPreset::Blue, "#60a5fa", "#2563eb"),
+            (AccentPreset::Cyan, "#22d3ee", "#0891b2"),
+            (AccentPreset::Emerald, "#34d399", "#059669"),
+            (AccentPreset::Amber, "#fbbf24", "#d97706"),
+            (AccentPreset::Rose, "#fb7185", "#e11d48"),
+            (AccentPreset::Violet, "#a78bfa", "#7c3aed"),
+            (AccentPreset::Orange, "#fb923c", "#ea580c"),
+            (AccentPreset::Slate, "#d1d5db", "#374151"),
+        ];
+        for (accent_preset, dark_hex, light_hex) in table {
+            let s = Settings {
+                theme_preset: Some(ThemePreset::Custom),
+                accent_preset,
+                ..Settings::default()
+            };
+            let dto = appearance_settings_dto(&s);
+            assert_eq!(dto["accentColorDark"], dark_hex, "{accent_preset:?}");
+            assert_eq!(dto["accentColorLight"], light_hex, "{accent_preset:?}");
+        }
+    }
+
+    #[test]
     fn extension_dto_sends_the_customize_accent_per_variant() {
         let s = Settings {
             theme_preset: Some(ThemePreset::Custom),

@@ -1029,6 +1029,10 @@ input[type="search"]:focus {
   background: var(--popup-pressed);
 }
 
+.pop .li:has(input:not(:disabled)) {
+  cursor: pointer;
+}
+
 .pop button.li:disabled {
   cursor: default;
   opacity: var(--popup-disabled-opacity);

@@ -5,7 +5,7 @@
  */
 (function () {
   const CACHE_KEY = 'rusticdl-appearance';
-  const DEFAULT_ACCENT_COLOR = '#3b82f6';
+  const DEFAULT_ACCENT_COLOR = '#60a5fa';
   // Never connected: light theme and no desktop accent (popup keeps Default preset tokens).
   const DEFAULT_APPEARANCE = { theme: 'light' };
   const root = document.documentElement;
@@ -54,6 +54,36 @@
     return luminance > 0.58 ? '#0a0f14' : '#ffffff';
   }
 
+  // Same rule as popupAccentIsSafe() in appearance.ts (Default popup surface and hover per mode).
+  const BACKDROPS = {
+    light: { surface: '#ffffff', hover: '#eaeaea' },
+    dark: { surface: '#0a0a0a', hover: '#262626' },
+  };
+
+  function relativeLuminance(hex) {
+    function channel(offset) {
+      const value = Number.parseInt(hex.slice(offset, offset + 2), 16) / 255;
+      return value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
+  }
+
+  function contrastRatio(a, b) {
+    const x = relativeLuminance(a);
+    const y = relativeLuminance(b);
+    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+  }
+
+  function popupAccentIsSafe(accent, isDark) {
+    if (!accent) return false;
+    const backdrop = BACKDROPS[isDark ? 'dark' : 'light'];
+    return (
+      contrastRatio(accent, backdrop.surface) >= 4.5
+      && contrastRatio(accent, backdrop.hover) >= 4.5
+      && contrastRatio(readableForegroundForHex(accent), accent) >= 3
+    );
+  }
+
   const settings = cachedAppearance();
   const dark =
     settings.theme === 'dark'
@@ -84,7 +114,7 @@
 
   // Popup accent tokens (POPUP-SPEC.md §3): desktop accent or Default preset values.
   const popupAccent = desktopAccent;
-  if (popupAccent) {
+  if (popupAccent && popupAccentIsSafe(popupAccent, dark)) {
     root.style.setProperty('--popup-accent', popupAccent);
     root.style.setProperty('--popup-accent-text', popupAccent);
     root.style.setProperty('--popup-focus-ring', popupAccent);
