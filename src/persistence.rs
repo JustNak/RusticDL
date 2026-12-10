@@ -371,9 +371,11 @@ mod tests {
             ThemePreset::Default,
             "missing settings.json"
         );
-        let mut s = Settings::default();
-        s.theme = AppTheme::Dark;
-        s.theme_preset = Some(ThemePreset::GraphiteAmber);
+        let s = Settings {
+            theme: AppTheme::Dark,
+            theme_preset: Some(ThemePreset::GraphiteAmber),
+            ..Settings::default()
+        };
         save_settings(&paths, &s).unwrap();
         let raw = fs::read_to_string(&paths.settings).unwrap();
         assert!(raw.contains("\"themePreset\": \"graphite_amber\""), "{raw}");

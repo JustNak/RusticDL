@@ -588,9 +588,11 @@ mod tests {
         ];
         assert_eq!(names.map(|(p, _)| p), ThemePreset::ALL);
         for (preset, name) in names {
-            let mut s = Settings::default();
-            s.theme = AppTheme::System;
-            s.theme_preset = Some(preset);
+            let s = Settings {
+                theme: AppTheme::System,
+                theme_preset: Some(preset),
+                ..Settings::default()
+            };
             let json = serde_json::to_value(&s).unwrap();
             assert_eq!(json["themePreset"], name);
             assert_eq!(json["theme"], "system");
@@ -603,8 +605,10 @@ mod tests {
     #[test]
     fn defaults_and_reset_use_default_preset() {
         assert_eq!(Settings::default().active_preset(), ThemePreset::Default);
-        let mut s = Settings::default();
-        s.theme_preset = Some(ThemePreset::Copper);
+        let mut s = Settings {
+            theme_preset: Some(ThemePreset::Copper),
+            ..Settings::default()
+        };
         s.reset_appearance();
         assert_eq!(s.theme_preset, Some(ThemePreset::Default));
     }
