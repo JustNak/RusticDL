@@ -336,29 +336,286 @@ async fn accept_single_connection(
 }
 
 #[cfg(unix)]
+pub(crate) fn ensure_private_socket_dir(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    if dir.as_os_str().is_empty() {
+        return Err("IPC socket directory path is empty".into());
+    }
+
+    let my_uid = unsafe { libc::getuid() };
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "Refusing to use non-directory or symlink IPC socket directory {}",
+                    dir.display()
+                ));
+            }
+            if meta.uid() != my_uid {
+                return Err(format!(
+                    "Refusing to use IPC socket directory {} owned by uid {} (expected {})",
+                    dir.display(),
+                    meta.uid(),
+                    my_uid
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir).map_err(|create_err| {
+                format!(
+                    "Could not create IPC socket directory {}: {create_err}",
+                    dir.display()
+                )
+            })?;
+        }
+        Err(error) => {
+            return Err(format!(
+                "Could not inspect IPC socket directory {}: {error}",
+                dir.display()
+            ));
+        }
+    }
+
+    let meta = std::fs::symlink_metadata(dir).map_err(|error| {
+        format!(
+            "Could not verify IPC socket directory {}: {error}",
+            dir.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "Refusing to use non-directory or symlink IPC socket directory {}",
+            dir.display()
+        ));
+    }
+    if meta.uid() != my_uid {
+        return Err(format!(
+            "Refusing to use IPC socket directory {} owned by uid {} (expected {})",
+            dir.display(),
+            meta.uid(),
+            my_uid
+        ));
+    }
+
+    if (meta.mode() & 0o777) != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
+            format!(
+                "Could not set 0700 permissions on IPC socket directory {}: {error}",
+                dir.display()
+            )
+        })?;
+        let verified = std::fs::symlink_metadata(dir).map_err(|error| {
+            format!(
+                "Could not re-verify IPC socket directory {}: {error}",
+                dir.display()
+            )
+        })?;
+        if verified.file_type().is_symlink()
+            || !verified.is_dir()
+            || verified.uid() != my_uid
+            || (verified.mode() & 0o077) != 0
+        {
+            return Err(format!(
+                "IPC socket directory {} did not retain private 0700 permissions",
+                dir.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_stale_socket_if_owned(socket_path: &std::path::Path, my_uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    match std::fs::symlink_metadata(socket_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "Could not inspect existing IPC socket {}: {error}",
+            socket_path.display()
+        )),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                return Err(format!(
+                    "Refusing to remove non-socket or symlink at IPC socket path {}",
+                    socket_path.display()
+                ));
+            }
+            if meta.uid() != my_uid {
+                return Err(format!(
+                    "Refusing to remove IPC socket {} owned by uid {} (expected {})",
+                    socket_path.display(),
+                    meta.uid(),
+                    my_uid
+                ));
+            }
+            std::fs::remove_file(socket_path).map_err(|error| {
+                format!(
+                    "Could not remove stale IPC socket {}: {error}",
+                    socket_path.display()
+                )
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn connect_verified_unix_socket(
+    socket_path: &str,
+) -> Result<std::os::unix::net::UnixStream, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::net::UnixStream;
+
+    let path = std::path::Path::new(socket_path);
+    let my_uid = unsafe { libc::getuid() };
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| format!("IPC socket path {} has no parent directory", path.display()))?;
+
+    let parent_meta = std::fs::symlink_metadata(parent).map_err(|error| {
+        format!(
+            "Could not inspect IPC socket directory {}: {error}",
+            parent.display()
+        )
+    })?;
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || parent_meta.uid() != my_uid
+        || (parent_meta.mode() & 0o077) != 0
+    {
+        return Err(format!(
+            "Refusing to connect through insecure IPC socket directory {}",
+            parent.display()
+        ));
+    }
+
+    let socket_meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not inspect IPC socket {}: {error}", path.display()))?;
+    if socket_meta.file_type().is_symlink()
+        || !socket_meta.file_type().is_socket()
+        || socket_meta.uid() != my_uid
+        || (socket_meta.mode() & 0o077) != 0
+    {
+        return Err(format!(
+            "Refusing to connect to insecure IPC socket {}",
+            path.display()
+        ));
+    }
+
+    let stream = UnixStream::connect(path).map_err(|error| {
+        format!(
+            "Could not connect to IPC socket {}: {error}",
+            path.display()
+        )
+    })?;
+    verify_unix_peer_uid(&stream, my_uid)?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
+fn verify_unix_peer_uid(
+    stream: &std::os::unix::net::UnixStream,
+    expected_uid: u32,
+) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+
+    let fd = stream.as_raw_fd();
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        let mut euid: libc::uid_t = u32::MAX;
+        let mut egid: libc::gid_t = u32::MAX;
+        let rc = unsafe { libc::getpeereid(fd, &mut euid, &mut egid) };
+        if rc != 0 {
+            return Err(format!(
+                "Could not verify IPC socket peer UID: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if euid != expected_uid {
+            return Err(format!(
+                "Refusing IPC socket peer owned by uid {euid} (expected {expected_uid})"
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+            return Err(format!(
+                "Could not verify IPC socket peer UID: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if cred.uid != expected_uid {
+            return Err(format!(
+                "Refusing IPC socket peer owned by uid {} (expected {expected_uid})",
+                cred.uid
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        let _ = (fd, expected_uid);
+        Err("Peer UID verification is unsupported on this platform".into())
+    }
+}
+
+#[cfg(unix)]
 async fn run_unix_socket_server(bridge: IpcBridge) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 
     let path = crate::branding::ipc_transport_path();
     let socket_path = std::path::Path::new(&path);
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
+    let my_uid = unsafe { libc::getuid() };
+    let parent = socket_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| {
             format!(
-                "Could not create IPC socket directory {}: {error}",
-                parent.display()
-            )
-        })?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-    }
-    if socket_path.exists() {
-        std::fs::remove_file(socket_path).map_err(|error| {
-            format!(
-                "Could not remove stale IPC socket {}: {error}",
+                "IPC socket path {} has no parent directory",
                 socket_path.display()
             )
         })?;
-    }
+
+    ensure_private_socket_dir(parent)?;
+    remove_stale_socket_if_owned(socket_path, my_uid)?;
 
     let listener = UnixListener::bind(socket_path).map_err(|error| {
         format!(
@@ -366,11 +623,57 @@ async fn run_unix_socket_server(bridge: IpcBridge) -> Result<(), String> {
             socket_path.display()
         )
     })?;
-    let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
+    if let Err(error) =
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+    {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(format!(
+            "Could not set 0600 permissions on unix socket {}: {error}",
+            socket_path.display()
+        ));
+    }
+    let socket_meta = match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            let _ = std::fs::remove_file(socket_path);
+            return Err(format!(
+                "Could not verify unix socket {}: {error}",
+                socket_path.display()
+            ));
+        }
+    };
+    if socket_meta.file_type().is_symlink()
+        || !socket_meta.file_type().is_socket()
+        || socket_meta.uid() != my_uid
+        || (socket_meta.mode() & 0o077) != 0
+    {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(format!(
+            "Unix socket {} did not retain private 0600 permissions",
+            socket_path.display()
+        ));
+    }
 
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
+                match stream.peer_cred() {
+                    Ok(cred) if cred.uid() == my_uid => {}
+                    Ok(cred) => {
+                        eprintln!(
+                            "[ipc] rejected unix socket client with uid {} (expected {})",
+                            cred.uid(),
+                            my_uid
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[ipc] rejected unix socket client without verifiable peer credentials: {error}"
+                        );
+                        continue;
+                    }
+                }
                 let bridge = bridge.clone();
                 tokio::spawn(async move {
                     if let Err(error) = handle_connected_stream(stream, bridge).await {
@@ -569,5 +872,83 @@ mod tests {
             !saw_everyone,
             "Everyone must not have an ACE on \\\\.\\pipe\\rusticdl.v1"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_dir_hardening_tightens_permissions_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("rdl-d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target = root.join("p");
+        let link = root.join("l");
+        std::fs::create_dir_all(&target).expect("create target dir");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+        symlink(&target, &link).expect("create symlink");
+
+        ensure_private_socket_dir(&target).expect("tighten owned dir to 0700");
+        let mode = std::fs::symlink_metadata(&target)
+            .expect("stat target")
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        assert!(
+            ensure_private_socket_dir(&link).is_err(),
+            "symlinked socket directory must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_client_verification_rejects_insecure_dir_socket_and_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        let root = std::env::temp_dir().join(format!("rdl-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("d");
+        ensure_private_socket_dir(&dir).expect("private dir");
+        let sock = dir.join("s.sock");
+        let _listener = UnixListener::bind(&sock).expect("bind socket");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+
+        let sock_str = sock.to_string_lossy().into_owned();
+        assert!(
+            connect_verified_unix_socket(&sock_str).is_ok(),
+            "0700 dir + 0600 same-user socket should connect"
+        );
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod dir 0755");
+        assert!(
+            connect_verified_unix_socket(&sock_str).is_err(),
+            "group/world-accessible socket dir must be rejected"
+        );
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore dir 0700");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod sock 0644");
+        assert!(
+            connect_verified_unix_socket(&sock_str).is_err(),
+            "group/world-accessible socket file must be rejected"
+        );
+
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
+            .expect("restore sock 0600");
+        let link = dir.join("a.sock");
+        symlink(&sock, &link).expect("symlink socket");
+        assert!(
+            connect_verified_unix_socket(&link.to_string_lossy()).is_err(),
+            "symlinked socket path must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

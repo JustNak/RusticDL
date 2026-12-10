@@ -83,12 +83,18 @@ pub const NATIVE_HOST_BIN_NAME: &str = "rusticdl-native-host";
 #[allow(dead_code)] // referenced from the Windows IPC server
 pub const PIPE_NAME: &str = r"\\.\pipe\rusticdl.v1";
 
-/// Unix socket file name under `$XDG_RUNTIME_DIR` (or `/tmp/rusticdl-$UID`).
+/// Unix socket file name under `$XDG_RUNTIME_DIR` (Linux) or the user's
+/// private runtime/cache directory (e.g. `~/Library/Caches/RusticDL` on macOS).
 pub const UNIX_SOCKET_FILE: &str = "rusticdl.v1.sock";
+
+/// Conservative ceiling for Unix domain socket paths (`sun_path` is 104 bytes on macOS).
+#[cfg(unix)]
+const UNIX_SOCKET_MAX_PATH_BYTES: usize = 100;
 
 /// Transport path the native host and desktop use to talk.
 ///
-/// Windows: named pipe. Unix: `$XDG_RUNTIME_DIR/rusticdl.v1.sock`.
+/// Windows: named pipe. Linux: `$XDG_RUNTIME_DIR/rusticdl.v1.sock` (fallback
+/// `~/.cache/rusticdl/rusticdl.v1.sock`). macOS: `~/Library/Caches/RusticDL/rusticdl.v1.sock`.
 /// Override with `RUSTICDL_PIPE_PATH`.
 pub fn ipc_transport_path() -> String {
     if let Ok(path) = std::env::var("RUSTICDL_PIPE_PATH") {
@@ -133,7 +139,68 @@ fn runtime_dir() -> std::path::PathBuf {
             return std::path::PathBuf::from(trimmed);
         }
     }
-    std::path::PathBuf::from(format!("/tmp/rusticdl-{}", unix_uid()))
+    if let Some(home) = user_home_dir() {
+        #[cfg(target_os = "macos")]
+        let preferred = home.join("Library").join("Caches").join(APP_DATA_DIR_NAME);
+        #[cfg(not(target_os = "macos"))]
+        let preferred = home.join(".cache").join("rusticdl");
+
+        if preferred.join(UNIX_SOCKET_FILE).as_os_str().len() <= UNIX_SOCKET_MAX_PATH_BYTES {
+            return preferred;
+        }
+        return home.join(".rusticdl");
+    }
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        let tmp_str = tmpdir.to_string_lossy();
+        let trimmed = tmp_str.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed).join(format!("rusticdl-{}", unix_uid()));
+        }
+    }
+    std::path::PathBuf::from(format!(".rusticdl-{}", unix_uid()))
+}
+
+#[cfg(unix)]
+fn user_home_dir() -> Option<std::path::PathBuf> {
+    if let Some(home) = std::env::var_os("HOME") {
+        let trimmed = home.to_string_lossy();
+        if !trimmed.trim().is_empty() {
+            return Some(std::path::PathBuf::from(trimmed.trim()));
+        }
+    }
+    passwd_home_dir()
+}
+
+#[cfg(unix)]
+fn passwd_home_dir() -> Option<std::path::PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    let uid = unix_uid();
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return None;
+    }
+    let pwd = unsafe { pwd.assume_init() };
+    if pwd.pw_dir.is_null() {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(OsStr::from_bytes(bytes)))
 }
 
 #[cfg(unix)]
@@ -181,8 +248,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
     #[test]
     fn unix_socket_path_uses_xdg_runtime_dir() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os("XDG_RUNTIME_DIR");
         std::env::set_var("XDG_RUNTIME_DIR", "/run/user/1000");
         let path = unix_socket_path();
@@ -197,7 +268,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn unix_socket_path_without_xdg_runtime_dir_avoids_shared_tmp() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+        let prev_home = std::env::var_os("HOME");
+        std::env::remove_var("XDG_RUNTIME_DIR");
+        std::env::set_var("HOME", "/Users/alice");
+        let path = unix_socket_path();
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+        match prev_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        assert!(
+            !path.starts_with("/tmp/"),
+            "default Unix socket path must not live under shared /tmp: {path}"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            path,
+            "/Users/alice/Library/Caches/RusticDL/rusticdl.v1.sock"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(path, "/Users/alice/.cache/rusticdl/rusticdl.v1.sock");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn ipc_transport_path_honors_override() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os("RUSTICDL_PIPE_PATH");
         std::env::set_var("RUSTICDL_PIPE_PATH", "/tmp/custom-rusticdl.sock");
         let path = ipc_transport_path();

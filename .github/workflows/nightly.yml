@@ -83,7 +83,7 @@ jobs:
           echo "Nightly ${version} (tag ${tag}, skip=${skip})"
 
   release-windows:
-    name: Build & publish nightly (Windows)
+    name: Build nightly (Windows)
     needs: decide
     if: github.repository == 'JustNak/RusticDL' && github.ref == 'refs/heads/master' && needs.decide.result == 'success' && needs.decide.outputs.skip != 'true'
     runs-on: windows-latest
@@ -129,84 +129,23 @@ jobs:
           $ErrorActionPreference = "Stop"
           powershell -ExecutionPolicy Bypass -File scripts/package-release-assets.ps1
 
-      - name: Upload Windows SHA256SUMS line
+      - name: Upload Windows nightly assets
         uses: actions/upload-artifact@v4
         with:
-          name: windows-sha256sums
-          path: dist-release/SHA256SUMS.windows
-          if-no-files-found: error
-
-      - name: Create nightly GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.decide.outputs.tag }}
-          name: Nightly ${{ needs.decide.outputs.version }}
-          prerelease: true
-          make_latest: false
-          generate_release_notes: true
-          target_commitish: ${{ github.sha }}
-          files: |
+          name: nightly-assets-windows
+          path: |
             dist-release/RusticDL-windows-x64-setup.exe
             dist-release/RusticDL-windows-x64.zip
             dist-release/RusticDL-full-windows-x64.zip
             dist-release/extension-chromium.zip
             dist-release/extension-firefox.zip
-          body: |
-            ## RusticDL ${{ needs.decide.outputs.version }}
-
-            **Nightly** pre-release from `master` (`${{ github.sha }}`) for testing upcoming changes before a Stable cut.
-
-            These builds can break. Prefer **Stable** unless you are trying new work.
-
-            In the app: **Settings → General → Update channel → Nightly**, then check for updates.
-
-            ### Downloads
-            | Asset | Contents |
-            | --- | --- |
-            | **RusticDL-windows-x64-setup.exe** | **Recommended** — NSIS installer (app + native host + browser host registration) |
-            | **RusticDL-windows-x64.zip** | Portable desktop app only |
-            | **RusticDL-full-windows-x64.zip** | Portable app + native host + scripts + extensions |
-            | **RusticDL-linux-x64.tar.gz** | Linux app + native host + updater + install.sh |
-            | **RusticDL-macos-arm64.tar.gz** | macOS (Apple Silicon) `RusticDL.app` + native host + updater + install-macos.sh |
-            | **SHA256SUMS** | GNU sha256sum listing (Linux tarball + Windows setup.exe + macOS tarball) |
-            | **extension-chromium.zip** | Chromium / Edge / Brave extension |
-            | **extension-firefox.zip** | Firefox extension |
-
-            ### Quick start
-            1. Download **RusticDL-windows-x64-setup.exe**
-            2. Run the installer (per-user, no admin required)
-            3. Launch RusticDL from the Start Menu
-
-            To return to Stable: Settings → General → Update channel → Stable, then check for updates.
-
-            **License:** MIT — commercial use allowed; keep attribution (copyright notice).
-
-      - name: Prune old nightly releases
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $keep = 14
-          $rels = gh release list --limit 50 --json tagName,createdAt,isPrerelease,isDraft | ConvertFrom-Json
-          $nightlies = @(
-            $rels |
-              Where-Object { $_.isPrerelease -and -not $_.isDraft -and $_.tagName -match '-nightly\.' } |
-              Sort-Object createdAt -Descending
-          )
-          if ($nightlies.Count -le $keep) {
-            Write-Host "Keeping all $($nightlies.Count) nightly releases (limit $keep)."
-            return
-          }
-          $nightlies | Select-Object -Skip $keep | ForEach-Object {
-            Write-Host "Deleting old nightly $($_.tagName)"
-            gh release delete $_.tagName --yes --cleanup-tag
-          }
+            dist-release/SHA256SUMS.windows
+          if-no-files-found: error
 
   release-macos:
-    name: Build & publish nightly (macOS)
-    needs: [decide, release-windows]
-    if: github.repository == 'JustNak/RusticDL' && github.ref == 'refs/heads/master' && needs.decide.result == 'success' && needs.decide.outputs.skip != 'true' && needs.release-windows.result == 'success'
+    name: Build nightly (macOS)
+    needs: decide
+    if: github.repository == 'JustNak/RusticDL' && github.ref == 'refs/heads/master' && needs.decide.result == 'success' && needs.decide.outputs.skip != 'true'
     runs-on: macos-latest
     env:
       RUSTICDL_VERSION: ${{ needs.decide.outputs.version }}
@@ -243,24 +182,19 @@ jobs:
       - name: Package macOS tarball
         run: bash scripts/package-macos.sh
 
-      - name: Upload macOS SHA256SUMS line
+      - name: Upload macOS nightly assets
         uses: actions/upload-artifact@v4
         with:
-          name: macos-sha256sums
-          path: dist-release/SHA256SUMS.macos
+          name: nightly-assets-macos
+          path: |
+            dist-release/RusticDL-macos-arm64.tar.gz
+            dist-release/SHA256SUMS.macos
           if-no-files-found: error
 
-      - name: Upload macOS tarball
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload ${{ needs.decide.outputs.tag }} \
-            dist-release/RusticDL-macos-arm64.tar.gz
-
   release-linux:
-    name: Build & publish nightly (Linux)
-    needs: [decide, release-windows, release-macos]
-    if: github.repository == 'JustNak/RusticDL' && github.ref == 'refs/heads/master' && needs.decide.result == 'success' && needs.decide.outputs.skip != 'true' && needs.release-windows.result == 'success' && needs.release-macos.result == 'success'
+    name: Build nightly (Linux)
+    needs: decide
+    if: github.repository == 'JustNak/RusticDL' && github.ref == 'refs/heads/master' && needs.decide.result == 'success' && needs.decide.outputs.skip != 'true'
     runs-on: ubuntu-latest
     env:
       RUSTICDL_VERSION: ${{ needs.decide.outputs.version }}
@@ -295,25 +229,137 @@ jobs:
             test -x target/release/$bin
           done
 
-      - name: Download Windows SHA256SUMS line
-        uses: actions/download-artifact@v4
-        with:
-          name: windows-sha256sums
-          path: dist-release
-
-      - name: Download macOS SHA256SUMS line
-        uses: actions/download-artifact@v4
-        with:
-          name: macos-sha256sums
-          path: dist-release
-
       - name: Package tarball
-        run: bash scripts/package-linux.sh
+        run: |
+          set -euo pipefail
+          bash scripts/package-linux.sh
+          cp dist-release/SHA256SUMS dist-release/SHA256SUMS.linux
 
-      - name: Upload Linux tarball
+      - name: Upload Linux nightly assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-assets-linux
+          path: |
+            dist-release/RusticDL-linux-x64.tar.gz
+            dist-release/SHA256SUMS.linux
+          if-no-files-found: error
+
+  publish:
+    name: Publish nightly release
+    needs: [decide, release-windows, release-linux, release-macos]
+    if: >-
+      always() &&
+      github.repository == 'JustNak/RusticDL' &&
+      github.ref == 'refs/heads/master' &&
+      needs.decide.result == 'success' &&
+      needs.decide.outputs.skip != 'true' &&
+      (needs.release-windows.result == 'success' ||
+       needs.release-linux.result == 'success' ||
+       needs.release-macos.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Windows nightly assets
+        if: needs.release-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: nightly-assets-windows
+          path: dist-release
+
+      - name: Download Linux nightly assets
+        if: needs.release-linux.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: nightly-assets-linux
+          path: dist-release
+
+      - name: Download macOS nightly assets
+        if: needs.release-macos.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: nightly-assets-macos
+          path: dist-release
+
+      - name: Merge SHA256SUMS and stage publish assets
+        run: |
+          set -euo pipefail
+          mkdir -p publish-assets
+          bash scripts/merge-sha256sums.sh \
+            publish-assets/SHA256SUMS \
+            dist-release/SHA256SUMS.linux \
+            dist-release/SHA256SUMS.windows \
+            dist-release/SHA256SUMS.macos
+          test -s publish-assets/SHA256SUMS
+          for file in dist-release/*; do
+            base="$(basename "$file")"
+            case "$base" in
+              SHA256SUMS|SHA256SUMS.*) continue ;;
+            esac
+            [ -f "$file" ] || continue
+            cp -f "$file" "publish-assets/$base"
+          done
+          (cd publish-assets && sha256sum -c SHA256SUMS)
+          ls -la publish-assets
+
+      - name: Create nightly GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.decide.outputs.tag }}
+          name: Nightly ${{ needs.decide.outputs.version }}
+          prerelease: true
+          make_latest: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          target_commitish: ${{ github.sha }}
+          files: publish-assets/*
+          body: |
+            ## RusticDL ${{ needs.decide.outputs.version }}
+
+            **Nightly** pre-release from `master` (`${{ github.sha }}`) for testing upcoming changes before a Stable cut.
+
+            These builds can break. Prefer **Stable** unless you are trying new work.
+
+            In the app: **Settings → General → Update channel → Nightly**, then check for updates.
+
+            ### Downloads
+            | Asset | Contents |
+            | --- | --- |
+            | **RusticDL-windows-x64-setup.exe** | **Recommended** — NSIS installer (app + native host + browser host registration) |
+            | **RusticDL-windows-x64.zip** | Portable desktop app only |
+            | **RusticDL-full-windows-x64.zip** | Portable app + native host + scripts + extensions |
+            | **RusticDL-linux-x64.tar.gz** | Linux app + native host + updater + install.sh |
+            | **RusticDL-macos-arm64.tar.gz** | macOS (Apple Silicon) `RusticDL.app` + native host + updater + install-macos.sh |
+            | **SHA256SUMS** | GNU sha256sum listing (Linux tarball + Windows setup.exe + macOS tarball) |
+            | **extension-chromium.zip** | Chromium / Edge / Brave extension |
+            | **extension-firefox.zip** | Firefox extension |
+
+            ### Quick start
+            1. Download **RusticDL-windows-x64-setup.exe**
+            2. Run the installer (per-user, no admin required)
+            3. Launch RusticDL from the Start Menu
+
+            To return to Stable: Settings → General → Update channel → Stable, then check for updates.
+
+            **License:** MIT — commercial use allowed; keep attribution (copyright notice).
+
+      - name: Prune old nightly releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload ${{ needs.decide.outputs.tag }} \
-            dist-release/RusticDL-linux-x64.tar.gz \
-            dist-release/SHA256SUMS
+          set -euo pipefail
+          keep=14
+          mapfile -t old_tags < <(
+            gh release list --limit 50 --json tagName,createdAt,isPrerelease,isDraft \
+              --jq '[.[] | select(.isPrerelease and (.isDraft | not) and (.tagName | test("-nightly\\.")))] | sort_by(.createdAt) | reverse | .['"$keep"':] | .[].tagName'
+          )
+          if [ "${#old_tags[@]}" -eq 0 ]; then
+            echo "Keeping all nightly releases (limit ${keep})."
+            exit 0
+          fi
+          for old in "${old_tags[@]}"; do
+            [ -z "$old" ] && continue
+            echo "Deleting old nightly ${old}"
+            gh release delete "$old" --yes --cleanup-tag
+          done

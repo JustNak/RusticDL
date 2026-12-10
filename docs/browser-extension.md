@@ -113,7 +113,7 @@ cargo build -p rusticdl-native-host
 
 3. Build and load the extension the same way as Windows (`apps/extension`, then the browser-specific `dist/` folder).
 
-4. Start the desktop app (`cargo run`). On Linux it listens on `$XDG_RUNTIME_DIR/rusticdl.v1.sock` and rewrites native-messaging manifests when a sibling host binary exists.
+4. Start the desktop app (`cargo run`). On Linux it listens on `$XDG_RUNTIME_DIR/rusticdl.v1.sock` (fallback `~/.cache/rusticdl/rusticdl.v1.sock`) and on macOS it listens on `~/Library/Caches/RusticDL/rusticdl.v1.sock`, and rewrites native-messaging manifests when a sibling host binary exists.
 
 ## Closing the window on Linux
 
@@ -131,5 +131,5 @@ The extension needs the desktop app running, so with "Close to tray" on (the def
 
 | Variable | Purpose |
 | --- | --- |
-| `RUSTICDL_PIPE_PATH` | Windows named pipe, or Unix-socket path on macOS/Linux (default `$XDG_RUNTIME_DIR/rusticdl.v1.sock` or `/tmp/rusticdl-$UID/rusticdl.v1.sock`) |
+| `RUSTICDL_PIPE_PATH` | Windows named pipe, or Unix-socket path on macOS/Linux (default `~/Library/Caches/RusticDL/rusticdl.v1.sock` on macOS, `$XDG_RUNTIME_DIR/rusticdl.v1.sock` or `~/.cache/rusticdl/rusticdl.v1.sock` on Linux) |
 | `RUSTICDL_DESKTOP_PATH` | Path to `rusticdl` / `rusticdl.exe` for auto-launch |
