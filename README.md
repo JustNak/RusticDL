@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="assets/brand/logo.png" alt="RusticDL logo" width="128" height="128">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo.png">
+    <img src="assets/brand/logo-light.png" alt="RusticDL logo" width="128" height="128">
+  </picture>
 </p>
 
 <h1 align="center">RusticDL</h1>
