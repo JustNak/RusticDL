@@ -162,15 +162,7 @@ impl DownloadApp {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(
-                                div()
-                                    .w(px(32.))
-                                    .h(px(32.))
-                                    .rounded(theme.radius)
-                                    .overflow_hidden()
-                                    .flex_shrink_0()
-                                    .child(logo_img),
-                            )
+                            .child(div().w(px(32.)).h(px(32.)).flex_shrink_0().child(logo_img))
                             .child(
                                 div()
                                     .text_sm()
@@ -243,16 +235,6 @@ impl DownloadApp {
                     cx,
                 ))
                 .child(div().flex_1())
-                .child(Divider::horizontal().my_2())
-                .child(
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.muted_foreground)
-                        .child("APP"),
-                )
                 .child(nav_item(
                     "Settings",
                     FilterKind::Settings,
