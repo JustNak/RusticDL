@@ -167,7 +167,7 @@ function wireToggleRow(rowId: string, toggle: HTMLInputElement | null): void {
     toggle.click();
   });
   toggle.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter') return;
+    if (event.key !== 'Enter' || event.repeat) return;
     event.preventDefault();
     toggle.click();
   });

@@ -5,7 +5,9 @@
  *
  * A desktop accent is drawn as text and icons, so for the mode a page paints it
  * must be at least 4.5:1 against every backdrop it sits on (the page surface,
- * and the row hover fill), and the switch thumb must be at least 3:1 against it.
+ * and the row hover fill). The foreground drawn on the accent must also clear a
+ * minimum: 3:1 for the popup's switch thumb (non-text), 4.5:1 for the Options
+ * page, where the same foreground is the "Save settings" label (text).
  * The colour is never adjusted: a failing accent is dropped and the page uses
  * its own fallback for that mode.
  */
@@ -15,6 +17,8 @@ export const OPTIONS_FALLBACK_ACCENT = '#60a5fa';
 
 export const TEXT_CONTRAST_MIN = 4.5;
 export const THUMB_CONTRAST_MIN = 3;
+/** The Options primary button label is text: the foreground on the accent needs the text minimum there. */
+export const LABEL_CONTRAST_MIN = TEXT_CONTRAST_MIN;
 
 export type Mode = 'light' | 'dark';
 
@@ -64,26 +68,33 @@ export function contrastRatio(a: string, b: string): number {
   return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
 }
 
-/** True when `accent` clears the text minimum on every backdrop and the thumb minimum against its own foreground. */
-export function accentIsSafe(accentColor: string | undefined, backdrops: readonly string[]): boolean {
+/**
+ * True when `accent` clears the text minimum on every backdrop and `foregroundMin`
+ * between the accent and the foreground drawn on it.
+ */
+export function accentIsSafe(
+  accentColor: string | undefined,
+  backdrops: readonly string[],
+  foregroundMin: number,
+): boolean {
   const accent = desktopAccentColor(accentColor);
   if (!accent) return false;
   return (
     backdrops.every((backdrop) => contrastRatio(accent, backdrop) >= TEXT_CONTRAST_MIN)
-    && contrastRatio(readableForegroundForHex(accent), accent) >= THUMB_CONTRAST_MIN
+    && contrastRatio(readableForegroundForHex(accent), accent) >= foregroundMin
   );
 }
 
 /** Popup: the accent if it passes for the mode, else `undefined` (Default monochrome tokens). */
 export function guardedPopupAccent(accent: string | undefined, dark: boolean): string | undefined {
   const valid = desktopAccentColor(accent);
-  return valid && accentIsSafe(valid, POPUP_ACCENT_BACKDROPS[dark ? 'dark' : 'light']) ? valid : undefined;
+  return valid && accentIsSafe(valid, POPUP_ACCENT_BACKDROPS[dark ? 'dark' : 'light'], THUMB_CONTRAST_MIN) ? valid : undefined;
 }
 
 /** Options page: the accent if it passes for the mode, else exactly the Options Default `#60a5fa`. */
 export function guardedOptionsAccent(accent: string | undefined, dark: boolean): string {
   const valid = desktopAccentColor(accent);
-  return valid && accentIsSafe(valid, OPTIONS_ACCENT_BACKDROPS[dark ? 'dark' : 'light'])
+  return valid && accentIsSafe(valid, OPTIONS_ACCENT_BACKDROPS[dark ? 'dark' : 'light'], LABEL_CONTRAST_MIN)
     ? valid
     : OPTIONS_FALLBACK_ACCENT;
 }

@@ -308,12 +308,14 @@ try {
       dark: root.classList.contains('dark'),
       light: root.classList.contains('light'),
       saveBg: save.backgroundColor,
+      saveColor: save.color,
       backdrops: [getComputedStyle(document.querySelector('.options-shell')).backgroundColor, getComputedStyle(document.querySelector('.panel')).backgroundColor, hover],
     };
   })()`);
   // The Options page's own surface, panel and row-hover colours, measured on the real page, equal the guard's constants.
   const OPTIONS_BACKDROPS = { light: ['#f4f4f5', '#ffffff', '#f4f4f5'], dark: ['#0d0d0f', '#0f0f12', '#1d1d20'] };
-  const optionsSafe = (hex, mode) => OPTIONS_BACKDROPS[mode].every((b) => ratio(rgb(hex), rgb(b)) >= 4.5) && ratio(rgb(readable(hex)), rgb(hex)) >= 3;
+  // Options: accent >= 4.5 on every Options backdrop, and the "Save settings" label (text) >= 4.5 on the accent.
+  const optionsSafe = (hex, mode) => OPTIONS_BACKDROPS[mode].every((b) => ratio(rgb(hex), rgb(b)) >= 4.5) && ratio(rgb(readable(hex)), rgb(hex)) >= 4.5;
   for (const mode of ['light', 'dark']) {
     await page.media(mode);
     await page.load({ page: 'options.html', state: await bg.state('connected-idle', { theme: mode }) });
@@ -327,9 +329,11 @@ try {
     ['Graphite Amber', { accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' }, undefined],
     ['Harbor', { accentColorLight: '#0a6c68', accentColorDark: '#3fc1ba' }, undefined],
     ['Copper', { accentColorLight: '#a8501c', accentColorDark: '#e08a4f' }, undefined],
+    ['Mixer #788cc8 (label 3.29:1)', { accentColorDark: '#788cc8' }, undefined],
     ...CUSTOMIZE_SWATCHES.map((sw) => [`Customize ${sw.name}`, { accentColorLight: sw.light, accentColorDark: sw.dark }, sw.name]),
   ];
   const optionsRows = [];
+  const saveRatios = {};
   for (const [label, extra, swatch] of optionsCases) {
     for (const mode of ['dark', 'light']) {
       await page.media(mode);
@@ -337,7 +341,8 @@ try {
       const sent = mode === 'dark' ? extra.accentColorDark : extra.accentColorLight;
       const safe = sent ? optionsSafe(sent, mode) : false;
       if (swatch) ok(!safe === OPTIONS_FALLS_BACK[mode].includes(swatch), `options ${label}/${mode} ${sent}: computed safe=${safe}, table says falls back=${OPTIONS_FALLS_BACK[mode].includes(swatch)}`);
-      else if (sent) ok(safe, `options ${label}/${mode} ${sent} is a named-preset accent and must be kept`);
+      else if (sent && !label.startsWith('Mixer')) ok(safe, `options ${label}/${mode} ${sent} is a named-preset accent and must be kept`);
+      else if (sent) ok(!safe, `options ${label}/${mode} ${sent}: the Save settings label is under 4.5:1, so the accent must fall back`);
       const want = safe ? sent : OPTIONS_DEFAULT;
       await page.load({ page: 'options.html', state: await bg.state('connected-idle', appearance) });
       const o = await optionsProbe();
@@ -346,6 +351,10 @@ try {
       ok(o.foreground === readable(want), `options ${label}/${mode} foreground ${o.foreground}`);
       ok(o.dark === (mode === 'dark') && o.light === (mode === 'light'), `options ${label}/${mode} mode classes`);
       ok(o.primary !== '#3b82f6', `options ${label}/${mode} must not be #3b82f6`);
+      // M-r3: the "Save settings" label is text, it must be at least 4.5:1 on its own button, whatever is sent.
+      const saveRatio = ratio(o.saveColor, o.saveBg);
+      ok(saveRatio >= 4.5, `M-r3 Options "Save settings" text ${label}/${mode} ${saveRatio.toFixed(2)}:1 (${o.saveColor} on ${o.saveBg}) must be >= 4.5`);
+      saveRatios[`${label}/${mode}`] = saveRatio;
       // First paint: cache + appearance-preload.js alone (options.js blocked) applies the same guard.
       await page.load({ page: 'options.html', blockUrls: ['*options.js'], appearance, state: {} });
       const pre = await optionsProbe();
@@ -353,6 +362,12 @@ try {
       if (sent) optionsRows.push({ label, mode, sent, kept: safe, shown: o.primary, onBackdrops: OPTIONS_BACKDROPS[mode].map((b) => ratio(rgb(sent), rgb(b)).toFixed(2)), thumb: ratio(rgb(readable(sent)), rgb(sent)).toFixed(2) });
     }
   }
+  // M-r3, by name: the swatches that failed at 2f5b8cc now show a readable "Save settings" label.
+  for (const key of ['Customize Cyan/light', 'Customize Emerald/light', 'Customize Amber/light', 'Customize Orange/light', 'Customize Rose/dark']) {
+    ok(saveRatios[key] >= 4.5, `M-r3 Options "Save settings" text ${key} ${saveRatios[key]?.toFixed(2)}:1 >= 4.5`);
+  }
+  console.log('options "Save settings" text contrast (label on button):');
+  for (const [k, v] of Object.entries(saveRatios)) console.log(`  ${k.padEnd(34)} ${v.toFixed(2)}`);
   console.log('options guard results (case mode sent -> shown | ratio on surface, panel, hover | thumb):');
   for (const r of optionsRows) console.log(`  ${r.label.padEnd(20)} ${r.mode.padEnd(5)} ${r.sent} -> ${r.shown} ${r.kept ? 'kept' : 'FALLS BACK'} | ${r.onBackdrops.join(' ')} | ${r.thumb}`);
   console.log('options fallback #60a5fa (what Default shows):');
@@ -435,6 +450,18 @@ try {
         const u = await updates();
         const changes = await page.evaluate('window.__changes');
         ok(u.length === 1 && u[0][row.key] === row.flipped && changes === 1, `toggle ${row.name}: ${key} -> ${u.length} updates, ${changes} change events`);
+      }
+    }
+    // L-r3a: holding a key sends exactly one update (auto-repeat keydowns must not re-toggle).
+    for (const [key, code, vk, name] of [['Enter', 'Enter', 13, 'Enter'], [' ', 'Space', 32, 'Space']]) {
+      for (const row of ROWS) {
+        await page.load({ state: await bg.state('connected-active', undefined) });
+        await withChangeCounter();
+        await page.tab(ROWS.indexOf(row) + 1);
+        await page.holdKey(key, code, vk, 6);
+        const u = await updates();
+        const changes = await page.evaluate('window.__changes');
+        ok(u.length === 1 && u[0][row.key] === row.flipped && changes === 1, `L-r3a held ${name} on ${row.name}: ${u.length} updates, ${changes} change events (want exactly 1)`);
       }
     }
     // Disabled rows stay inert: capture off disables Silent download; "updating" disables both.

@@ -220,6 +220,14 @@ try {
     }
   });
 
+  test('Options guard: an accent whose Save settings label is under 4.5:1 falls back (label is text), the popup thumb rule stays 3:1', () => {
+    // Dark #788cc8: 5.9:1 on the Options surface, white label only 3.29:1 on it.
+    assert.ok(appearance.contrastRatio('#ffffff', '#788cc8') < 4.5 && appearance.contrastRatio('#ffffff', '#788cc8') >= 3);
+    assert.equal(appearance.readableForegroundForHex('#788cc8'), '#ffffff');
+    assert.equal(appearance.guardedOptionsAccent('#788cc8', true), OPTIONS_FALLBACK);
+    assert.equal(appearance.guardedPopupAccent('#788cc8', true), '#788cc8'); // thumb 3.29:1 >= 3
+  });
+
   test('one shared guard: the preload, appearance.ts and the pages do not carry a copy of the contrast maths', () => {
     const guard = read('src/shared/accentGuard.ts');
     assert.equal((guard.match(/0\.04045/g) ?? []).length, 1, 'relative luminance exists once, in accentGuard.ts');

@@ -332,6 +332,16 @@ export async function openBrowser(distDir) {
       await S('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
       await new Promise((r) => setTimeout(r, 60));
     },
+    /** Hold a key: one keyDown, then `repeats` auto-repeat keyDowns (as the OS sends), then keyUp. */
+    async holdKey(key, code, vk, repeats = 5) {
+      const text = key === ' ' ? { text: ' ' } : key === 'Enter' ? { text: '\r' } : {};
+      await S('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, ...text });
+      for (let i = 0; i < repeats; i += 1) {
+        await S('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, autoRepeat: true, ...text });
+      }
+      await S('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk });
+      await new Promise((r) => setTimeout(r, 60));
+    },
     async key(key, code, vk) {
       await S('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, ...(key === ' ' ? { text: ' ' } : key === 'Enter' ? { text: '\r' } : {}) });
       await S('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk });
