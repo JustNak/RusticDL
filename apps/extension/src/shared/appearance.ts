@@ -1,7 +1,27 @@
 import type { AppearanceSettings, AppearanceTheme } from '@rusticdl/protocol';
 
-/** Options page accent when the desktop sends none (Default preset). Same Blue 400 as master. */
-export const DEFAULT_ACCENT_COLOR = '#60a5fa';
+import {
+  desktopAccentColor,
+  guardedOptionsAccent,
+  guardedPopupAccent,
+  OPTIONS_FALLBACK_ACCENT,
+  readableForegroundForHex,
+} from './accentGuard';
+
+export {
+  accentIsSafe,
+  contrastRatio,
+  desktopAccentColor,
+  guardedOptionsAccent,
+  guardedPopupAccent,
+  OPTIONS_ACCENT_BACKDROPS,
+  OPTIONS_FALLBACK_ACCENT,
+  POPUP_ACCENT_BACKDROPS,
+  readableForegroundForHex,
+} from './accentGuard';
+
+/** Options page accent when the desktop sends none (Default) or it fails the guard. Blue 400, as on master. */
+export const DEFAULT_ACCENT_COLOR = OPTIONS_FALLBACK_ACCENT;
 /** localStorage key for FOUC-free paint in popup/options pages. */
 export const APPEARANCE_CACHE_KEY = 'rusticdl-appearance';
 /** browser.storage.local key — cached desktop appearance for the extension. */
@@ -22,12 +42,6 @@ export const POPUP_ACCENT_TOKENS = [
 export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   theme: 'light',
 };
-
-/** A valid desktop accent as lowercase `#rrggbb`, or `undefined` when none or invalid. */
-export function desktopAccentColor(rawColor: unknown): string | undefined {
-  const color = typeof rawColor === 'string' ? rawColor.trim() : '';
-  return /^#[0-9a-f]{6}$/i.test(color) ? color.toLowerCase() : undefined;
-}
 
 /** Desktop accent, or the options page fallback `DEFAULT_ACCENT_COLOR`. */
 export function normalizeAccentColor(rawColor: string | undefined): string {
@@ -53,56 +67,6 @@ export function normalizeAppearanceSettings(
 /** The desktop accent for the mode the page is actually painting, if any. */
 export function accentForMode(settings: AppearanceSettings, dark: boolean): string | undefined {
   return dark ? settings.accentColorDark : settings.accentColorLight;
-}
-
-/**
- * Default popup surface and row-hover fill per mode (POPUP-SPEC.md §3, the Default
- * token values). A desktop accent is drawn as text and icons on both, so it must
- * clear 4.5:1 against both. `test-popup.mjs` keeps these equal to theme.css.
- */
-export const POPUP_ACCENT_BACKDROPS = {
-  light: { surface: '#ffffff', hover: '#eaeaea' },
-  dark: { surface: '#0a0a0a', hover: '#262626' },
-} as const;
-
-function relativeLuminance(hex: string): number {
-  const channel = (offset: number) => {
-    const value = Number.parseInt(hex.slice(offset, offset + 2), 16) / 255;
-    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-  };
-  return 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
-}
-
-/** WCAG contrast ratio of two `#rrggbb` colours. */
-export function contrastRatio(a: string, b: string): number {
-  const [x, y] = [relativeLuminance(a), relativeLuminance(b)];
-  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
-}
-
-/**
- * True when a desktop accent is safe as popup accent text/icons for the mode:
- * at least 4.5:1 on the surface and on the hover fill, and at least 3:1 for the
- * switch thumb on the accent track. The colour is never adjusted; an unsafe
- * accent is dropped so the Default monochrome tokens apply for that mode.
- */
-export function popupAccentIsSafe(accentColor: string | undefined, dark: boolean): boolean {
-  const accent = desktopAccentColor(accentColor);
-  if (!accent) return false;
-  const { surface, hover } = POPUP_ACCENT_BACKDROPS[dark ? 'dark' : 'light'];
-  return (
-    contrastRatio(accent, surface) >= 4.5
-    && contrastRatio(accent, hover) >= 4.5
-    && contrastRatio(readableForegroundForHex(accent), accent) >= 3
-  );
-}
-
-export function readableForegroundForHex(hex: string): string {
-  const normalized = normalizeAccentColor(hex);
-  const red = Number.parseInt(normalized.slice(1, 3), 16);
-  const green = Number.parseInt(normalized.slice(3, 5), 16);
-  const blue = Number.parseInt(normalized.slice(5, 7), 16);
-  const luminance = (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255;
-  return luminance > 0.58 ? '#0a0f14' : '#ffffff';
 }
 
 function normalizeTheme(theme: AppearanceTheme | undefined): AppearanceTheme {
@@ -142,7 +106,8 @@ export function applyExtensionAppearance(settings: Partial<AppearanceSettings> |
     && window.matchMedia('(prefers-color-scheme: dark)').matches;
   const dark = normalized.theme === 'dark' || (normalized.theme === 'system' && systemPrefersDark);
   const desktopAccent = accentForMode(normalized, dark);
-  const accent = normalizeAccentColor(desktopAccent);
+  // Options page: the desktop accent if it passes the shared guard for this mode, else the Options Default.
+  const accent = guardedOptionsAccent(desktopAccent, dark);
   const foreground = readableForegroundForHex(accent);
 
   root.classList.toggle('light', normalized.theme === 'light');
@@ -171,15 +136,15 @@ export function applyExtensionAppearance(settings: Partial<AppearanceSettings> |
 
 /**
  * Feed the desktop accent into the four popup accent tokens, or clear them
- * (no accent, or one that fails `popupAccentIsSafe` for this mode).
+ * (no accent, or one that fails the shared guard for this mode).
  */
 export function applyPopupAccent(
   root: HTMLElement,
   accentColor: string | undefined,
   dark: boolean,
 ): void {
-  const accent = desktopAccentColor(accentColor);
-  if (!accent || !popupAccentIsSafe(accent, dark)) {
+  const accent = guardedPopupAccent(accentColor, dark);
+  if (!accent) {
     for (const token of POPUP_ACCENT_TOKENS) root.style.removeProperty(token);
     return;
   }

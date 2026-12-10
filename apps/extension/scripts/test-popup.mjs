@@ -150,7 +150,7 @@ try {
   }
 
   test('B3 Customize Amber #d97706 in light mode falls back to the Default tokens', () => {
-    assert.equal(appearance.popupAccentIsSafe('#d97706', false), false);
+    assert.equal(appearance.guardedPopupAccent('#d97706', false), undefined);
     assert.deepEqual(applied('#d97706', false), REMOVED);
     // The same swatch in dark mode (#fbbf24) is fine and kept unchanged.
     assert.deepEqual(applied('#fbbf24', true)[0], ['set', '--popup-accent', '#fbbf24']);
@@ -181,9 +181,54 @@ try {
     };
     const fallsBack = { dark: ['Rose'], light: ['Blue', 'Cyan', 'Emerald', 'Amber', 'Rose', 'Orange'] };
     for (const [name, [dark, light]] of Object.entries(swatches)) {
-      assert.equal(!appearance.popupAccentIsSafe(dark, true), fallsBack.dark.includes(name), `${name} dark ${dark}`);
-      assert.equal(!appearance.popupAccentIsSafe(light, false), fallsBack.light.includes(name), `${name} light ${light}`);
+      assert.equal(appearance.guardedPopupAccent(dark, true) === undefined, fallsBack.dark.includes(name), `${name} dark ${dark}`);
+      assert.equal(appearance.guardedPopupAccent(light, false) === undefined, fallsBack.light.includes(name), `${name} light ${light}`);
     }
+  });
+
+  const OPTIONS_FALLBACK = '#60a5fa';
+
+  test('Options guard: Customize Amber #d97706 in light mode falls back to #60a5fa', () => {
+    assert.equal(appearance.guardedOptionsAccent('#d97706', false), OPTIONS_FALLBACK);
+    assert.equal(appearance.guardedOptionsAccent('#fbbf24', true), '#fbbf24'); // Amber dark passes
+    assert.equal(appearance.guardedOptionsAccent('#fb7185', true), OPTIONS_FALLBACK); // Rose dark: thumb 2.69:1
+  });
+
+  test('Options guard: a named preset is kept as sent in both modes, Default stays #60a5fa', () => {
+    const named = [
+      ['#e5a63b', '#8a5a00'], ['#3fc1ba', '#0a6c68'], ['#8fa8ff', '#2f54d6'],
+      ['#d3a1d6', '#7b3f7e'], ['#6ac059', '#296e1c'], ['#e08a4f', '#a8501c'],
+    ];
+    for (const [dark, light] of named) {
+      assert.equal(appearance.guardedOptionsAccent(dark, true), dark);
+      assert.equal(appearance.guardedOptionsAccent(light, false), light);
+    }
+    assert.equal(appearance.guardedOptionsAccent(undefined, false), OPTIONS_FALLBACK);
+    assert.equal(appearance.guardedOptionsAccent(undefined, true), OPTIONS_FALLBACK);
+    assert.equal(appearance.guardedOptionsAccent('not-a-colour', true), OPTIONS_FALLBACK);
+  });
+
+  test('Options guard: all 8 Customize swatches, both modes (Options surfaces differ from the popup)', () => {
+    const swatches = {
+      Blue: ['#60a5fa', '#2563eb'], Cyan: ['#22d3ee', '#0891b2'], Emerald: ['#34d399', '#059669'], Amber: ['#fbbf24', '#d97706'],
+      Rose: ['#fb7185', '#e11d48'], Violet: ['#a78bfa', '#7c3aed'], Orange: ['#fb923c', '#ea580c'], Slate: ['#d1d5db', '#374151'],
+    };
+    const fallsBack = { dark: ['Rose'], light: ['Cyan', 'Emerald', 'Amber', 'Rose', 'Orange'] };
+    for (const [name, [dark, light]] of Object.entries(swatches)) {
+      assert.equal(appearance.guardedOptionsAccent(dark, true) === OPTIONS_FALLBACK && dark !== OPTIONS_FALLBACK, fallsBack.dark.includes(name), `${name} dark ${dark}`);
+      assert.equal(appearance.guardedOptionsAccent(light, false) === OPTIONS_FALLBACK, fallsBack.light.includes(name), `${name} light ${light}`);
+    }
+  });
+
+  test('one shared guard: the preload, appearance.ts and the pages do not carry a copy of the contrast maths', () => {
+    const guard = read('src/shared/accentGuard.ts');
+    assert.equal((guard.match(/0\.04045/g) ?? []).length, 1, 'relative luminance exists once, in accentGuard.ts');
+    for (const file of ['src/shared/appearance.ts', 'src/shared/appearance-preload.js', 'src/popup/index.ts', 'src/options/index.ts', 'src/popup/view.ts']) {
+      const text = read(file);
+      assert.ok(!/0\.04045|Math\.pow|\*\* 2\.4|>= 4\.5|>= 3\b/.test(text), `${file} must not carry contrast maths`);
+    }
+    assert.match(read('src/shared/appearance-preload.js'), /from '\.\/accentGuard'/);
+    assert.match(read('src/shared/appearance.ts'), /from '\.\/accentGuard'/);
   });
 
   test('B3 the guard backdrops equal the Default popup surface and hover tokens in theme.css', () => {
@@ -195,8 +240,8 @@ try {
     const token = (body, name) => body.match(new RegExp(`${name}:\\s*(#[0-9A-Fa-f]{6})`))[1].toLowerCase();
     for (const [mode, sel] of [['light', ':root.light'], ['dark', ':root.dark']]) {
       const body = block(sel);
-      assert.equal(token(body, '--popup-surface'), appearance.POPUP_ACCENT_BACKDROPS[mode].surface, `${mode} surface`);
-      assert.equal(token(body, '--popup-hover'), appearance.POPUP_ACCENT_BACKDROPS[mode].hover, `${mode} hover`);
+      assert.equal(token(body, '--popup-surface'), appearance.POPUP_ACCENT_BACKDROPS[mode][0], `${mode} surface`);
+      assert.equal(token(body, '--popup-hover'), appearance.POPUP_ACCENT_BACKDROPS[mode][1], `${mode} hover`);
     }
   });
 

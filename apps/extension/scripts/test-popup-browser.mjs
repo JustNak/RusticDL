@@ -288,13 +288,19 @@ try {
     ok(p.tokens['--popup-accent'] === amber.dark, `Amber system light->dark kept again ${p.tokens['--popup-accent']}`);
   }
 
-  // ---- B1: Options page appearance (options.html, real build). Options takes the accent as sent
-  // (no popup contrast guard) and falls back to #60a5fa (Blue 400, unchanged from master) when none is sent.
+  // ---- B1: Options page appearance (options.html, real build). Atlas 2026-12-10: the Options page uses the same
+  // contrast guard as the popup, measured on its own surfaces; an accent that fails falls back to exactly the
+  // Options Default #60a5fa (master behaviour), which is also what Default shows.
   const OPTIONS_DEFAULT = '#60a5fa';
+  const hexOf = (c) => `#${c.match(/\d+/g).slice(0, 3).map((x) => Number(x).toString(16).padStart(2, '0')).join('')}`;
   const optionsProbe = () => page.evaluate(`(() => {
     const root = document.documentElement;
-    const rs = getComputedStyle(root);
     const save = getComputedStyle(document.querySelector('#save'));
+    const hoverProbe = document.createElement('div');
+    hoverProbe.style.background = 'var(--color-row-hover)';
+    document.body.append(hoverProbe);
+    const hover = getComputedStyle(hoverProbe).backgroundColor;
+    hoverProbe.remove();
     return {
       primary: root.style.getPropertyValue('--color-primary'),
       ring: root.style.getPropertyValue('--color-ring'),
@@ -302,52 +308,74 @@ try {
       dark: root.classList.contains('dark'),
       light: root.classList.contains('light'),
       saveBg: save.backgroundColor,
-      popupTokens: ['--popup-accent', '--popup-accent-text'].map((n) => root.style.getPropertyValue(n)),
+      backdrops: [getComputedStyle(document.querySelector('.options-shell')).backgroundColor, getComputedStyle(document.querySelector('.panel')).backgroundColor, hover],
     };
   })()`);
-  const optAccent = (a, dark) => (dark ? a.accentColorDark : a.accentColorLight) ?? OPTIONS_DEFAULT;
+  // The Options page's own surface, panel and row-hover colours, measured on the real page, equal the guard's constants.
+  const OPTIONS_BACKDROPS = { light: ['#f4f4f5', '#ffffff', '#f4f4f5'], dark: ['#0d0d0f', '#0f0f12', '#1d1d20'] };
+  const optionsSafe = (hex, mode) => OPTIONS_BACKDROPS[mode].every((b) => ratio(rgb(hex), rgb(b)) >= 4.5) && ratio(rgb(readable(hex)), rgb(hex)) >= 3;
+  for (const mode of ['light', 'dark']) {
+    await page.media(mode);
+    await page.load({ page: 'options.html', state: await bg.state('connected-idle', { theme: mode }) });
+    const o = await optionsProbe();
+    ok(JSON.stringify(o.backdrops.map(hexOf)) === JSON.stringify(OPTIONS_BACKDROPS[mode]), `options ${mode} backdrops measured ${JSON.stringify(o.backdrops.map(hexOf))} want ${JSON.stringify(OPTIONS_BACKDROPS[mode])}`);
+  }
+  const OPTIONS_FALLS_BACK = { light: ['Cyan', 'Emerald', 'Amber', 'Rose', 'Orange'], dark: ['Rose'] };
   const optionsCases = [
-    ['Default', {}],
-    ['Default + old accentColor', { accentColor: '#3b82f6' }],
-    ['Graphite Amber', { accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' }],
-    ['Customize Amber', { accentColorLight: '#d97706', accentColorDark: '#fbbf24' }],
-    ['Customize Rose', { accentColorLight: '#e11d48', accentColorDark: '#fb7185' }],
+    ['Default', {}, undefined],
+    ['Default + old accentColor', { accentColor: '#3b82f6' }, undefined],
+    ['Graphite Amber', { accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' }, undefined],
+    ['Harbor', { accentColorLight: '#0a6c68', accentColorDark: '#3fc1ba' }, undefined],
+    ['Copper', { accentColorLight: '#a8501c', accentColorDark: '#e08a4f' }, undefined],
+    ...CUSTOMIZE_SWATCHES.map((sw) => [`Customize ${sw.name}`, { accentColorLight: sw.light, accentColorDark: sw.dark }, sw.name]),
   ];
-  for (const [label, extra] of optionsCases) {
+  const optionsRows = [];
+  for (const [label, extra, swatch] of optionsCases) {
     for (const mode of ['dark', 'light']) {
       await page.media(mode);
       const appearance = { theme: mode, ...extra };
-      const want = optAccent(appearance, mode === 'dark');
+      const sent = mode === 'dark' ? extra.accentColorDark : extra.accentColorLight;
+      const safe = sent ? optionsSafe(sent, mode) : false;
+      if (swatch) ok(!safe === OPTIONS_FALLS_BACK[mode].includes(swatch), `options ${label}/${mode} ${sent}: computed safe=${safe}, table says falls back=${OPTIONS_FALLS_BACK[mode].includes(swatch)}`);
+      else if (sent) ok(safe, `options ${label}/${mode} ${sent} is a named-preset accent and must be kept`);
+      const want = safe ? sent : OPTIONS_DEFAULT;
       await page.load({ page: 'options.html', state: await bg.state('connected-idle', appearance) });
       const o = await optionsProbe();
       ok(o.primary === want && o.ring === want, `options ${label}/${mode} --color-primary ${o.primary} want ${want}`);
       ok(o.saveBg === rgb(want), `options ${label}/${mode} primary button ${o.saveBg} want ${rgb(want)}`);
       ok(o.foreground === readable(want), `options ${label}/${mode} foreground ${o.foreground}`);
       ok(o.dark === (mode === 'dark') && o.light === (mode === 'light'), `options ${label}/${mode} mode classes`);
-      // Options never takes the popup guard: the accent stays even where the popup falls back.
-      ok(o.primary !== '#3b82f6', `options ${label}/${mode} must not fall back to #3b82f6`);
-      // First paint: cache + appearance-preload.js alone (options.js blocked).
+      ok(o.primary !== '#3b82f6', `options ${label}/${mode} must not be #3b82f6`);
+      // First paint: cache + appearance-preload.js alone (options.js blocked) applies the same guard.
       await page.load({ page: 'options.html', blockUrls: ['*options.js'], appearance, state: {} });
       const pre = await optionsProbe();
       ok(pre.primary === want && pre.saveBg === rgb(want), `options preload ${label}/${mode} ${pre.primary} want ${want}`);
+      if (sent) optionsRows.push({ label, mode, sent, kept: safe, shown: o.primary, onBackdrops: OPTIONS_BACKDROPS[mode].map((b) => ratio(rgb(sent), rgb(b)).toFixed(2)), thumb: ratio(rgb(readable(sent)), rgb(sent)).toFixed(2) });
     }
   }
+  console.log('options guard results (case mode sent -> shown | ratio on surface, panel, hover | thumb):');
+  for (const r of optionsRows) console.log(`  ${r.label.padEnd(20)} ${r.mode.padEnd(5)} ${r.sent} -> ${r.shown} ${r.kept ? 'kept' : 'FALLS BACK'} | ${r.onBackdrops.join(' ')} | ${r.thumb}`);
+  console.log('options fallback #60a5fa (what Default shows):');
+  for (const mode of ['light', 'dark']) console.log(`  ${mode.padEnd(5)} ${OPTIONS_BACKDROPS[mode].map((b) => ratio(rgb(OPTIONS_DEFAULT), rgb(b)).toFixed(2)).join(' ')} | thumb ${ratio(rgb(readable(OPTIONS_DEFAULT)), rgb(OPTIONS_DEFAULT)).toFixed(2)}`);
   // Default is #60a5fa, the master value, in both modes, and with nothing cached.
   await page.media('light');
   await page.load({ page: 'options.html', blockUrls: ['*options.js'], state: {} });
   ok((await optionsProbe()).primary === '#60a5fa', 'options Default (no cache) is #60a5fa');
-  // System theme: Options follows the browser's own mode live (watchColorScheme in options/index.ts).
-  for (const [first, second] of [['dark', 'light'], ['light', 'dark']]) {
-    const appearance = { theme: 'system', accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' };
-    await page.media(first);
-    await page.load({ page: 'options.html', state: await bg.state('connected-idle', appearance) });
-    let o = await optionsProbe();
-    const wantOf = (m) => (m === 'dark' ? appearance.accentColorDark : appearance.accentColorLight);
-    ok(o.primary === wantOf(first), `options system/${first} ${o.primary}`);
-    await page.media(second);
-    await new Promise((r) => setTimeout(r, 200));
-    o = await optionsProbe();
-    ok(o.primary === wantOf(second) && o.saveBg === rgb(wantOf(second)) && o.dark === (second === 'dark'), `options system ${first}->${second} live ${o.primary} ${o.saveBg}`);
+  // System theme: Options follows the browser's own mode live (watchColorScheme in options/index.ts),
+  // and the guard runs per mode on every flip (Amber: dark kept, light falls back).
+  for (const [accents, label] of [[{ accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' }, 'Graphite Amber'], [{ accentColorLight: '#d97706', accentColorDark: '#fbbf24' }, 'Customize Amber']]) {
+    for (const [first, second] of [['dark', 'light'], ['light', 'dark']]) {
+      const appearance = { theme: 'system', ...accents };
+      await page.media(first);
+      await page.load({ page: 'options.html', state: await bg.state('connected-idle', appearance) });
+      let o = await optionsProbe();
+      const wantOf = (m) => { const a = m === 'dark' ? accents.accentColorDark : accents.accentColorLight; return optionsSafe(a, m) ? a : OPTIONS_DEFAULT; };
+      ok(o.primary === wantOf(first), `options ${label} system/${first} ${o.primary}`);
+      await page.media(second);
+      await new Promise((r) => setTimeout(r, 200));
+      o = await optionsProbe();
+      ok(o.primary === wantOf(second) && o.saveBg === rgb(wantOf(second)) && o.dark === (second === 'dark'), `options ${label} system ${first}->${second} live ${o.primary} ${o.saveBg}`);
+    }
   }
 
   // ---- Toggle rows (Atlas 2026-12-10): the whole row toggles, exactly once; the switch stays the only focus stop.
