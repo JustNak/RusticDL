@@ -366,6 +366,14 @@ try {
       { id: 'extension-enabled-row', toggle: 'extension-enabled-toggle', name: 'Capture downloads', key: 'enabled', flipped: false },
     ];
     const withChangeCounter = () => page.evaluate(`(() => { window.__changes = 0; document.querySelectorAll('.pop .switch input').forEach((i) => i.addEventListener('change', () => { window.__changes += 1; })); })()`);
+    // Hovering a row (mouse move only) must never toggle it.
+    await page.load({ state: await bg.state('connected-active', undefined) });
+    for (const row of ROWS) {
+      const [hx, hy] = await pointOf(row.id, 'row');
+      await page.mouse(hx, hy);
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    ok((await updates()).length === 0, 'hovering toggle rows changes nothing');
     for (const row of ROWS) {
       for (const part of ['row', 'label', 'icon', 'switch']) {
         await page.load({ state: await bg.state('connected-active', undefined) });
