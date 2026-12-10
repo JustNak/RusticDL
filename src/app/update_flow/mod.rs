@@ -280,6 +280,10 @@ impl DownloadApp {
         };
         let _ = save_pending_whats_new(&self.paths, &pending);
 
+        let is_dark = cx.theme().is_dark();
+        let theme_name = if is_dark { "dark" } else { "light" }.to_string();
+        let accent_hex = crate::appearance::resolved_accent_hex(&self.settings, is_dark);
+
         let opts = LaunchUpdaterOpts {
             download_url: info.setup_download_url.clone(),
             from_version,
@@ -287,6 +291,8 @@ impl DownloadApp {
             release_page: info.html_url.clone(),
             setup_size: info.setup_size,
             setup_sha256: info.setup_sha256.clone(),
+            theme: Some(theme_name),
+            accent: accent_hex,
         };
 
         if let Err(message) = launch_updater(&opts) {

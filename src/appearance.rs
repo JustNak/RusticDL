@@ -563,6 +563,11 @@ pub fn accent_to_hex(settings: &Settings) -> String {
     hsla_to_hex(color)
 }
 
+/// Resolve the active accent to `#RRGGBB` when a non-Default preset is chosen.
+pub fn resolved_accent_hex(settings: &Settings, is_dark: bool) -> Option<String> {
+    resolve_accent_color(settings, is_dark).map(hsla_to_hex)
+}
+
 fn hsla_to_hex(color: Hsla) -> String {
     // gpui Hsla: h in 0..1 turns, s/l in 0..1
     let h = color.h * 360.0;

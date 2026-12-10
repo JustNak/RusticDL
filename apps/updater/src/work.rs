@@ -6,8 +6,10 @@ use crate::install::{apply_update_package, relaunch_app};
 use crate::process::{close_app_for_replace, WaitError};
 use crate::ui::ProgressSink;
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug)]
 pub enum UpdateOutcome {
@@ -47,6 +49,7 @@ pub enum UpdatePhase {
 }
 
 /// The one legal success path: prepare installer → close rusticdl → replace → open once.
+#[allow(dead_code)] // public contract verified by unit tests
 pub fn update_success_phases(has_download_url: bool) -> &'static [UpdatePhase] {
     if has_download_url {
         &[
@@ -65,6 +68,51 @@ pub fn update_success_phases(has_download_url: bool) -> &'static [UpdatePhase] {
     }
 }
 
+/// Best-effort diagnostic log in `%TEMP%/rusticdl-update/updater.log`.
+/// Overwritten on each updater launch so it stays small and readable.
+pub fn init_log(args: &UpdaterArgs) {
+    let path = log_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::File::create(&path) {
+        let ts = unix_secs();
+        let _ = writeln!(
+            f,
+            "[{ts}] RusticDL Updater v{} started (pid={})",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id()
+        );
+        let _ = writeln!(
+            f,
+            "[{ts}] from={:?} to={:?} app_exe={}",
+            args.from_version,
+            args.to_version,
+            args.app_exe.display()
+        );
+    }
+}
+
+pub fn log_line(msg: &str) {
+    let path = log_file_path();
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{}] {msg}", unix_secs());
+    }
+}
+
+fn log_file_path() -> PathBuf {
+    std::env::temp_dir()
+        .join("rusticdl-update")
+        .join("updater.log")
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 trait UpdateDriver {
     fn download(
         &mut self,
@@ -76,6 +124,7 @@ trait UpdateDriver {
     fn resolve_local(
         &mut self,
         path: &Path,
+        expected_sha256: Option<&str>,
         progress: &dyn ProgressSink,
     ) -> Result<PathBuf, String>;
     fn close_app(
@@ -92,6 +141,7 @@ trait UpdateDriver {
         progress: &dyn ProgressSink,
     ) -> Result<(), String>;
     fn relaunch(&mut self, app_exe: &Path) -> Result<(), String>;
+    fn cleanup_downloaded(&mut self, path: &Path);
 }
 
 struct RealDriver;
@@ -104,16 +154,29 @@ impl UpdateDriver for RealDriver {
         expected_sha256: Option<&str>,
         progress: &dyn ProgressSink,
     ) -> Result<PathBuf, String> {
-        download_installer(url, expected_size, expected_sha256, progress)
+        log_line(&format!("phase=download url={url}"));
+        let res = download_installer(url, expected_size, expected_sha256, progress);
+        match &res {
+            Ok(p) => log_line(&format!("download complete: {}", p.display())),
+            Err(e) => log_line(&format!("download failed: {e}")),
+        }
+        res
     }
 
     fn resolve_local(
         &mut self,
         path: &Path,
+        expected_sha256: Option<&str>,
         progress: &dyn ProgressSink,
     ) -> Result<PathBuf, String> {
+        log_line(&format!("phase=resolve_local path={}", path.display()));
         progress.set_status("Preparing installer…".into());
-        resolve_local_installer(path)
+        progress.set_detail(String::new());
+        let res = resolve_local_installer(path, expected_sha256);
+        if let Err(ref e) = res {
+            log_line(&format!("resolve_local failed: {e}"));
+        }
+        res
     }
 
     fn close_app(
@@ -123,7 +186,15 @@ impl UpdateDriver for RealDriver {
         timeout: Duration,
         progress: &dyn ProgressSink,
     ) -> Result<(), WaitError> {
-        close_app_for_replace(wait_pid, app_exe, timeout, progress)
+        log_line(&format!(
+            "phase=close_app wait_pid={wait_pid:?} timeout={}s",
+            timeout.as_secs()
+        ));
+        let res = close_app_for_replace(wait_pid, app_exe, timeout, progress);
+        if res.is_err() {
+            log_line("close_app timed out");
+        }
+        res
     }
 
     fn install(
@@ -132,12 +203,28 @@ impl UpdateDriver for RealDriver {
         app_exe: &Path,
         progress: &dyn ProgressSink,
     ) -> Result<(), String> {
-        apply_update_package(path, app_exe, progress)
+        log_line(&format!("phase=install package={}", path.display()));
+        let res = apply_update_package(path, app_exe, progress);
+        match &res {
+            Ok(()) => log_line("install succeeded"),
+            Err(e) => log_line(&format!("install failed: {e}")),
+        }
+        res
     }
 
     fn relaunch(&mut self, app_exe: &Path) -> Result<(), String> {
-        std::thread::sleep(Duration::from_millis(350));
-        relaunch_app(app_exe)
+        log_line(&format!("phase=relaunch exe={}", app_exe.display()));
+        std::thread::sleep(Duration::from_millis(250));
+        let res = relaunch_app(app_exe);
+        match &res {
+            Ok(()) => log_line("relaunch succeeded"),
+            Err(e) => log_line(&format!("relaunch failed: {e}")),
+        }
+        res
+    }
+
+    fn cleanup_downloaded(&mut self, path: &Path) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -150,7 +237,9 @@ fn run_update_with(
     progress: &dyn ProgressSink,
     driver: &mut dyn UpdateDriver,
 ) -> UpdateOutcome {
+    let is_downloaded = args.download_url.is_some();
     let installer_path = if let Some(url) = &args.download_url {
+        progress.set_phase(UpdatePhase::Download);
         match driver.download(
             url,
             args.expected_size,
@@ -161,7 +250,8 @@ fn run_update_with(
             Err(e) => return UpdateOutcome::DownloadFailed(e),
         }
     } else if let Some(path) = &args.installer_path {
-        match driver.resolve_local(path, progress) {
+        progress.set_phase(UpdatePhase::ResolveLocal);
+        match driver.resolve_local(path, args.expected_sha256.as_deref(), progress) {
             Ok(path) => path,
             Err(e) => return UpdateOutcome::DownloadFailed(e),
         }
@@ -171,18 +261,29 @@ fn run_update_with(
         );
     };
 
+    progress.set_phase(UpdatePhase::CloseApp);
     let timeout = Duration::from_secs(args.wait_timeout_secs.max(5));
     if let Err(WaitError::Timeout) =
         driver.close_app(args.wait_pid, &args.app_exe, timeout, progress)
     {
+        if is_downloaded {
+            driver.cleanup_downloaded(&installer_path);
+        }
         return UpdateOutcome::WaitTimeout;
     }
 
-    if let Err(e) = driver.install(&installer_path, &args.app_exe, progress) {
+    progress.set_phase(UpdatePhase::Install);
+    let install_result = driver.install(&installer_path, &args.app_exe, progress);
+    if is_downloaded {
+        driver.cleanup_downloaded(&installer_path);
+    }
+    if let Err(e) = install_result {
         return UpdateOutcome::InstallFailed(e);
     }
 
+    progress.set_phase(UpdatePhase::Relaunch);
     progress.set_status("Starting RusticDL…".into());
+    progress.set_detail(String::new());
     progress.set_progress_percent(100);
 
     if let Err(e) = driver.relaunch(&args.app_exe) {
@@ -203,6 +304,8 @@ mod tests {
     struct NoopProgress;
     impl ProgressSink for NoopProgress {
         fn set_status(&self, _text: String) {}
+        fn set_detail(&self, _text: String) {}
+        fn set_phase(&self, _phase: UpdatePhase) {}
         fn set_progress_percent(&self, _percent: u32) {}
         fn set_progress_unknown(&self) {}
     }
@@ -213,6 +316,7 @@ mod tests {
         ResolveLocal,
         CloseApp { wait_pid: Option<u32> },
         Install,
+        CleanupDownloaded,
         Relaunch,
     }
 
@@ -255,6 +359,7 @@ mod tests {
         fn resolve_local(
             &mut self,
             path: &Path,
+            _expected_sha256: Option<&str>,
             _progress: &dyn ProgressSink,
         ) -> Result<PathBuf, String> {
             self.push(Call::ResolveLocal);
@@ -293,6 +398,10 @@ mod tests {
         fn relaunch(&mut self, _app_exe: &Path) -> Result<(), String> {
             self.push(Call::Relaunch);
             Ok(())
+        }
+
+        fn cleanup_downloaded(&mut self, _path: &Path) {
+            self.push(Call::CleanupDownloaded);
         }
     }
 
@@ -357,13 +466,14 @@ mod tests {
                     wait_pid: Some(4242)
                 },
                 Call::Install,
+                Call::CleanupDownloaded,
                 Call::Relaunch,
             ]
         );
     }
 
     #[test]
-    fn run_update_local_path_uses_same_close_replace_relaunch_order() {
+    fn run_update_local_path_uses_same_order_and_preserves_user_file() {
         let args = local_args();
         let (mut driver, calls) = RecordingDriver::new();
         let outcome = run_update_with(&args, &NoopProgress, &mut driver);
@@ -393,6 +503,7 @@ mod tests {
                 Call::CloseApp {
                     wait_pid: Some(4242)
                 },
+                Call::CleanupDownloaded,
             ]
         );
     }
@@ -412,6 +523,7 @@ mod tests {
                     wait_pid: Some(4242)
                 },
                 Call::Install,
+                Call::CleanupDownloaded,
             ]
         );
     }
