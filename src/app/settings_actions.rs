@@ -439,8 +439,8 @@ impl DownloadApp {
     /// Safety: never enqueues without a confirm dialog. Skips when disabled,
     /// tray-hidden, a dialog is already open, or the same URL set was just offered.
     pub(crate) fn on_window_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Restored by the compositor, taskbar, or a revealed special workspace.
-        #[cfg(target_os = "linux")]
+        // Restored by the compositor, taskbar, Dock, or a revealed special workspace.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.window_hidden_to_tray = false;
         }

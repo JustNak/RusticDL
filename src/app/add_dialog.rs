@@ -125,7 +125,7 @@ fn submit_add_download(
 }
 
 impl DownloadApp {
-    pub(super) fn open_add_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_add_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let default_dir = self.settings.download_directory.clone();
         let settings = self.settings.clone();
         let engine = self.engine.clone();

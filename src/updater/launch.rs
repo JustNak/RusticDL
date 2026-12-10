@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::branding::{UPDATER_EXE_NAME, UPDATER_NAME};
 
@@ -11,6 +12,8 @@ pub struct LaunchUpdaterOpts {
     pub release_page: String,
     pub setup_size: Option<u64>,
     pub setup_sha256: Option<String>,
+    pub theme: Option<String>,
+    pub accent: Option<String>,
 }
 
 /// Resolve `rusticdl-updater.exe` next to the running main executable.
@@ -29,32 +32,149 @@ pub fn updater_exe_path() -> Result<PathBuf, String> {
     Ok(updater)
 }
 
-/// Copy the install-dir updater to a temp path before spawn.
+/// Copy the install-dir updater to a unique per-run private path before spawn.
 ///
-/// NSIS overwrites `$INSTDIR\rusticdl-updater.exe` during silent update. If the
-/// helper is still running from that path, Windows refuses the write and the
-/// install fails (or leaves a stale helper). Running from `%TEMP%` avoids that.
-fn stage_updater_exe(installed: &std::path::Path) -> Result<PathBuf, String> {
-    let temp_dir = std::env::temp_dir().join("rusticdl-update");
-    std::fs::create_dir_all(&temp_dir)
-        .map_err(|e| format!("Could not create updater temp folder: {e}"))?;
-    let staged = temp_dir.join(UPDATER_EXE_NAME);
-    std::fs::copy(installed, &staged).map_err(|e| {
+/// NSIS overwrites `$INSTDIR\rusticdl-updater.exe` during silent update. Running
+/// from a private staging folder avoids locking the install copy, a unique per-run
+/// filename prevents sharing violations against AV/previous runs, and avoiding
+/// shared `/tmp` on Unix prevents cross-account symlink attacks.
+fn stage_updater_exe(installed: &Path) -> Result<PathBuf, String> {
+    let temp_dir = private_staging_dir()?;
+    stage_updater_exe_in(installed, &temp_dir)
+}
+
+fn private_staging_dir() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(local)
+                .join("RusticDL")
+                .join("updater")
+                .join("staged"));
+        }
+        Ok(std::env::temp_dir().join("rusticdl-update"))
+    }
+    #[cfg(unix)]
+    {
+        let candidate = |var: &str, suffix: &[&str]| -> Option<PathBuf> {
+            let val = std::env::var_os(var)?;
+            let mut p = PathBuf::from(val);
+            if !p.is_absolute() {
+                return None;
+            }
+            for part in suffix {
+                p.push(part);
+            }
+            Some(p)
+        };
+        candidate("XDG_RUNTIME_DIR", &["rusticdl", "updater", "staged"])
+            .or_else(|| candidate("XDG_CACHE_HOME", &["rusticdl", "updater", "staged"]))
+            .or_else(|| {
+                candidate(
+                    "HOME",
+                    &[".local", "state", "rusticdl", "updater", "staged"],
+                )
+            })
+            .ok_or_else(|| "Could not resolve private user directory to stage updater.".to_string())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        Ok(std::env::temp_dir().join("rusticdl-update"))
+    }
+}
+
+fn stage_updater_exe_in(installed: &Path, temp_dir: &Path) -> Result<PathBuf, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(temp_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("Refusing to stage updater in a symlink or non-directory.".into());
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(temp_dir)
+            .map_err(|e| format!("Could not create updater staging folder: {e}"))?;
+        let meta = std::fs::symlink_metadata(temp_dir)
+            .map_err(|e| format!("Could not stat updater staging folder: {e}"))?;
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || meta.uid() != unsafe { libc::geteuid() }
+        {
+            return Err("Updater staging folder failed ownership/symlink verification.".into());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(temp_dir)
+            .map_err(|e| format!("Could not create updater temp folder: {e}"))?;
+    }
+
+    // Best-effort cleanup of stale staged updater copies from previous runs.
+    if let Ok(entries) = std::fs::read_dir(temp_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("rusticdl-updater") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let staged_name = staged_updater_filename(pid, stamp);
+    let staged = temp_dir.join(staged_name);
+
+    // Create destination exclusively (no symlink following) and stream bytes across.
+    let mut src = std::fs::File::open(installed).map_err(|e| {
         format!(
-            "Could not stage {UPDATER_NAME} for update:\n{}\n→ {}\n{e}",
-            installed.display(),
+            "Could not read {UPDATER_NAME} for staging:\n{}\n{e}",
+            installed.display()
+        )
+    })?;
+    let mut dst_opts = std::fs::OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        dst_opts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut dst = dst_opts.open(&staged).map_err(|e| {
+        format!(
+            "Could not create staged {UPDATER_NAME}:\n{}\n{e}",
             staged.display()
         )
     })?;
+    if let Err(e) = std::io::copy(&mut src, &mut dst) {
+        drop(dst);
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!(
+            "Could not stage {UPDATER_NAME} for update:\n{}\n→ {}\n{e}",
+            installed.display(),
+            staged.display()
+        ));
+    }
+
     Ok(staged)
 }
 
-/// CLI args passed to the staged helper (download URL, optional SHA-256, …).
-fn updater_handoff_args(
-    opts: &LaunchUpdaterOpts,
-    app_exe: &std::path::Path,
-    pid: u32,
-) -> Vec<String> {
+fn staged_updater_filename(pid: u32, stamp_ms: u128) -> String {
+    if cfg!(windows) {
+        format!("rusticdl-updater-{pid}-{stamp_ms}.exe")
+    } else {
+        format!("rusticdl-updater-{pid}-{stamp_ms}")
+    }
+}
+
+/// CLI args passed to the staged helper (download URL, optional SHA-256, theme, …).
+fn updater_handoff_args(opts: &LaunchUpdaterOpts, app_exe: &Path, pid: u32) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--app-exe".into(),
         app_exe.to_string_lossy().into_owned(),
@@ -81,6 +201,24 @@ fn updater_handoff_args(
     {
         args.push("--expected-sha256".into());
         args.push(sha256.to_string());
+    }
+    if let Some(theme) = opts
+        .theme
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        args.push("--theme".into());
+        args.push(theme.to_string());
+    }
+    if let Some(accent) = opts
+        .accent
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        args.push("--accent".into());
+        args.push(accent.to_string());
     }
     args
 }
@@ -112,13 +250,48 @@ pub fn launch_updater(opts: &LaunchUpdaterOpts) -> Result<(), String> {
     }
 }
 
+/// Quote a single argument per Win32 `CommandLineToArgvW` rules.
+#[cfg(any(windows, test))]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 /// Detached spawn that survives app quit, with UAC-safe fallback.
 ///
 /// `CreateProcess` cannot elevate. If the target still needs elevation (missing
 /// asInvoker manifest, AppCompat "Run as administrator", etc.), Windows returns
 /// ERROR_ELEVATION_REQUIRED (740). Retry via `ShellExecuteEx`, which can show UAC.
 #[cfg(windows)]
-fn spawn_detached_windows(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
+fn spawn_detached_windows(exe: &Path, args: &[String]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
 
     // CREATE_BREAKAWAY_FROM_JOB: leave the parent's job so KILL_ON_JOB_CLOSE
@@ -170,7 +343,7 @@ fn spawn_detached_windows(exe: &std::path::Path, args: &[String]) -> Result<(), 
 }
 
 #[cfg(windows)]
-fn shell_execute_detached(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
+fn shell_execute_detached(exe: &Path, args: &[String]) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::CloseHandle;
@@ -184,29 +357,19 @@ fn shell_execute_detached(exe: &std::path::Path, args: &[String]) -> Result<(), 
     }
 
     let file = wide(exe.as_os_str());
-    let params = {
-        let mut joined = String::new();
-        for (i, arg) in args.iter().enumerate() {
-            if i > 0 {
-                joined.push(' ');
-            }
-            if arg.chars().any(|c| c.is_whitespace()) {
-                joined.push('"');
-                joined.push_str(&arg.replace('"', "\\\""));
-                joined.push('"');
-            } else {
-                joined.push_str(arg);
-            }
-        }
-        wide(std::ffi::OsStr::new(&joined))
-    };
+    let joined = args
+        .iter()
+        .map(|arg| quote_windows_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params = wide(std::ffi::OsStr::new(&joined));
 
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
-        nShow: SW_SHOWNORMAL.0 as i32,
+        nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
 
@@ -239,6 +402,8 @@ mod tests {
             release_page: "https://github.com/JustNak/RusticDL/releases".into(),
             setup_size: Some(12),
             setup_sha256,
+            theme: Some("dark".into()),
+            accent: Some("#60a5fa".into()),
         }
     }
 
@@ -248,11 +413,45 @@ mod tests {
         let args = updater_handoff_args(&opts(Some(hash.into())), Path::new("rusticdl.exe"), 7);
         let flag = args.iter().position(|a| a == "--expected-sha256");
         assert_eq!(flag.map(|i| args[i + 1].as_str()), Some(hash));
+        let theme_flag = args.iter().position(|a| a == "--theme");
+        assert_eq!(theme_flag.map(|i| args[i + 1].as_str()), Some("dark"));
+        let accent_flag = args.iter().position(|a| a == "--accent");
+        assert_eq!(accent_flag.map(|i| args[i + 1].as_str()), Some("#60a5fa"));
     }
 
     #[test]
     fn handoff_omits_expected_sha256_when_sums_missing() {
         let args = updater_handoff_args(&opts(None), Path::new("rusticdl.exe"), 7);
         assert!(!args.iter().any(|a| a == "--expected-sha256"));
+    }
+
+    #[test]
+    fn quote_windows_arg_handles_empty_spaces_and_trailing_backslash() {
+        assert_eq!(quote_windows_arg("plain"), "plain");
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\RusticDL\"),
+            r#""C:\Program Files\RusticDL\\""#
+        );
+        assert_eq!(quote_windows_arg(r#"a"b"#), r#""a\"b""#);
+    }
+
+    #[test]
+    fn stage_updater_creates_unique_copy() {
+        let dir = std::env::temp_dir().join(format!("rusticdl-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("source-updater.exe");
+        let temp = dir.join("staged");
+        std::fs::write(&src, b"updater-binary").unwrap();
+        let staged = stage_updater_exe_in(&src, &temp).unwrap();
+        assert!(staged.is_file());
+        assert_eq!(std::fs::read(&staged).unwrap(), b"updater-binary");
+        assert!(staged
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("rusticdl-updater-"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

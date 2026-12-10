@@ -7,7 +7,8 @@ Browser extension
   → native messaging (stdio, length-prefixed JSON)
   → native host
   → Windows: named pipe \\.\pipe\rusticdl.v1
-    Linux:   Unix socket $XDG_RUNTIME_DIR/rusticdl.v1.sock
+    macOS:   Unix socket ~/Library/Caches/RusticDL/rusticdl.v1.sock
+    Linux:   Unix socket $XDG_RUNTIME_DIR/rusticdl.v1.sock (fallback ~/.cache/rusticdl/rusticdl.v1.sock)
   → desktop app
 ```
 

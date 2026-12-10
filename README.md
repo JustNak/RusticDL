@@ -14,6 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="MIT License"></a>
   <a href="https://github.com/JustNak/RusticDL/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/JustNak/RusticDL/ci.yml?branch=master&style=for-the-badge&label=CI" alt="CI status"></a>
   <img src="https://img.shields.io/badge/Platform-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows">
+  <img src="https://img.shields.io/badge/Platform-macOS-000000?style=for-the-badge&logo=apple&logoColor=white" alt="macOS">
   <img src="https://img.shields.io/badge/Platform-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux">
   <img src="https://img.shields.io/badge/Rust-stable-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust">
 </p>
@@ -35,8 +36,9 @@ Download the latest stable build from [GitHub Releases](https://github.com/JustN
 | **`RusticDL-windows-x64-setup.exe`** | **Recommended** — NSIS installer (app, native host, browser host registration) |
 | **`RusticDL-windows-x64.zip`** | Portable app (`rusticdl.exe`) |
 | **`RusticDL-full-windows-x64.zip`** | Portable app, native host, register scripts, and browser extension packages |
+| **`RusticDL-macos-arm64.tar.gz`** | macOS (Apple Silicon, macOS 12+) `RusticDL.app`, native host, updater, and `install-macos.sh` |
 | **`RusticDL-linux-x64.tar.gz`** | Linux app, native host, updater, and `install-linux.sh` |
-| **`SHA256SUMS`** | GNU sha256sum listing for the Linux tarball and Windows setup.exe |
+| **`SHA256SUMS`** | GNU sha256sum listing for the Linux tarball, Windows setup.exe, and macOS tarball |
 | **`extension-chromium.zip`** | Chromium, Edge, and Brave unpacked extension |
 | **`extension-firefox.zip`** | Firefox temporary-add-on package |
 
@@ -47,6 +49,19 @@ Run **`RusticDL-windows-x64-setup.exe`**. The installer is per-user and needs no
 For a portable build, extract `RusticDL-windows-x64.zip` or `RusticDL-full-windows-x64.zip` and run `rusticdl.exe`.
 
 The installer does not add browser extensions; load one from the table separately (see [Browser extension](docs/browser-extension.md)). Release installers are unsigned, so Windows may show SmartScreen or a UAC prompt.
+
+### macOS
+
+Download **`RusticDL-macos-arm64.tar.gz`** (Apple Silicon, macOS 12+), then:
+
+```bash
+tar -xzf RusticDL-macos-arm64.tar.gz
+./install-macos.sh
+```
+
+This installs `RusticDL.app` into `~/Applications/` without sudo (set `RUSTICDL_APP_DIR=/Applications` to install system-wide) and registers the browser native messaging host for Chrome, Brave, Vivaldi, Arc, Edge, and Firefox. You can also drag `RusticDL.app` directly into Applications and register the host from **Settings → Browser → Register browser host**.
+
+On macOS, the sidebar sits on the right opposite the native traffic lights with the same design, closing the window hides to the Dock (reopen via the Dock icon, quit with **Cmd+Q**), and in-app updates replace `RusticDL.app` automatically.
 
 ### Linux
 
@@ -74,7 +89,7 @@ Nightly builds are pre-releases for testing. Switch to them under **Settings →
 - Download in parallel Range segments with map-authoritative resume; interrupted jobs reconnect with backoff and reuse their segment map.
 - Set the download directory, concurrency, auto-retry, an optional global speed limit, and multi-segment caps.
 - Resolve same-name conflicts with rename, overwrite, or cancel; active duplicate URLs are not queued twice.
-- Get Windows notifications through the tray, OS notifications, or in-app toasts.
+- Get OS notifications through the Windows tray, macOS Notification Center, Linux `notify-send`, or in-app toasts.
 - Customize appearance: light, dark, or system theme; accents, transparency, blur, film grain, density, corners, vignette, progress styles, and reduced motion.
 - Keep queue, settings, and window geometry between runs.
 - Hand downloads from Firefox or Chromium to RusticDL through the browser extension and native host; configure capture in the app.
@@ -89,6 +104,7 @@ Nightly builds are pre-releases for testing. Switch to them under **Settings →
 ## Data location
 
 - Windows: `%APPDATA%\RusticDL\` (`settings.json`, `state.json`)
+- macOS: `~/Library/Application Support/RusticDL/` (`settings.json`, `state.json`)
 - Linux: `~/.local/share/RusticDL/` (`settings.json`, `state.json`)
 
 Partial downloads are written beside the destination as `filename.ext.part`. Multi-segment jobs also store their segment map in `state.json`.

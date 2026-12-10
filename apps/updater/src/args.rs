@@ -7,14 +7,14 @@ pub struct UpdaterArgs {
     pub installer_path: Option<PathBuf>,
     pub wait_pid: Option<u32>,
     pub app_exe: PathBuf,
-    #[allow(dead_code)] // reserved for richer UI copy / logs
     pub from_version: Option<String>,
     pub to_version: Option<String>,
-    #[cfg(windows)]
     pub release_page: Option<String>,
     pub expected_size: Option<u64>,
     pub expected_sha256: Option<String>,
     pub wait_timeout_secs: u64,
+    pub theme: Option<String>,
+    pub accent: Option<String>,
 }
 
 impl UpdaterArgs {
@@ -29,11 +29,12 @@ impl UpdaterArgs {
         let mut app_exe = None;
         let mut from_version = None;
         let mut to_version = None;
-        #[cfg(windows)]
         let mut release_page = None;
         let mut expected_size = None;
         let mut expected_sha256 = None;
         let mut wait_timeout_secs = 90_u64;
+        let mut theme = None;
+        let mut accent = None;
 
         let mut iter = args.into_iter().map(|s| s.as_ref().to_string());
         while let Some(arg) = iter.next() {
@@ -56,17 +57,7 @@ impl UpdaterArgs {
                 "--app-exe" => app_exe = Some(PathBuf::from(next("--app-exe")?)),
                 "--from-version" => from_version = Some(next("--from-version")?),
                 "--to-version" => to_version = Some(next("--to-version")?),
-                "--release-page" => {
-                    let page = next("--release-page")?;
-                    #[cfg(windows)]
-                    {
-                        release_page = Some(page);
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        let _ = page;
-                    }
-                }
+                "--release-page" => release_page = Some(next("--release-page")?),
                 "--expected-size" => {
                     let raw = next("--expected-size")?;
                     expected_size = Some(
@@ -81,6 +72,8 @@ impl UpdaterArgs {
                         .parse::<u64>()
                         .map_err(|_| format!("Invalid --wait-timeout-secs: {raw}"))?;
                 }
+                "--theme" => theme = Some(next("--theme")?),
+                "--accent" => accent = Some(next("--accent")?),
                 "--help" | "-h" => {
                     return Err(help_text());
                 }
@@ -90,6 +83,9 @@ impl UpdaterArgs {
 
         let app_exe =
             app_exe.ok_or_else(|| format!("--app-exe is required.\n\n{}", help_text()))?;
+        if app_exe.as_os_str().is_empty() {
+            return Err("--app-exe cannot be empty.".into());
+        }
 
         if download_url.is_none() && installer_path.is_none() {
             return Err(format!(
@@ -101,18 +97,51 @@ impl UpdaterArgs {
             return Err("Use only one of --download-url or --installer-path.".into());
         }
 
+        if let Some(ref url) = download_url {
+            let trimmed = url.trim();
+            if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+                return Err(format!(
+                    "Invalid --download-url (must start with https:// or http://): {url}"
+                ));
+            }
+        }
+
+        if let Some(ref raw) = expected_sha256 {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && (trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()))
+            {
+                return Err(format!(
+                    "Invalid --expected-sha256 (expected 64 hex characters): {raw}"
+                ));
+            }
+        }
+
         Ok(Self {
-            download_url,
+            download_url: download_url.map(|u| u.trim().to_string()),
             installer_path,
             wait_pid,
             app_exe,
-            from_version,
-            to_version,
-            #[cfg(windows)]
-            release_page,
+            from_version: from_version
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            to_version: to_version
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            release_page: release_page
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty()),
             expected_size,
-            expected_sha256,
+            expected_sha256: expected_sha256
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty()),
             wait_timeout_secs,
+            theme: theme
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
+            accent: accent
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty()),
         })
     }
 }
@@ -131,9 +160,11 @@ Options:
   --from-version <semver>    Current version (UI)
   --to-version <semver>      Target version (UI)
   --release-page <url>       Opened when the update fails
-  --expected-size <bytes>    Optional Content-Length hint
-  --expected-sha256 <hex>    Required on Linux; used on Windows when SHA256SUMS has setup.exe
+  --expected-size <bytes>    Optional Content-Length / integrity check
+  --expected-sha256 <hex>    Required on Linux; verified on Windows when present
   --wait-timeout-secs <n>    Max seconds to wait for main exit (default 90)
+  --theme <light|dark|system> Match main app theme
+  --accent <#RRGGBB>         Match main app accent color
 "#
     .trim()
     .to_string()
@@ -152,21 +183,30 @@ mod tests {
             "https://example.com/setup.exe",
             "--wait-pid",
             "1234",
+            "--from-version",
+            "0.2.0",
             "--to-version",
             "0.2.1",
             "--expected-size",
             "1024",
             "--expected-sha256",
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "--theme",
+            "dark",
+            "--accent",
+            "#60a5fa",
         ])
         .unwrap();
         assert_eq!(args.wait_pid, Some(1234));
+        assert_eq!(args.from_version.as_deref(), Some("0.2.0"));
         assert_eq!(args.to_version.as_deref(), Some("0.2.1"));
         assert_eq!(args.expected_size, Some(1024));
         assert_eq!(
             args.expected_sha256.as_deref(),
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
+        assert_eq!(args.theme.as_deref(), Some("dark"));
+        assert_eq!(args.accent.as_deref(), Some("#60a5fa"));
         assert!(args.download_url.is_some());
         assert!(args.installer_path.is_none());
     }
@@ -183,5 +223,31 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains("only one"));
+    }
+
+    #[test]
+    fn rejects_non_http_download_url() {
+        let err = UpdaterArgs::parse([
+            "--app-exe",
+            "rusticdl.exe",
+            "--download-url",
+            "file:///C:/setup.exe",
+        ])
+        .unwrap_err();
+        assert!(err.contains("https://"));
+    }
+
+    #[test]
+    fn rejects_malformed_sha256() {
+        let err = UpdaterArgs::parse([
+            "--app-exe",
+            "rusticdl.exe",
+            "--download-url",
+            "https://example.com/setup.exe",
+            "--expected-sha256",
+            "not-a-valid-sha256",
+        ])
+        .unwrap_err();
+        assert!(err.contains("64 hex"));
     }
 }

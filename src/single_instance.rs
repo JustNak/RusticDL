@@ -74,6 +74,7 @@ fn try_acquire_mutex() -> bool {
 #[cfg(unix)]
 fn try_acquire_flock() -> bool {
     use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     use std::sync::OnceLock;
 
@@ -81,12 +82,17 @@ fn try_acquire_flock() -> bool {
 
     let path = crate::branding::instance_lock_path();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if let Err(error) = crate::ipc::ensure_private_socket_dir(parent) {
+            eprintln!("[single_instance] refused insecure runtime directory: {error}");
+            return true;
+        }
     }
     let file = match OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
     {
         Ok(file) => file,
@@ -154,9 +160,8 @@ fn send_show_window_once(request_json: &str) -> bool {
 #[cfg(unix)]
 fn send_show_window_once(request_json: &str) -> bool {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
 
-    let mut stream = match UnixStream::connect(ipc_transport_path()) {
+    let mut stream = match crate::ipc::connect_verified_unix_socket(&ipc_transport_path()) {
         Ok(stream) => stream,
         Err(_) => return false,
     };

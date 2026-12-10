@@ -263,14 +263,15 @@ pub fn shrink_hidden_main_window_hwnd(hwnd: isize) {
     trim_process_memory_for_background();
 }
 
-/// Hide a GPUI window from the taskbar (true tray hide).
+/// Hide a GPUI window from the taskbar (true tray hide) or Dock on macOS.
 ///
 /// Returns whether the window actually left the screen (or was minimized
 /// somewhere that honours it). `false` means it is still visible, so callers
 /// must not record it as hidden or tell the user it is gone.
-pub fn hide_main_window(window: &gpui::Window) -> bool {
+pub fn hide_main_window(window: &gpui::Window, cx: &gpui::App) -> bool {
     #[cfg(windows)]
     {
+        let _ = cx;
         let hwnd = main_window_hwnd(window);
         if hwnd != 0 {
             show_hwnd(hwnd, false);
@@ -280,6 +281,7 @@ pub fn hide_main_window(window: &gpui::Window) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = cx;
         // Hyprland ignores minimize; a special workspace really takes the
         // window off screen. Elsewhere minimize works only on desktops that
         // implement it (tiling compositors silently drop the request).
@@ -295,9 +297,16 @@ pub fn hide_main_window(window: &gpui::Window) -> bool {
         }
         false
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
     {
         let _ = window;
+        cx.hide();
+        trim_process_memory_for_background();
+        true
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (window, cx);
         false
     }
 }
@@ -354,9 +363,10 @@ pub(crate) fn desktop_supports_minimize(xdg_current_desktop: Option<&str>) -> bo
 /// clear minimized, so that session returns `false` unless Hyprland actually
 /// moved the window; the hidden flag then stays set until the compositor
 /// reports activation.
-pub fn show_main_window(window: &mut gpui::Window) -> bool {
+pub fn show_main_window(window: &mut gpui::Window, cx: &gpui::App) -> bool {
     #[cfg(windows)]
     {
+        let _ = cx;
         let hwnd = main_window_hwnd(window);
         if hwnd != 0 {
             show_hwnd(hwnd, true);
@@ -366,14 +376,22 @@ pub fn show_main_window(window: &mut gpui::Window) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = cx;
         // Compositor-side restore (Hyprland move, KWin unminimize) runs exactly
         // once per Show, in `DownloadApp::restore_main_window_now`. This render
         // path only activates; the hidden flag is owned by that restore.
         linux_restore::activate_for_restore(window);
         return false;
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
     {
+        cx.activate(true);
+        window.activate_window();
+        return true;
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = cx;
         window.activate_window();
         true
     }

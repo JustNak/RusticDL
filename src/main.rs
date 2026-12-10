@@ -26,25 +26,45 @@ mod wake_diag;
 mod window_icon;
 mod window_placement;
 
-use app::DownloadApp;
+use app::{DownloadApp, FilterKind};
 use assets::Assets;
 #[cfg(windows)]
 use branding::APP_USER_MODEL_ID;
 use branding::{APP_NAME, MAIN_WINDOW_APP_ID};
 use download::{spawn_engine, EngineRuntimeConfig, FileJobStore};
 use gpui::{
-    point, px, size, App, AppContext, Application, Bounds, SharedString, WindowBounds,
+    actions, point, px, size, AnyWindowHandle, App, AppContext, Application, Bounds, Entity,
+    KeyBinding, Menu, MenuItem, OsAction, SharedString, SystemMenuType, WindowBounds,
     WindowDecorations, WindowOptions,
 };
-use gpui_component::{Root, TitleBar};
+use gpui_component::{input, Root, TitleBar};
 use ipc::{start_ipc_server, IpcBridge};
 use persistence::{app_paths, ensure_app_dirs, load_jobs, load_settings};
 use settings::{WindowLayout, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use single_instance::{claim_instance, InstanceRole};
 use startup::{apply_launch_at_startup, launched_minimized};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use window_icon::apply_app_icon;
 use window_placement::center_window;
+
+actions!(
+    rusticdl,
+    [
+        QuitApp,
+        ShowMainWindow,
+        HideApp,
+        HideOthers,
+        MinimizeWindow,
+        CloseWindow,
+        OpenAbout,
+        OpenSettings,
+        NewDownload,
+    ]
+);
+
+type MainAppSlot = Rc<RefCell<Option<(Entity<DownloadApp>, AnyWindowHandle)>>>;
 
 fn main() {
     wake_diag::init();
@@ -57,7 +77,7 @@ fn main() {
 
     let paths = app_paths();
     let _ = ensure_app_dirs(&paths);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         if let Err(error) = native_host_register::sync_native_host_registration() {
             eprintln!("[native-host] {error}");
@@ -113,71 +133,235 @@ fn main() {
     let initial_jobs = jobs;
     let initial_paths = paths;
 
-    Application::new()
-        .with_assets(Assets::new())
-        .run(move |cx: &mut App| {
-            gpui_component::init(cx);
+    let reopen_ipc = ipc_bridge.clone();
+    let application = Application::new().with_assets(Assets::new());
+    application.on_reopen(move |cx| {
+        reopen_ipc.request_show_window();
+        cx.activate(true);
+    });
+    application.run(move |cx: &mut App| {
+        gpui_component::init(cx);
+        let main_slot: MainAppSlot = Rc::new(RefCell::new(None));
+        #[cfg(target_os = "macos")]
+        configure_macos_menus(cx, Rc::clone(&main_slot));
 
-            let (window_bounds, needs_center) =
-                window_bounds_from_layout(&initial_settings.window_layout, cx);
-            let settings = initial_settings;
-            let jobs = initial_jobs;
-            let paths = initial_paths;
-            let engine = engine.clone();
-            let ui_rx = ui_rx.clone();
-            let ipc_bridge = ipc_bridge.clone();
+        let (window_bounds, needs_center) =
+            window_bounds_from_layout(&initial_settings.window_layout, cx);
+        let settings = initial_settings;
+        let jobs = initial_jobs;
+        let paths = initial_paths;
+        let engine = engine.clone();
+        let ui_rx = ui_rx.clone();
+        let ipc_bridge = ipc_bridge.clone();
 
-            cx.spawn(async move |cx| {
-                let handle = cx
-                    .open_window(
-                        WindowOptions {
-                            window_bounds: Some(window_bounds),
-                            titlebar: Some({
-                                let mut opts = TitleBar::title_bar_options();
-                                opts.title = Some(SharedString::from(APP_NAME));
-                                opts
-                            }),
-                            window_decorations: Some(WindowDecorations::Client),
-                            window_min_size: Some(size(
-                                px(MIN_WINDOW_WIDTH),
-                                px(MIN_WINDOW_HEIGHT),
-                            )),
-                            // Without an app id, Wayland `activate_window` skips the
-                            // xdg-activation token entirely.
-                            app_id: Some(MAIN_WINDOW_APP_ID.to_string()),
-                            show: !start_hidden,
-                            ..Default::default()
-                        },
-                        move |window, cx| {
-                            apply_app_icon(window);
-                            let view = cx.new(|cx| {
-                                DownloadApp::new(
-                                    jobs,
-                                    settings,
-                                    paths,
-                                    engine,
-                                    ui_rx,
-                                    ipc_bridge,
-                                    state_load_error,
-                                    window,
-                                    cx,
-                                )
-                            });
-                            cx.new(|cx| Root::new(view, window, cx))
-                        },
-                    )
-                    .expect("open window");
+        cx.spawn(async move |cx| {
+            let slot_for_open = Rc::clone(&main_slot);
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(window_bounds),
+                        titlebar: Some({
+                            let mut opts = TitleBar::title_bar_options();
+                            opts.title = Some(SharedString::from(APP_NAME));
+                            opts
+                        }),
+                        window_decorations: Some(WindowDecorations::Client),
+                        window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+                        // Without an app id, Wayland `activate_window` skips the
+                        // xdg-activation token entirely.
+                        app_id: Some(MAIN_WINDOW_APP_ID.to_string()),
+                        show: !start_hidden,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        apply_app_icon(window);
+                        let view = cx.new(|cx| {
+                            DownloadApp::new(
+                                jobs,
+                                settings,
+                                paths,
+                                engine,
+                                ui_rx,
+                                ipc_bridge,
+                                state_load_error,
+                                window,
+                                cx,
+                            )
+                        });
+                        *slot_for_open.borrow_mut() = Some((view.clone(), window.window_handle()));
+                        cx.new(|cx| Root::new(view, window, cx))
+                    },
+                )
+                .expect("open window");
 
-                // Fresh install / invalid restore: GPUI may still place the HWND at the
-                // CW_USEDEFAULT cascade corner — re-center with the monitor work area.
-                if needs_center {
-                    let _ = handle.update(cx, |_root, window, _cx| {
-                        center_window(window);
-                    });
-                }
-            })
-            .detach();
+            // Fresh install / invalid restore: GPUI may still place the HWND at the
+            // CW_USEDEFAULT cascade corner — re-center with the monitor work area.
+            if needs_center {
+                let _ = handle.update(cx, |_root, window, _cx| {
+                    center_window(window);
+                });
+            }
+        })
+        .detach();
+    });
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn build_macos_menus() -> Vec<Menu> {
+    vec![
+        Menu {
+            name: APP_NAME.into(),
+            items: vec![
+                MenuItem::action(format!("About {APP_NAME}"), OpenAbout),
+                MenuItem::separator(),
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action(format!("Hide {APP_NAME}"), HideApp),
+                MenuItem::action("Hide Others", HideOthers),
+                MenuItem::separator(),
+                MenuItem::action(format!("Quit {APP_NAME}"), QuitApp),
+            ],
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("New Download…", NewDownload),
+                MenuItem::separator(),
+                MenuItem::action("Close Window", CloseWindow),
+            ],
+        },
+        Menu {
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
+                MenuItem::os_action("Redo", input::Redo, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action("Cut", input::Cut, OsAction::Cut),
+                MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
+                MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
+                MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
+            ],
+        },
+        Menu {
+            name: "Window".into(),
+            items: vec![
+                MenuItem::action("Minimize", MinimizeWindow),
+                MenuItem::separator(),
+                MenuItem::action(format!("Show {APP_NAME}"), ShowMainWindow),
+            ],
+        },
+    ]
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn configure_macos_menus(cx: &mut App, main_slot: MainAppSlot) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("cmd-alt-h", HideOthers, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-n", NewDownload, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+    ]);
+
+    cx.set_menus(build_macos_menus());
+    cx.set_dock_menu(vec![MenuItem::action(
+        format!("Show {APP_NAME}"),
+        ShowMainWindow,
+    )]);
+
+    {
+        let slot = Rc::clone(&main_slot);
+        cx.on_action(move |_: &QuitApp, cx| {
+            let main = slot.borrow().as_ref().map(|(view, _)| view.clone());
+            if let Some(view) = main {
+                view.update(cx, |app, cx| app.force_quit_app(cx));
+            } else {
+                cx.quit();
+            }
         });
+    }
+    {
+        let slot = Rc::clone(&main_slot);
+        cx.on_action(move |_: &ShowMainWindow, cx| {
+            let main = slot.borrow().as_ref().map(|(view, _)| view.clone());
+            if let Some(view) = main {
+                view.update(cx, |app, cx| app.restore_main_window_now(cx));
+            } else {
+                cx.activate(true);
+            }
+        });
+    }
+    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &MinimizeWindow, cx| {
+        if let Some(win) = cx.active_window() {
+            let _ = win.update(cx, |_, window, _| window.minimize_window());
+        }
+    });
+    {
+        let slot = Rc::clone(&main_slot);
+        cx.on_action(move |_: &CloseWindow, cx| {
+            let Some(active) = cx.active_window() else {
+                return;
+            };
+            let main = slot.borrow().clone();
+            if let Some((view, main_handle)) = main {
+                if active == main_handle {
+                    let _ = main_handle.update(cx, |_, window, cx| {
+                        let should_close =
+                            view.update(cx, |app, cx| app.handle_window_should_close(window, cx));
+                        if should_close {
+                            window.remove_window();
+                        }
+                    });
+                    return;
+                }
+            }
+            let _ = active.update(cx, |_, window, _| window.remove_window());
+        });
+    }
+    {
+        let slot = Rc::clone(&main_slot);
+        cx.on_action(move |_: &OpenAbout, cx| {
+            let Some((view, main_handle)) = slot.borrow().clone() else {
+                return;
+            };
+            view.update(cx, |app, cx| app.restore_main_window_now(cx));
+            let _ = main_handle.update(cx, |_, window, cx| {
+                view.update(cx, |app, cx| app.open_about_dialog(window, cx));
+            });
+        });
+    }
+    {
+        let slot = Rc::clone(&main_slot);
+        cx.on_action(move |_: &OpenSettings, cx| {
+            let Some((view, main_handle)) = slot.borrow().clone() else {
+                return;
+            };
+            view.update(cx, |app, cx| app.restore_main_window_now(cx));
+            let _ = main_handle.update(cx, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    app.select_filter(FilterKind::Settings, window, cx)
+                });
+            });
+        });
+    }
+    {
+        let slot = Rc::clone(&main_slot);
+        cx.on_action(move |_: &NewDownload, cx| {
+            let Some((view, main_handle)) = slot.borrow().clone() else {
+                return;
+            };
+            view.update(cx, |app, cx| app.restore_main_window_now(cx));
+            let _ = main_handle.update(cx, |_, window, cx| {
+                view.update(cx, |app, cx| app.open_add_dialog(window, cx));
+            });
+        });
+    }
 }
 
 /// Build GPUI window bounds from the persisted layout.
@@ -236,5 +420,17 @@ fn set_app_user_model_id() {
             .chain(std::iter::once(0))
             .collect();
         let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(wide.as_ptr())) };
+    }
+}
+
+#[cfg(test)]
+mod macos_menu_tests {
+    use super::*;
+
+    #[test]
+    fn macos_menu_bar_includes_standard_menus() {
+        let menus = build_macos_menus();
+        let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
+        assert_eq!(names, vec![APP_NAME, "File", "Edit", "Window"]);
     }
 }

@@ -21,7 +21,8 @@ pub use policy::{
     filter_notify_edges, filter_pending_by_toggles, hard_os_eligible, soft_os_eligible,
 };
 pub use session_notify::{
-    linux_session_notify_at_flush, spawn_session_notify, NotifySendInvocation, NOTIFY_SEND_PROGRAM,
+    linux_session_notify_at_flush, session_notify_at_flush, spawn_session_notify,
+    NotifySendInvocation, MACOS_OSASCRIPT_PROGRAM, NOTIFY_SEND_PROGRAM,
 };
 pub use types::{
     BalloonClickContext, BalloonOutcome, BalloonPayload, InAppToastKind, PendingOsTerminal,

@@ -1,6 +1,8 @@
-//! Linux session notifications via `notify-send` (`org.freedesktop.Notifications`).
+//! Session notifications off Windows:
+//! - Linux: `notify-send` (`org.freedesktop.Notifications`)
+//! - macOS: `osascript` (`display notification` via Notification Center)
 //!
-//! Windows tray balloons stay in [`crate::tray`]; this module is the no-tray Linux path.
+//! Windows tray balloons stay in [`crate::tray`].
 
 use crate::branding::APP_NAME;
 use crate::settings::OsNotifyMode;
@@ -9,6 +11,10 @@ use super::policy::hard_os_eligible;
 
 /// Exact `notify-send` program name — not a neighbor binary on `PATH`.
 pub const NOTIFY_SEND_PROGRAM: &str = "notify-send";
+/// Exact macOS `osascript` program path.
+pub const MACOS_OSASCRIPT_PROGRAM: &str = "/usr/bin/osascript";
+/// AppleScript reading title/subtitle/body from argv (never string-interpolated).
+const MACOS_NOTIFY_SCRIPT: &str = "on run argv\ndisplay notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv)\nend run";
 
 /// argv for `notify-send -a RusticDL -- <title> <body>` (testable without spawning).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,9 +72,48 @@ impl NotifySendInvocation {
             ],
         }
     }
+
+    pub fn macos_from_payload(title: &str, body: &str) -> Self {
+        Self {
+            program: MACOS_OSASCRIPT_PROGRAM.to_string(),
+            args: vec![
+                "-e".to_string(),
+                MACOS_NOTIFY_SCRIPT.to_string(),
+                "--".to_string(),
+                APP_NAME.to_string(),
+                cap_utf8_bytes(title, 256),
+                cap_utf8_bytes(body, NOTIFY_BODY_MAX_BYTES),
+            ],
+        }
+    }
 }
 
-/// Whether Linux would spawn `notify-send` instead of a tray balloon at flush time.
+fn cap_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// Whether this OS spawns a session notification command instead of a tray balloon.
+pub fn session_notify_at_flush(mode: OsNotifyMode, window_hidden_to_tray: bool) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        hard_os_eligible(mode, window_hidden_to_tray)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (mode, window_hidden_to_tray);
+        false
+    }
+}
+
+/// Backward-compatible alias for Linux tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn linux_session_notify_at_flush(mode: OsNotifyMode, window_hidden_to_tray: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -81,21 +126,28 @@ pub fn linux_session_notify_at_flush(mode: OsNotifyMode, window_hidden_to_tray: 
     }
 }
 
-/// Spawn a detached `notify-send` for the composed balloon payload. No-op off Linux.
+/// Spawn a detached session notification for the composed payload.
+/// Linux uses `notify-send`; macOS uses `/usr/bin/osascript`; Windows uses tray balloons.
 pub fn spawn_session_notify(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
         let invocation = NotifySendInvocation::from_payload(title, body);
         let mut cmd = std::process::Command::new(&invocation.program);
         cmd.args(&invocation.args);
-        match cmd.spawn() {
-            Ok(_) => {}
-            Err(err) => {
-                eprintln!("rusticdl: notify-send failed: {err}");
-            }
+        if let Err(err) = cmd.spawn() {
+            eprintln!("rusticdl: notify-send failed: {err}");
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let invocation = NotifySendInvocation::macos_from_payload(title, body);
+        let mut cmd = std::process::Command::new(&invocation.program);
+        cmd.args(&invocation.args);
+        if let Err(err) = cmd.spawn() {
+            eprintln!("rusticdl: osascript notification failed: {err}");
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (title, body);
     }
@@ -214,6 +266,35 @@ mod tests {
             ));
             assert!(linux_session_notify_at_flush(OsNotifyMode::Always, false));
             assert!(!linux_session_notify_at_flush(OsNotifyMode::Off, true));
+        }
+    }
+
+    #[test]
+    fn macos_osascript_passes_untrusted_text_via_argv_not_script_interpolation() {
+        let evil = "report \"$(rm -rf /)\" & \\ \\n";
+        let inv = NotifySendInvocation::macos_from_payload("Download complete", evil);
+        assert_eq!(inv.program, MACOS_OSASCRIPT_PROGRAM);
+        assert_eq!(inv.args[0], "-e");
+        assert!(!inv.args[1].contains("rm -rf"));
+        assert_eq!(inv.args[2], "--");
+        assert_eq!(inv.args[3], APP_NAME);
+        assert_eq!(inv.args[4], "Download complete");
+        assert_eq!(inv.args[5], evil);
+    }
+
+    #[test]
+    fn macos_session_notify_eligible_matches_mode_and_hidden_state() {
+        if cfg!(target_os = "macos") {
+            assert!(!session_notify_at_flush(
+                OsNotifyMode::WhenHiddenToTray,
+                false
+            ));
+            assert!(session_notify_at_flush(
+                OsNotifyMode::WhenHiddenToTray,
+                true
+            ));
+            assert!(session_notify_at_flush(OsNotifyMode::Always, false));
+            assert!(!session_notify_at_flush(OsNotifyMode::Off, true));
         }
     }
 }

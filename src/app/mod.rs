@@ -56,7 +56,7 @@ use crate::settings::{
     AccentPreset, Settings, MAX_NOISE_INTENSITY, MAX_VIGNETTE_INTENSITY, MAX_WINDOW_TRANSPARENCY,
 };
 use crate::startup::launched_minimized;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use crate::tray::show_main_window;
 use crate::tray::{main_window_hwnd, SystemTray, TrayEvent};
 use crate::updater::UpdateInfo;
@@ -343,7 +343,7 @@ pub struct DownloadApp {
     no_tray_hide_notified: bool,
     window_hidden_to_tray: bool,
     main_hwnd: isize,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     main_window: Option<gpui::AnyWindowHandle>,
     tray_retry_after: Option<Instant>,
     pending_tray_show: bool,
@@ -420,6 +420,12 @@ impl DownloadApp {
                 return;
             };
             let handled = entity.update(cx, |app, cx| {
+                if app
+                    .main_window
+                    .is_some_and(|main| main != window.window_handle())
+                {
+                    return false;
+                }
                 let event_hwnd = main_window_hwnd(window);
                 if app.main_hwnd != 0 && event_hwnd != 0 && event_hwnd != app.main_hwnd {
                     return false;
@@ -676,7 +682,12 @@ impl DownloadApp {
         cx.notify();
     }
 
-    fn select_filter(&mut self, filter: FilterKind, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select_filter(
+        &mut self,
+        filter: FilterKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if filter == FilterKind::Settings && self.filter != FilterKind::Settings {
             self.settings_return_filter = self.filter;
         }
@@ -749,10 +760,10 @@ impl Render for DownloadApp {
         self.apply_pending_tray_actions(window, cx);
         self.apply_pending_whats_new(window, cx);
         if self.ipc.take_show_window_request() {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             self.restore_main_window_now(cx);
-            #[cfg(not(target_os = "linux"))]
-            if show_main_window(window) {
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            if show_main_window(window, cx) {
                 self.window_hidden_to_tray = false;
                 crate::resume_window::sync_tray_hidden(false);
             }
