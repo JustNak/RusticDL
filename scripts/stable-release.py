@@ -41,8 +41,19 @@ LINUX_ARTIFACTS = (
     "RusticDL-linux-x64.tar.gz",
     "SHA256SUMS",
 )
-OS_ARTIFACTS = {"windows": WINDOWS_ARTIFACTS, "linux": LINUX_ARTIFACTS}
-OS_RUNNERS = {"windows": "windows-latest", "linux": "ubuntu-latest"}
+MACOS_ARTIFACTS = (
+    "RusticDL-macos-arm64.tar.gz",
+)
+OS_ARTIFACTS = {
+    "windows": WINDOWS_ARTIFACTS,
+    "linux": LINUX_ARTIFACTS,
+    "macos": MACOS_ARTIFACTS,
+}
+OS_RUNNERS = {
+    "windows": "windows-latest",
+    "linux": "ubuntu-latest",
+    "macos": "macos-latest",
+}
 
 API = "https://api.github.com"
 TRANSIENT_STATUS = {429, 500, 502, 503, 504}
@@ -679,6 +690,8 @@ def write_manifest(args: argparse.Namespace) -> None:
         lines.append(f"{prefix}.sha256.{name}={sha256_file(path)}")
     if os_name == "windows":
         verify_sums(args.dist, "SHA256SUMS.windows", require_present=True)
+    elif os_name == "macos":
+        verify_sums(args.dist, "SHA256SUMS.macos", require_present=True)
     else:
         verify_sums(args.dist, "SHA256SUMS", require_present=False)
     lines.sort()
@@ -769,7 +782,7 @@ def merge_manifest(args: argparse.Namespace) -> None:
             build_lines.append(f"{key}={values[key]}")
 
     build_lines.sort()
-    if len(fragments) != 2:
+    if len(fragments) != len(OS_ARTIFACTS):
         manifest_fail("reason=missing_fragment")
     header = [
         f"dry_run={dry_run}",
@@ -888,7 +901,7 @@ def build_parser() -> argparse.ArgumentParser:
     toolchain.add_argument("--cargo-file", required=True)
 
     manifest = sub.add_parser("manifest")
-    manifest.add_argument("--os", required=True, choices=("windows", "linux"))
+    manifest.add_argument("--os", required=True, choices=("windows", "linux", "macos"))
     manifest.add_argument("--runner", required=True)
     manifest.add_argument("--commit", required=True)
     manifest.add_argument("--version", required=True)

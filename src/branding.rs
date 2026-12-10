@@ -44,6 +44,9 @@ pub const SETUP_ASSET_NAME: &str = "RusticDL-windows-x64-setup.exe";
 /// Linux tarball asset name published on GitHub Releases.
 pub const LINUX_TARBALL_ASSET_NAME: &str = "RusticDL-linux-x64.tar.gz";
 
+/// macOS arm64 app-bundle tarball asset name published on GitHub Releases.
+pub const MACOS_TARBALL_ASSET_NAME: &str = "RusticDL-macos-arm64.tar.gz";
+
 /// SHA-256 checksum list published next to release archives.
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS";
 
@@ -57,7 +60,11 @@ pub fn update_asset_name() -> &'static str {
     {
         LINUX_TARBALL_ASSET_NAME
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        MACOS_TARBALL_ASSET_NAME
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         SETUP_ASSET_NAME
     }
@@ -169,6 +176,8 @@ mod tests {
         assert_eq!(name, SETUP_ASSET_NAME);
         #[cfg(target_os = "linux")]
         assert_eq!(name, LINUX_TARBALL_ASSET_NAME);
+        #[cfg(target_os = "macos")]
+        assert_eq!(name, MACOS_TARBALL_ASSET_NAME);
     }
 
     #[cfg(unix)]

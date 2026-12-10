@@ -46,6 +46,15 @@ fn stage_updater_exe(installed: &std::path::Path) -> Result<PathBuf, String> {
             staged.display()
         )
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&staged) {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o755);
+            let _ = std::fs::set_permissions(&staged, perms);
+        }
+    }
     Ok(staged)
 }
 

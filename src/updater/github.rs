@@ -6,7 +6,7 @@ use serde::Deserialize;
 use super::version::{is_nightly_version, normalize_version, should_offer_on_channel};
 use crate::branding::{
     update_asset_name, APP_NAME, APP_VERSION, CHECKSUMS_ASSET_NAME, GITHUB_OWNER, GITHUB_REPO,
-    LINUX_TARBALL_ASSET_NAME, SETUP_ASSET_NAME,
+    LINUX_TARBALL_ASSET_NAME, MACOS_TARBALL_ASSET_NAME, SETUP_ASSET_NAME,
 };
 use crate::settings::UpdateChannel;
 
@@ -231,7 +231,7 @@ async fn compare_release(
 }
 
 fn sha256_gate_for_target() -> Sha256Gate {
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         Sha256Gate::Required
     } else {
         Sha256Gate::Optional
@@ -305,7 +305,7 @@ pub fn resolve_setup_sha256(
     match gate {
         Sha256Gate::Required => {
             let text = sums_text.ok_or_else(|| {
-                "Release has no SHA256SUMS asset. Cannot verify the Linux tarball.".to_string()
+                "Release has no SHA256SUMS asset. Cannot verify the release archive.".to_string()
             })?;
             parse_sha256sums(text, asset_name).map(Some).ok_or_else(|| {
                 format!(
@@ -401,6 +401,7 @@ mod tests {
         assert!(releases_list_api().contains("per_page=100"));
         assert!(SETUP_ASSET_NAME.ends_with(".exe"));
         assert!(LINUX_TARBALL_ASSET_NAME.ends_with(".tar.gz"));
+        assert!(MACOS_TARBALL_ASSET_NAME.ends_with(".tar.gz"));
         assert_eq!(CHECKSUMS_ASSET_NAME, "SHA256SUMS");
         assert!(!APP_VERSION.is_empty());
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));

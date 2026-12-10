@@ -142,32 +142,46 @@ jobs:
           cargo test --workspace -- \
             --skip v1_map_is_committed_before_set_len
 
-      - name: Build rusticdl release
-        run: cargo build --release -p rusticdl
+      - name: Build macOS release binaries
+        run: |
+          cargo build --release -p rusticdl
+          cargo build --release -p rusticdl-native-host
+          cargo build --release -p rusticdl-updater
 
       - name: Verify Mach-O min OS and arch
         run: |
           set -euo pipefail
-          bin="target/release/rusticdl"
-          file "$bin"
-          echo "=== vtool -show-build $bin ==="
-          set +e
-          vtool -show-build "$bin" >"$RUNNER_TEMP/vtool-build.txt"
-          vtool_status=$?
-          set -e
-          cat "$RUNNER_TEMP/vtool-build.txt"
-          test "$vtool_status" -eq 0
-          platform_count=$(grep -F -c -x ' platform MACOS' "$RUNNER_TEMP/vtool-build.txt" || true)
-          minos_count=$(grep -F -c -x '    minos 12.0' "$RUNNER_TEMP/vtool-build.txt" || true)
-          echo "platform MACOS count=${platform_count}"
-          echo "minos 12.0 count=${minos_count}"
-          test "$platform_count" -eq 1
-          test "$minos_count" -eq 1
-          echo "=== lipo -archs $bin ==="
-          lipo -archs "$bin" | tee "$RUNNER_TEMP/lipo-archs.txt"
-          arch=$(tr -d '\r' <"$RUNNER_TEMP/lipo-archs.txt")
-          printf '%s\n' "$arch"
-          test "$arch" = "arm64"
+          for name in rusticdl rusticdl-native-host rusticdl-updater; do
+            bin="target/release/${name}"
+            file "$bin"
+            echo "=== vtool -show-build $bin ==="
+            set +e
+            vtool -show-build "$bin" >"$RUNNER_TEMP/vtool-${name}.txt"
+            vtool_status=$?
+            set -e
+            cat "$RUNNER_TEMP/vtool-${name}.txt"
+            test "$vtool_status" -eq 0
+            platform_count=$(grep -F -c -x ' platform MACOS' "$RUNNER_TEMP/vtool-${name}.txt" || true)
+            minos_count=$(grep -F -c -x '    minos 12.0' "$RUNNER_TEMP/vtool-${name}.txt" || true)
+            echo "platform MACOS count=${platform_count}"
+            echo "minos 12.0 count=${minos_count}"
+            test "$platform_count" -eq 1
+            test "$minos_count" -eq 1
+            echo "=== lipo -archs $bin ==="
+            lipo -archs "$bin" | tee "$RUNNER_TEMP/lipo-${name}.txt"
+            arch=$(tr -d '\r' <"$RUNNER_TEMP/lipo-${name}.txt")
+            printf '%s\n' "$arch"
+            test "$arch" = "arm64"
+          done
+
+      - name: Package macOS app bundle
+        run: bash scripts/package-macos.sh
+
+      - name: Upload rusticdl macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rusticdl-macos-arm64
+          path: dist-release/RusticDL-macos-arm64.tar.gz
 
   extension:
     name: Extension

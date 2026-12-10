@@ -349,6 +349,7 @@ async fn run_unix_socket_server(bridge: IpcBridge) -> Result<(), String> {
                 parent.display()
             )
         })?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
     if socket_path.exists() {
         std::fs::remove_file(socket_path).map_err(|error| {

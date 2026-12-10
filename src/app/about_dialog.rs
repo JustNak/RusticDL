@@ -16,10 +16,12 @@ impl DownloadApp {
         let update_busy = self.update_busy;
         let update_action_label = self.update_action_label();
         let channel_label = self.settings.update_channel.label();
+        let data_folder = self.paths.root.display().to_string();
         window.open_dialog(cx, move |dialog, window, cx| {
             let theme = cx.theme().clone();
             let muted = theme.muted_foreground;
             let app_view_check = app_view.clone();
+            let data_folder = data_folder.clone();
 
             let margin_top = dialog_margin_top_in(window, 320.0);
 
@@ -46,10 +48,12 @@ impl DownloadApp {
                                 .item("License", "MIT", 1)
                                 .item("Updates", "GitHub Releases", 1),
                         )
-                        .child(div().text_xs().text_color(muted).child(format!(
-                            "Data folder: %APPDATA%\\{}\\",
-                            crate::branding::APP_DATA_DIR_NAME
-                        )))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("Data folder: {data_folder}")),
+                        )
                         .child(
                             h_flex()
                                 .gap_2()

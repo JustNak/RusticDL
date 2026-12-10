@@ -343,12 +343,15 @@ fn map_open_error(error: std::io::Error) -> ForwarderError {
     }
 
     if error.raw_os_error() == Some(5) || error.kind() == std::io::ErrorKind::PermissionDenied {
-        return ForwarderError::Transport(
-            "Could not connect to the RusticDL app transport (access denied). \
+        #[cfg(windows)]
+        let message = "Could not connect to the RusticDL app transport (access denied). \
 Start RusticDL without elevation (not as Administrator), \
-then reload the extension and try again."
-                .into(),
-        );
+then reload the extension and try again.";
+        #[cfg(not(windows))]
+        let message = "Could not connect to the RusticDL app transport (permission denied). \
+Make sure RusticDL is running under the same user account, \
+then reload the extension and try again.";
+        return ForwarderError::Transport(message.into());
     }
 
     ForwarderError::Transport(format!("Could not connect to app transport: {error}"))
