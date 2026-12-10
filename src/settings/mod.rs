@@ -14,8 +14,8 @@ mod system;
 mod window;
 
 pub use appearance::{
-    AccentPreset, AppTheme, CornerRadiusScale, ProgressStyle, UiDensity, MAX_NOISE_INTENSITY,
-    MAX_VIGNETTE_INTENSITY, MAX_WINDOW_TRANSPARENCY, MIN_WINDOW_OPACITY,
+    AccentPreset, AppTheme, CornerRadiusScale, ProgressStyle, ThemePreset, UiDensity,
+    MAX_NOISE_INTENSITY, MAX_VIGNETTE_INTENSITY, MAX_WINDOW_TRANSPARENCY, MIN_WINDOW_OPACITY,
 };
 pub use category::{sanitize_category_folder_name, CategoryFolder, CategoryFolders};
 pub use model::Settings;

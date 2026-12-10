@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use super::appearance::{
-    AccentPreset, AppTheme, CornerRadiusScale, ProgressStyle, UiDensity, MAX_NOISE_INTENSITY,
-    MAX_VIGNETTE_INTENSITY, MAX_WINDOW_TRANSPARENCY,
+    deserialize_theme_preset, AccentPreset, AppTheme, CornerRadiusScale, ProgressStyle,
+    ThemePreset, UiDensity, MAX_NOISE_INTENSITY, MAX_VIGNETTE_INTENSITY, MAX_WINDOW_TRANSPARENCY,
 };
 use super::category::CategoryFolders;
 use super::paths::{default_download_directory, same_dir};
@@ -87,7 +87,13 @@ pub struct Settings {
     #[serde(default = "default_update_channel")]
     pub update_channel: UpdateChannel,
     pub theme: AppTheme,
-    /// Accent palette; `Default` keeps the stock theme primary.
+    /// Whole-look preset. `None` only right after loading a settings file
+    /// written before presets existed; `sanitize_appearance` migrates it.
+    /// Read through [`Settings::active_preset`].
+    #[serde(default, deserialize_with = "deserialize_theme_preset")]
+    pub theme_preset: Option<ThemePreset>,
+    /// Accent palette, applied only when `theme_preset` is `Custom`
+    /// (the Customize card); `Default` keeps the stock theme primary.
     #[serde(default)]
     pub accent_preset: AccentPreset,
     /// Hue in degrees 0..360, used when `accent_preset == Custom`.
@@ -173,6 +179,7 @@ impl Default for Settings {
             multi_connection_enabled: true,
             update_channel: default_update_channel(),
             theme: AppTheme::Light,
+            theme_preset: Some(ThemePreset::Default),
             accent_preset: AccentPreset::Default,
             accent_hue: default_accent_hue(),
             accent_saturation: default_accent_saturation(),
@@ -214,8 +221,19 @@ impl Settings {
             .min(self.max_total_connections);
     }
 
+    /// The preset in effect. A pre-preset settings file (`theme_preset` is
+    /// `None`) with a non-default accent maps to Customize with that accent,
+    /// so the saved look is kept; otherwise it maps to Default.
+    pub fn active_preset(&self) -> ThemePreset {
+        self.theme_preset.unwrap_or(match self.accent_preset {
+            AccentPreset::Default => ThemePreset::Default,
+            _ => ThemePreset::Custom,
+        })
+    }
+
     /// Clamp appearance fields to safe ranges (call after load / before save).
     pub fn sanitize_appearance(&mut self) {
+        self.theme_preset = Some(self.active_preset());
         self.noise_intensity = self.noise_intensity.min(MAX_NOISE_INTENSITY);
         self.window_transparency = self.window_transparency.min(MAX_WINDOW_TRANSPARENCY);
         self.vignette_intensity = self.vignette_intensity.min(MAX_VIGNETTE_INTENSITY);
@@ -253,6 +271,7 @@ impl Settings {
     pub fn reset_appearance(&mut self) {
         let defaults = Settings::default();
         self.theme = defaults.theme;
+        self.theme_preset = defaults.theme_preset;
         self.accent_preset = defaults.accent_preset;
         self.accent_hue = defaults.accent_hue;
         self.accent_saturation = defaults.accent_saturation;
@@ -492,5 +511,101 @@ mod tests {
         s.category_folders.audio.name = "Music".into();
         s.category_folders.audio.enabled = true;
         assert_eq!(s.resolve_save_directory("song.mp3", None), dl.join("Music"));
+    }
+
+    /// Saved settings JSON with `themePreset` replaced (`None` = key removed).
+    fn load_with(theme_preset: Option<serde_json::Value>, accent: &str) -> Settings {
+        let mut json = serde_json::to_value(Settings::default()).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("themePreset");
+        if let Some(v) = theme_preset {
+            obj.insert("themePreset".into(), v);
+        }
+        obj.insert("accentPreset".into(), accent.into());
+        obj.insert("downloadDirectory".into(), "/tmp/dl-kept".into());
+        let mut s: Settings = serde_json::from_value(json).expect("settings parse");
+        s.sanitize_appearance();
+        s
+    }
+
+    #[test]
+    fn legacy_named_accent_migrates_to_customize_with_that_accent() {
+        for (saved, accent) in [
+            ("rose", AccentPreset::Rose),
+            ("blue", AccentPreset::Blue),
+            ("slate", AccentPreset::Slate),
+            ("custom", AccentPreset::Custom),
+        ] {
+            let s = load_with(None, saved);
+            assert_eq!(s.theme_preset, Some(ThemePreset::Custom), "{saved}");
+            assert_eq!(s.accent_preset, accent, "{saved}");
+        }
+    }
+
+    #[test]
+    fn legacy_default_accent_migrates_to_default_preset() {
+        let s = load_with(None, "default");
+        assert_eq!(s.theme_preset, Some(ThemePreset::Default));
+        assert_eq!(s.accent_preset, AccentPreset::Default);
+    }
+
+    #[test]
+    fn saved_preset_wins_over_legacy_accent_rule() {
+        let s = load_with(Some("moss".into()), "rose");
+        assert_eq!(s.theme_preset, Some(ThemePreset::Moss));
+        assert_eq!(s.accent_preset, AccentPreset::Rose);
+    }
+
+    #[test]
+    fn unknown_or_invalid_saved_preset_falls_back_to_default() {
+        for bad in [
+            serde_json::json!("neon"),
+            serde_json::json!("Graphite Amber"),
+            serde_json::json!(""),
+            serde_json::json!(42),
+            serde_json::json!(null),
+            serde_json::json!({"preset": "moss"}),
+        ] {
+            let s = load_with(Some(bad.clone()), "rose");
+            assert_eq!(s.theme_preset, Some(ThemePreset::Default), "{bad}");
+            // The rest of the file still loads.
+            assert_eq!(s.download_directory, PathBuf::from("/tmp/dl-kept"), "{bad}");
+            assert_eq!(s.accent_preset, AccentPreset::Rose, "{bad}");
+        }
+    }
+
+    #[test]
+    fn theme_preset_persistence_round_trips() {
+        let names = [
+            (ThemePreset::Default, "default"),
+            (ThemePreset::GraphiteAmber, "graphite_amber"),
+            (ThemePreset::Harbor, "harbor"),
+            (ThemePreset::Paper, "paper"),
+            (ThemePreset::Linen, "linen"),
+            (ThemePreset::Moss, "moss"),
+            (ThemePreset::Copper, "copper"),
+            (ThemePreset::Custom, "custom"),
+        ];
+        assert_eq!(names.map(|(p, _)| p), ThemePreset::ALL);
+        for (preset, name) in names {
+            let mut s = Settings::default();
+            s.theme = AppTheme::System;
+            s.theme_preset = Some(preset);
+            let json = serde_json::to_value(&s).unwrap();
+            assert_eq!(json["themePreset"], name);
+            assert_eq!(json["theme"], "system");
+            let mut back: Settings = serde_json::from_value(json).unwrap();
+            back.sanitize_appearance();
+            assert_eq!(back, s, "{name}");
+        }
+    }
+
+    #[test]
+    fn defaults_and_reset_use_default_preset() {
+        assert_eq!(Settings::default().active_preset(), ThemePreset::Default);
+        let mut s = Settings::default();
+        s.theme_preset = Some(ThemePreset::Copper);
+        s.reset_appearance();
+        assert_eq!(s.theme_preset, Some(ThemePreset::Default));
     }
 }
