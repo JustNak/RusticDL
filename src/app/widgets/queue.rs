@@ -12,6 +12,7 @@ use super::super::layout::{
 };
 use super::super::DownloadApp;
 use super::chrome::soft_tooltip;
+use crate::appearance::{accent_fill, preset_chrome};
 use crate::download::FileTypeKind;
 use crate::settings::{SortColumn, SortDirection};
 
@@ -77,7 +78,7 @@ pub(crate) fn sortable_header(
                     SortDirection::Desc => IconName::ChevronDown,
                 })
                 .with_size(px(12.))
-                .text_color(theme.primary),
+                .text_color(accent_fill(theme, preset_chrome(cx))),
             )
         })
 }
@@ -107,9 +108,11 @@ pub(crate) fn metric_cell(
         )
 }
 
-pub(crate) fn status_color(tone: i32, theme: &gpui_component::Theme) -> Hsla {
+/// `accent` is the color of the Downloading state: `accent_fill` for dots,
+/// `accent_text` for text.
+pub(crate) fn status_color(tone: i32, theme: &gpui_component::Theme, accent: Hsla) -> Hsla {
     match tone {
-        1 => theme.primary,
+        1 => accent,
         2 => theme.success,
         3 => theme.warning,
         4 => theme.danger,
@@ -117,9 +120,18 @@ pub(crate) fn status_color(tone: i32, theme: &gpui_component::Theme) -> Hsla {
     }
 }
 
-pub(crate) fn status_tag(status: &'static str, tone: i32) -> Tag {
+pub(crate) fn status_tag(
+    status: &'static str,
+    tone: i32,
+    chrome: Option<crate::appearance::PresetChrome>,
+) -> Tag {
     match tone {
-        1 => Tag::primary().small().child(status),
+        1 => match chrome {
+            Some(c) => Tag::custom(c.accent, c.on_accent, c.accent),
+            None => Tag::primary(),
+        }
+        .small()
+        .child(status),
         2 => Tag::success().small().child(status),
         3 => Tag::warning().small().child(status),
         4 => Tag::danger().small().child(status),

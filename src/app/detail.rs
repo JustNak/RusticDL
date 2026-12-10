@@ -14,6 +14,7 @@ use super::widgets::{
     status_tag, FileTypeKind,
 };
 use super::DownloadApp;
+use crate::appearance::{accent_text, preset_chrome};
 use crate::download::{fallback_reason_label, open_path, EngineCommand, Job, JobState};
 use crate::format::{format_date, format_eta, format_size, format_speed};
 
@@ -66,7 +67,7 @@ pub(crate) fn render_detail(
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
     let tone = job.state.tone();
-    let accent = status_color(tone, &theme);
+    let accent = status_color(tone, &theme, accent_text(&theme, preset_chrome(cx)));
     let completed = job.state == JobState::Completed;
     let terminal = job.state.is_terminal();
     let size = format_size(job);
@@ -244,7 +245,7 @@ pub(crate) fn render_detail(
                                                 ),
                                         ),
                                 )
-                                .child(status_tag(job.state.label(), tone))
+                                .child(status_tag(job.state.label(), tone, preset_chrome(cx)))
                                 .child(
                                     Button::new("detail-close")
                                         .ghost()

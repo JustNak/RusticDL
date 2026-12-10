@@ -17,6 +17,7 @@ use super::widgets::{
     status_color, styled_progress,
 };
 use super::DownloadApp;
+use crate::appearance::{accent_fill, preset_chrome};
 use crate::download::{open_path, reveal_in_folder, EngineCommand, Job, JobState};
 use crate::format::{format_date, format_eta, format_size, format_speed};
 use crate::settings::{ProgressStyle, UiDensity};
@@ -59,12 +60,13 @@ pub(crate) fn render_job_row(
     let filename_tip: SharedString = job.filename.clone().into();
     let filename_label = ellipsize_name(&job.filename, name_char_budget(main_w, cols));
     let tone = job.state.tone();
-    let accent = status_color(tone, theme);
+    let accent = status_color(tone, theme, accent_fill(theme, preset_chrome(cx)));
     let progress_color = if job.state == JobState::Paused {
         theme.warning
     } else {
         theme.progress_bar
     };
+    let track = preset_chrome(cx).map(|c| c.track);
     let row_h = px(density.row_h());
     let row_bg = if selected {
         theme.list_active
@@ -149,6 +151,7 @@ pub(crate) fn render_job_row(
                                 progress,
                                 progress_color,
                                 progress_style,
+                                track,
                             )))
                             .child(
                                 div()

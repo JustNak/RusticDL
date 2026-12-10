@@ -45,7 +45,7 @@ use gpui_component::{
 
 use crate::appearance::{
     apply_appearance, clear_film_grain_cache, film_grain_image_with_eviction, noise_enabled,
-    vignette_edge_alpha, vignette_enabled,
+    resolve_theme_mode, seed_mixer_from_accent, vignette_edge_alpha, vignette_enabled,
 };
 use crate::download::{EngineEvent, EngineHandle, FileTypeKind, Job};
 use crate::extension_settings::ExtensionIntegrationSettings;
@@ -696,6 +696,9 @@ impl DownloadApp {
         self.filter = filter;
         if filter == FilterKind::Settings {
             self.sync_extension_settings_from_bridge(true);
+            // Show a migrated named accent's real color in the Customize mixer.
+            let dark = resolve_theme_mode(self.settings.theme, Some(window), cx).is_dark();
+            seed_mixer_from_accent(&mut self.settings, dark);
             // Always construct fresh from current settings (replaces any old form).
             self.settings_form = Some(SettingsForm::new(&self.settings, window, cx));
             self.draft_multi_connection_enabled = self.settings.multi_connection_enabled;

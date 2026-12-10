@@ -5,7 +5,9 @@ use gpui_component::WindowExt;
 
 use super::confirm_dialogs;
 use super::DownloadApp;
-use crate::appearance::{apply_appearance, apply_window_opacity};
+use crate::appearance::{
+    apply_appearance, apply_window_opacity, resolve_theme_mode, seed_mixer_from_accent,
+};
 use crate::download::{EngineCommand, EngineRuntimeConfig, FileTypeKind};
 use crate::extension_settings::{DownloadHandoffMode, ExtensionIntegrationSettings};
 use crate::persistence::save_settings;
@@ -478,8 +480,32 @@ impl DownloadApp {
         cx: &mut Context<Self>,
     ) {
         self.settings.theme = theme;
+        self.reseed_mixer(window, cx);
         apply_appearance(&self.settings, Some(window), cx);
         cx.notify();
+    }
+
+    /// Keep the Customize mixer on the accent that is painted. Only a
+    /// migrated named accent needs it (see `seed_mixer_from_accent`); it
+    /// follows the light/dark variant because named accents differ per mode.
+    pub(crate) fn reseed_mixer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dark = resolve_theme_mode(self.settings.theme, Some(window), cx).is_dark();
+        if !seed_mixer_from_accent(&mut self.settings, dark) {
+            return;
+        }
+        if let Some(form) = self.settings_form.as_ref() {
+            let (hue, sat, light) = (
+                self.settings.accent_hue,
+                self.settings.accent_saturation,
+                self.settings.accent_lightness,
+            );
+            form.hue_slider
+                .update(cx, |s, cx| s.set_value(hue, window, cx));
+            form.sat_slider
+                .update(cx, |s, cx| s.set_value(sat, window, cx));
+            form.light_slider
+                .update(cx, |s, cx| s.set_value(light, window, cx));
+        }
     }
 
     /// Pick a preset card. Customize keeps a saved custom or legacy named
@@ -494,6 +520,7 @@ impl DownloadApp {
         if preset == ThemePreset::Custom && self.settings.accent_preset == AccentPreset::Default {
             self.settings.accent_preset = AccentPreset::Custom;
         }
+        self.reseed_mixer(window, cx);
         apply_appearance(&self.settings, Some(window), cx);
         cx.notify();
     }

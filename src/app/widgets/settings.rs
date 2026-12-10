@@ -11,6 +11,7 @@ use gpui_component::{
     input::{Input, InputState},
     menu::{DropdownMenu, PopupMenuItem},
     switch::Switch,
+    tooltip::Tooltip,
     v_flex, ActiveTheme, Disableable, Icon, IconName, Side, Sizable, StyledExt, Theme,
 };
 
@@ -234,12 +235,68 @@ impl SettingsToggleRow {
 impl RenderOnce for SettingsToggleRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let on_toggle = self.on_toggle.clone();
-        let switch = Switch::new(self.id)
-            .checked(self.checked)
-            .disabled(self.disabled)
-            .on_click(move |next, window, cx| on_toggle(*next, window, cx));
+        let switch = preset_switch(
+            self.id,
+            self.checked,
+            self.disabled,
+            false,
+            preset_chrome(cx),
+            move |next, window, cx| on_toggle(next, window, cx),
+        );
         row_shell(self.label, self.hint, switch, cx)
     }
+}
+
+/// A switch. Under a named preset it is drawn here (themes-v2 `.switch`):
+/// the track is the preset accent when on, its mixed `bg`/`text` gray when
+/// off, with the accent ink / `text` thumb. gpui-component's `Switch` always
+/// paints `primary`, which is the button color. Default and Customize keep
+/// that stock switch.
+fn preset_switch(
+    id: impl Into<ElementId>,
+    checked: bool,
+    disabled: bool,
+    small: bool,
+    chrome: Option<crate::appearance::PresetChrome>,
+    on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let Some(c) = chrome else {
+        let mut switch = Switch::new(id)
+            .checked(checked)
+            .disabled(disabled)
+            .on_click(move |next, window, cx| on_change(*next, window, cx));
+        if small {
+            switch = switch.small();
+        }
+        return switch.into_any_element();
+    };
+    let (w, h, thumb) = if small {
+        (28., 16., 10.)
+    } else {
+        (34., 18., 12.)
+    };
+    let pad = (h - thumb) / 2.0;
+    div()
+        .id(id.into())
+        .w(px(w))
+        .h(px(h))
+        .flex_shrink_0()
+        .rounded_full()
+        .p(px(pad))
+        .bg(if checked { c.accent } else { c.switch_off })
+        .when(disabled, |el| el.opacity(0.45))
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .on_click(move |_, window, cx| on_change(!checked, window, cx))
+        })
+        .child(
+            div()
+                .size(px(thumb))
+                .rounded_full()
+                .when(checked, |el| el.ml(px(w - thumb - 2.0 * pad)))
+                .bg(if checked { c.ink } else { c.switch_thumb }),
+        )
+        .into_any_element()
 }
 
 #[derive(Clone)]
@@ -249,6 +306,9 @@ pub(crate) struct ExclusiveOpt<V: Copy> {
     pub id: SharedString,
     pub label: SharedString,
     pub icon: Option<IconName>,
+    /// Icon from `assets/icons/` when `IconName` has no match.
+    pub icon_path: Option<SharedString>,
+    pub tooltip: Option<SharedString>,
 }
 
 impl<V: Copy> ExclusiveOpt<V> {
@@ -262,11 +322,23 @@ impl<V: Copy> ExclusiveOpt<V> {
             id: id.into(),
             label: label.into(),
             icon: None,
+            icon_path: None,
+            tooltip: None,
         }
     }
 
     pub(crate) fn icon(mut self, icon: IconName) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    pub(crate) fn icon_path(mut self, path: impl Into<SharedString>) -> Self {
+        self.icon_path = Some(path.into());
+        self
+    }
+
+    pub(crate) fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(text.into());
         self
     }
 }
@@ -308,11 +380,6 @@ impl<V: Copy + PartialEq + 'static> SettingsExclusiveRow<V> {
 
     pub(crate) fn hint(mut self, text: impl Into<SharedString>) -> Self {
         self.hint = Some(text.into());
-        self
-    }
-
-    pub(crate) fn hint_dynamic(mut self, text: Option<impl Into<SharedString>>) -> Self {
-        self.hint = text.map(Into::into);
         self
     }
 
@@ -371,6 +438,129 @@ impl<V: Copy + PartialEq + 'static> RenderOnce for SettingsExclusiveRow<V> {
         };
 
         row_shell(self.label, self.hint, control, cx)
+    }
+}
+
+/// Segmented control row (themes-v2 `.seg`): 2 px padded pill, 26 px
+/// segments, the selected one filled with the nav-selection color and its icon
+/// in the accent. Used for Theme (Light / Dark / System).
+#[derive(IntoElement)]
+pub(crate) struct SettingsSegmentedRow<V: Copy + PartialEq + 'static> {
+    bar_id: SharedString,
+    label: SharedString,
+    selected: V,
+    options: Vec<ExclusiveOpt<V>>,
+    on_select: ExclusiveHandler<V>,
+}
+
+impl<V: Copy + PartialEq + 'static> SettingsSegmentedRow<V> {
+    pub(crate) fn new<F>(
+        bar_id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        selected: V,
+        options: impl IntoIterator<Item = ExclusiveOpt<V>>,
+        on_select: F,
+    ) -> Self
+    where
+        F: Fn(V, &mut Window, &mut App) + 'static,
+    {
+        Self {
+            bar_id: bar_id.into(),
+            label: label.into(),
+            selected,
+            options: options.into_iter().collect(),
+            on_select: Rc::new(on_select),
+        }
+    }
+}
+
+impl<V: Copy + PartialEq + 'static> RenderOnce for SettingsSegmentedRow<V> {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let colors = segmented_colors(&theme, preset_chrome(cx));
+        let selected_value = self.selected;
+        let bar_id = self.bar_id;
+        let on_select = self.on_select;
+
+        let control = h_flex()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .children(self.options.into_iter().map(|opt| {
+                let on = opt.value == selected_value;
+                let value = opt.value;
+                let on_select = on_select.clone();
+                let icon = match (&opt.icon_path, &opt.icon) {
+                    (Some(path), _) => Some(Icon::empty().path(path.clone())),
+                    (None, Some(name)) => Some(Icon::new(name.clone())),
+                    (None, None) => None,
+                };
+                h_flex()
+                    .id(SharedString::from(format!("{bar_id}-{}", opt.id)))
+                    .h(px(26.))
+                    .px(px(12.))
+                    .gap(px(6.))
+                    .items_center()
+                    .rounded(px(5.))
+                    .text_sm()
+                    .font_medium()
+                    .cursor_pointer()
+                    .text_color(if on { colors.text } else { colors.muted })
+                    .when(on, |el| el.bg(colors.selected))
+                    .when(!on, |el| el.hover(|s| s.bg(colors.selected.opacity(0.5))))
+                    .when_some(icon, |el, icon| {
+                        el.child(icon.with_size(px(16.)).text_color(if on {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        }))
+                    })
+                    .child(opt.label.clone())
+                    .when_some(opt.tooltip.clone(), |el, tip| {
+                        el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
+                    .on_click(move |_, window, cx| on_select(value, window, cx))
+            }));
+
+        row_shell(self.label, None, control, cx)
+    }
+}
+
+/// Colors of the segmented control: the preset's own tokens under a named
+/// preset (muted text, nav-selection fill, accent icon); under Default and
+/// Customize the stock theme, with the Default muted token for unselected
+/// text so it keeps 4.5:1 on the surface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SegmentedColors {
+    pub text: Hsla,
+    pub muted: Hsla,
+    pub selected: Hsla,
+    pub accent: Hsla,
+}
+
+pub(crate) fn segmented_colors(
+    theme: &Theme,
+    chrome: Option<crate::appearance::PresetChrome>,
+) -> SegmentedColors {
+    match chrome {
+        Some(c) => SegmentedColors {
+            text: theme.foreground,
+            muted: theme.muted_foreground,
+            selected: c.nav_active,
+            accent: c.accent,
+        },
+        None => SegmentedColors {
+            text: theme.foreground,
+            muted: rgb(
+                preset_tokens(ThemePreset::Default, theme.is_dark()).map_or(0xA3A3A3, |t| t.muted)
+            )
+            .into(),
+            selected: theme.accent,
+            accent: theme.primary,
+        },
     }
 }
 
@@ -465,13 +655,14 @@ impl RenderOnce for TypeFolderStrip {
                 )
                 .flex_1(),
             )
-            .child(
-                Switch::new(switch_id)
-                    .small()
-                    .checked(self.enabled)
-                    .disabled(locked)
-                    .on_click(move |next, window, cx| on_enabled(*next, window, cx)),
-            )
+            .child(preset_switch(
+                switch_id,
+                self.enabled,
+                locked,
+                true,
+                preset_chrome(cx),
+                move |next, window, cx| on_enabled(next, window, cx),
+            ))
     }
 }
 
@@ -736,4 +927,59 @@ pub(crate) fn accent_hsl_slider_row(
                 ),
         )
         .child(slider)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::appearance::{hsla_to_hex, PresetChrome};
+
+    fn hex(c: Hsla) -> String {
+        hsla_to_hex(c).to_uppercase()
+    }
+
+    fn named() -> [ThemePreset; 6] {
+        [
+            ThemePreset::GraphiteAmber,
+            ThemePreset::Harbor,
+            ThemePreset::Paper,
+            ThemePreset::Linen,
+            ThemePreset::Moss,
+            ThemePreset::Copper,
+        ]
+    }
+
+    #[test]
+    fn segmented_control_uses_exact_preset_tokens() {
+        let theme = Theme::default();
+        for preset in named() {
+            for dark in [true, false] {
+                let t = preset_tokens(preset, dark).unwrap();
+                let c = segmented_colors(&theme, Some(PresetChrome::from_tokens(t)));
+                assert_eq!(
+                    hex(c.selected),
+                    format!("#{:06X}", t.navsel),
+                    "{preset:?} {dark}"
+                );
+                assert_eq!(
+                    hex(c.accent),
+                    format!("#{:06X}", t.accent),
+                    "{preset:?} {dark}"
+                );
+                assert_eq!(c.muted, theme.muted_foreground);
+            }
+        }
+    }
+
+    #[test]
+    fn segmented_control_default_and_customize_use_stock_theme() {
+        let theme = Theme::default();
+        let c = segmented_colors(&theme, None);
+        let dark = theme.is_dark();
+        let t = preset_tokens(ThemePreset::Default, dark).unwrap();
+        assert_eq!(hex(c.muted), format!("#{:06X}", t.muted));
+        assert_eq!(c.selected, theme.accent);
+        assert_eq!(c.accent, theme.primary);
+        assert_eq!(c.text, theme.foreground);
+    }
 }
