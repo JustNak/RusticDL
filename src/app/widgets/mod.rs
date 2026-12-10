@@ -18,7 +18,7 @@ pub(crate) use queue::{
     metric_cell, name_char_budget, sortable_header, status_chip, status_color, status_tag,
 };
 pub(crate) use settings::{
-    accent_custom_swatch, accent_hsl_slider_row, accent_preset_swatch, field_hint, field_label,
-    settings_bays, settings_control_row, settings_field_label, settings_input_with_reset,
-    ExclusiveOpt, SettingsBay, SettingsExclusiveRow, SettingsToggleRow, TypeFolderStrip,
+    accent_hsl_slider_row, field_hint, field_label, preset_card, settings_bays,
+    settings_control_row, settings_field_label, settings_input_with_reset, ExclusiveOpt,
+    SettingsBay, SettingsExclusiveRow, SettingsToggleRow, TypeFolderStrip,
 };

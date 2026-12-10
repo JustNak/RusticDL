@@ -1,13 +1,63 @@
 use gpui::{
-    div, prelude::FluentBuilder, px, Context, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    div, prelude::FluentBuilder, px, App, Context, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 use gpui_component::{h_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt};
 
 use super::super::filter::FilterKind;
 use super::super::settings_category::SettingsCategory;
 use super::super::DownloadApp;
+use crate::appearance::preset_chrome;
 use crate::download::FileTypeKind;
+
+/// Nav item fills. A preset (not Default or Customize) paints the active item
+/// with its `navsel` token and an accent marker; otherwise today's fills.
+struct NavFill {
+    bg: Hsla,
+    hover: Hsla,
+    marker: Option<Hsla>,
+}
+
+impl NavFill {
+    fn new(active: bool, cx: &App) -> Self {
+        let theme = cx.theme();
+        let idle_hover = theme.secondary.opacity(0.45);
+        if !active {
+            return Self {
+                bg: theme.transparent,
+                hover: idle_hover,
+                marker: None,
+            };
+        }
+        match preset_chrome(cx) {
+            Some(chrome) => Self {
+                bg: chrome.nav_active,
+                hover: chrome.nav_active,
+                marker: Some(chrome.accent),
+            },
+            None => {
+                let dark = theme.is_dark();
+                Self {
+                    bg: theme.secondary.opacity(if dark { 0.55 } else { 0.85 }),
+                    hover: theme.secondary.opacity(if dark { 0.65 } else { 0.95 }),
+                    marker: None,
+                }
+            }
+        }
+    }
+}
+
+/// 2 px accent bar in the sidebar gutter, left of the active nav item.
+fn active_marker(accent: Hsla) -> impl IntoElement {
+    div()
+        .absolute()
+        .left(px(-8.))
+        .top(px(6.))
+        .bottom(px(6.))
+        .w(px(2.))
+        .rounded(px(2.))
+        .bg(accent)
+}
 
 pub(crate) fn format_nav_count(count: i32) -> SharedString {
     if count > 999 {
@@ -25,13 +75,7 @@ pub(crate) fn nav_item(
     cx: &mut Context<DownloadApp>,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let bg = if active {
-        theme
-            .secondary
-            .opacity(if theme.is_dark() { 0.55 } else { 0.85 })
-    } else {
-        theme.transparent
-    };
+    let fill = NavFill::new(active, cx);
     let fg = if active {
         theme.sidebar_accent_foreground
     } else {
@@ -55,16 +99,10 @@ pub(crate) fn nav_item(
         .gap_2()
         .items_center()
         .rounded(theme.radius)
-        .bg(bg)
-        .hover(|s| {
-            s.bg(if active {
-                theme
-                    .secondary
-                    .opacity(if theme.is_dark() { 0.65 } else { 0.95 })
-            } else {
-                theme.secondary.opacity(0.45)
-            })
-        })
+        .relative()
+        .bg(fill.bg)
+        .hover(|s| s.bg(fill.hover))
+        .when_some(fill.marker, |el, accent| el.child(active_marker(accent)))
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_filter(filter, window, cx);
@@ -104,13 +142,7 @@ pub(crate) fn library_parent_nav(
     cx: &mut Context<DownloadApp>,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let bg = if active {
-        theme
-            .secondary
-            .opacity(if theme.is_dark() { 0.55 } else { 0.85 })
-    } else {
-        theme.transparent
-    };
+    let fill = NavFill::new(active, cx);
     let fg = if active {
         theme.sidebar_accent_foreground
     } else {
@@ -134,16 +166,10 @@ pub(crate) fn library_parent_nav(
         .gap_1()
         .items_center()
         .rounded(theme.radius)
-        .bg(bg)
-        .hover(|s| {
-            s.bg(if active {
-                theme
-                    .secondary
-                    .opacity(if theme.is_dark() { 0.65 } else { 0.95 })
-            } else {
-                theme.secondary.opacity(0.45)
-            })
-        })
+        .relative()
+        .bg(fill.bg)
+        .hover(|s| s.bg(fill.hover))
+        .when_some(fill.marker, |el, accent| el.child(active_marker(accent)))
         .child(
             h_flex()
                 .id("nav-library-toggle")
@@ -213,13 +239,7 @@ pub(crate) fn type_nav_item(
     cx: &mut Context<DownloadApp>,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let bg = if active {
-        theme
-            .secondary
-            .opacity(if theme.is_dark() { 0.55 } else { 0.85 })
-    } else {
-        theme.transparent
-    };
+    let fill = NavFill::new(active, cx);
     let fg = if active {
         theme.sidebar_accent_foreground
     } else {
@@ -245,16 +265,10 @@ pub(crate) fn type_nav_item(
         .gap_2()
         .items_center()
         .rounded(theme.radius)
-        .bg(bg)
-        .hover(|s| {
-            s.bg(if active {
-                theme
-                    .secondary
-                    .opacity(if theme.is_dark() { 0.65 } else { 0.95 })
-            } else {
-                theme.secondary.opacity(0.45)
-            })
-        })
+        .relative()
+        .bg(fill.bg)
+        .hover(|s| s.bg(fill.hover))
+        .when_some(fill.marker, |el, accent| el.child(active_marker(accent)))
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_filter(FilterKind::FileType(kind), window, cx);
@@ -293,13 +307,7 @@ pub(crate) fn settings_nav_item(
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
     let label = category.label();
-    let bg = if active {
-        theme
-            .secondary
-            .opacity(if theme.is_dark() { 0.55 } else { 0.85 })
-    } else {
-        theme.transparent
-    };
+    let fill = NavFill::new(active, cx);
     let fg = if active {
         theme.sidebar_accent_foreground
     } else {
@@ -318,16 +326,10 @@ pub(crate) fn settings_nav_item(
         .gap_2()
         .items_center()
         .rounded(theme.radius)
-        .bg(bg)
-        .hover(|s| {
-            s.bg(if active {
-                theme
-                    .secondary
-                    .opacity(if theme.is_dark() { 0.65 } else { 0.95 })
-            } else {
-                theme.secondary.opacity(0.45)
-            })
-        })
+        .relative()
+        .bg(fill.bg)
+        .hover(|s| s.bg(fill.hover))
+        .when_some(fill.marker, |el, accent| el.child(active_marker(accent)))
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
             if this.settings_category != category {

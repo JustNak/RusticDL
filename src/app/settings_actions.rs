@@ -10,7 +10,8 @@ use crate::download::{EngineCommand, EngineRuntimeConfig, FileTypeKind};
 use crate::extension_settings::{DownloadHandoffMode, ExtensionIntegrationSettings};
 use crate::persistence::save_settings;
 use crate::settings::{
-    AccentPreset, AppTheme, CornerRadiusScale, OsNotifyMode, ProgressStyle, Settings, UiDensity,
+    AccentPreset, AppTheme, CornerRadiusScale, OsNotifyMode, ProgressStyle, Settings, ThemePreset,
+    UiDensity,
 };
 use crate::startup::apply_launch_at_startup;
 
@@ -481,15 +482,30 @@ impl DownloadApp {
         cx.notify();
     }
 
-    pub(crate) fn set_accent_preset(
+    /// Pick a preset card. Customize keeps a saved custom or legacy named
+    /// accent; with none saved it starts the HSL mixer from its stored values.
+    pub(crate) fn set_theme_preset(
         &mut self,
-        preset: AccentPreset,
+        preset: ThemePreset,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings.accent_preset = preset;
+        self.settings.theme_preset = Some(preset);
+        if preset == ThemePreset::Custom && self.settings.accent_preset == AccentPreset::Default {
+            self.settings.accent_preset = AccentPreset::Custom;
+        }
         apply_appearance(&self.settings, Some(window), cx);
         cx.notify();
+    }
+
+    /// An HSL mixer slider moved. Only Customize uses the mixer; the first
+    /// move turns a legacy named accent into a custom one.
+    pub(crate) fn mix_custom_accent(&mut self, cx: &mut Context<Self>) {
+        if self.settings.active_preset() != ThemePreset::Custom {
+            return;
+        }
+        self.settings.accent_preset = AccentPreset::Custom;
+        apply_appearance(&self.settings, None, cx);
     }
 
     pub(crate) fn reset_appearance_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {

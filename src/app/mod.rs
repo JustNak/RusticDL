@@ -53,7 +53,7 @@ use crate::ipc::IpcBridge;
 use crate::notifications::{BalloonContextMap, OsNotifyBuffer};
 use crate::persistence::{load_pending_whats_new, AppPaths, PendingWhatsNew};
 use crate::settings::{
-    AccentPreset, Settings, MAX_NOISE_INTENSITY, MAX_VIGNETTE_INTENSITY, MAX_WINDOW_TRANSPARENCY,
+    AppTheme, Settings, MAX_NOISE_INTENSITY, MAX_VIGNETTE_INTENSITY, MAX_WINDOW_TRANSPARENCY,
 };
 use crate::startup::launched_minimized;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -229,9 +229,7 @@ impl SettingsForm {
             cx.subscribe(&hue_slider, |this, _, event: &SliderEvent, cx| {
                 let SliderEvent::Change(v) = event;
                 this.settings.accent_hue = v.start().rem_euclid(360.0);
-                if this.settings.accent_preset == AccentPreset::Custom {
-                    apply_appearance(&this.settings, None, cx);
-                }
+                this.mix_custom_accent(cx);
                 cx.notify();
             }),
         );
@@ -239,9 +237,7 @@ impl SettingsForm {
             cx.subscribe(&sat_slider, |this, _, event: &SliderEvent, cx| {
                 let SliderEvent::Change(v) = event;
                 this.settings.accent_saturation = v.start().clamp(0.0, 100.0);
-                if this.settings.accent_preset == AccentPreset::Custom {
-                    apply_appearance(&this.settings, None, cx);
-                }
+                this.mix_custom_accent(cx);
                 cx.notify();
             }),
         );
@@ -249,9 +245,7 @@ impl SettingsForm {
             cx.subscribe(&light_slider, |this, _, event: &SliderEvent, cx| {
                 let SliderEvent::Change(v) = event;
                 this.settings.accent_lightness = v.start().clamp(0.0, 100.0);
-                if this.settings.accent_preset == AccentPreset::Custom {
-                    apply_appearance(&this.settings, None, cx);
-                }
+                this.mix_custom_accent(cx);
                 cx.notify();
             }),
         );
@@ -384,6 +378,14 @@ impl DownloadApp {
         .detach();
 
         apply_appearance(&settings, Some(window), cx);
+        // Theme → System: repaint when the OS switches light/dark.
+        cx.observe_window_appearance(window, |this, window, cx| {
+            if this.settings.theme == AppTheme::System {
+                apply_appearance(&this.settings, Some(window), cx);
+                cx.notify();
+            }
+        })
+        .detach();
 
         // Escape must run *before* widget keybindings (Input binds Escape).
         // Root `capture_key_down` only runs after actions, so Esc was swallowed

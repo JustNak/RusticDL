@@ -1,9 +1,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    div, hsla, prelude::FluentBuilder, px, AnyElement, App, Context, Corner, Div, ElementId,
-    Entity, Hsla, InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    div, prelude::FluentBuilder, px, relative, rgb, AnyElement, App, Context, Corner, Div,
+    ElementId, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -11,13 +11,14 @@ use gpui_component::{
     input::{Input, InputState},
     menu::{DropdownMenu, PopupMenuItem},
     switch::Switch,
-    tooltip::Tooltip,
     v_flex, ActiveTheme, Disableable, Icon, IconName, Side, Sizable, StyledExt, Theme,
 };
 
 use super::super::DownloadApp;
+use crate::appearance::preset_chrome;
 use crate::download::FileTypeKind;
-use crate::settings::AccentPreset;
+use crate::settings::ThemePreset;
+use crate::theme_presets::{file_type_colors, preset_tokens, PresetTokens};
 
 pub(crate) fn settings_bays() -> Div {
     v_flex().w_full().gap_4()
@@ -474,119 +475,234 @@ impl RenderOnce for TypeFolderStrip {
     }
 }
 
-pub(crate) fn accent_preset_swatch(
-    preset: AccentPreset,
+/// One card in the Appearance preset picker: a thumbnail of the main window
+/// drawn in the preset's own tokens, its name and its accent/state dots.
+/// `ThemePreset::Custom` draws the Customize card instead.
+pub(crate) fn preset_card(
+    preset: ThemePreset,
     selected: bool,
-    swatch: Hsla,
-    theme: &Theme,
+    is_dark: bool,
     cx: &mut Context<DownloadApp>,
 ) -> impl IntoElement {
-    let label = preset.label();
-    let tip: SharedString = if preset == AccentPreset::Default {
-        "Default, stock theme color".into()
-    } else {
-        label.to_string().into()
+    let theme = cx.theme().clone();
+    let (ring, ink) = match preset_chrome(cx) {
+        Some(chrome) => (chrome.accent, chrome.ink),
+        None => (theme.primary, theme.primary_foreground),
     };
-    let light_fill = swatch.l > 0.72;
-    let fill_border = if selected {
-        if light_fill {
-            theme.foreground.opacity(0.35)
-        } else {
-            theme.background.opacity(0.35)
-        }
-    } else if light_fill {
-        theme.border.opacity(0.85)
-    } else {
-        theme.border.opacity(0.45)
-    };
-    div()
-        .id(SharedString::from(format!("accent-{label}")))
-        .size(px(32.))
-        .rounded_full()
-        .flex()
+    let tokens = preset_tokens(preset, is_dark);
+
+    let name_row = h_flex()
+        .gap_2()
+        .px(px(3.))
         .items_center()
-        .justify_center()
+        .text_sm()
+        .font_medium()
+        .text_color(theme.foreground)
+        .child(preset.label())
+        .when_some(tokens, |row, t| {
+            row.child(
+                h_flex().ml_auto().gap_1().children(
+                    [t.accent, t.ok, t.warn, t.err]
+                        .map(|c| div().size(px(8.)).rounded_full().bg(rgb(c))),
+                ),
+            )
+        });
+
+    let preview = match tokens {
+        Some(t) => preset_thumbnail(t, is_dark).into_any_element(),
+        None => h_flex()
+            .h(px(118.))
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_dashed()
+            .border_color(theme.border)
+            .child(
+                Icon::empty()
+                    .path("icons/paintbrush.svg")
+                    .with_size(px(26.))
+                    .text_color(theme.muted_foreground),
+            )
+            .into_any_element(),
+    };
+
+    v_flex()
+        .id(SharedString::from(format!("preset-{}", preset.label())))
+        .relative()
+        .gap_2()
+        .pt(px(7.))
+        .px(px(7.))
+        .pb(px(9.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
         .cursor_pointer()
-        .border_2()
-        .border_color(if selected {
-            if light_fill {
-                theme.muted_foreground.opacity(0.95)
-            } else {
-                theme.foreground.opacity(0.92)
-            }
-        } else {
-            theme.border.opacity(0.0)
-        })
-        .when(!selected, |el| {
-            el.hover(|s| {
-                s.border_color(theme.muted_foreground.opacity(0.55))
-                    .bg(theme.secondary.opacity(0.4))
-            })
-        })
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {
-            this.set_accent_preset(preset, window, cx);
+            this.set_theme_preset(preset, window, cx);
         }))
-        .child(
-            div()
-                .size(px(20.))
-                .rounded_full()
-                .bg(swatch)
-                .border_1()
-                .border_color(fill_border),
-        )
+        .child(preview)
+        .child(name_row)
+        .when(selected, |card| {
+            card.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(9.))
+                    .border_2()
+                    .border_color(ring),
+            )
+            .child(
+                h_flex()
+                    .absolute()
+                    .top(px(13.))
+                    .right(px(13.))
+                    .size(px(18.))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .bg(ring)
+                    .child(
+                        Icon::empty()
+                            .path("icons/check.svg")
+                            .with_size(px(11.))
+                            .text_color(ink),
+                    ),
+            )
+        })
 }
 
-pub(crate) fn accent_custom_swatch(
-    selected: bool,
-    _custom_color: Hsla,
-    theme: &Theme,
-    cx: &mut Context<DownloadApp>,
-) -> impl IntoElement {
-    let tip: SharedString = "Custom, mix your own accent".into();
-    let plate = hsla(0.0, 0.0, 0.98, 1.0);
-    let brush = hsla(0.0, 0.0, 0.22, 1.0);
+/// Main-window thumbnail for a preset card: sidebar with the active item and
+/// type rows, toolbar, and six download rows (two downloading, paused,
+/// queued, done, failed).
+fn preset_thumbnail(t: &PresetTokens, is_dark: bool) -> impl IntoElement {
+    let c = |hex: u32| -> Hsla { rgb(hex).into() };
+    let bar = |w: f32, h: f32, color: Hsla| div().w(relative(w)).h(px(h)).rounded(px(2.)).bg(color);
 
-    div()
-        .id("accent-Custom")
-        .size(px(32.))
-        .rounded_full()
-        .flex()
+    let active_item = if t.bold {
+        bar(0.74, 7., c(t.navsel)).my(px(-1.))
+    } else {
+        bar(0.74, 4., c(t.text).opacity(0.9))
+    }
+    .relative()
+    .child(
+        div()
+            .absolute()
+            .left(px(-7.))
+            .top(px(-2.))
+            .bottom(px(-2.))
+            .w(px(2.))
+            .bg(c(t.accent)),
+    );
+    let type_widths = [0.58, 0.50, 0.64, 0.54, 0.60];
+    let sidebar = v_flex()
+        .h_full()
+        .w(relative(0.27))
+        .flex_shrink_0()
+        .gap(px(7.))
+        .pt(px(22.))
+        .px(px(7.))
+        .bg(c(t.side))
+        .border_r_1()
+        .border_color(c(t.border))
+        .child(active_item)
+        .children(
+            file_type_colors(is_dark)
+                .into_iter()
+                .zip(type_widths)
+                .map(|(color, w)| bar(w, 3., c(color).opacity(0.85)).ml(px(7.))),
+        );
+
+    let toolbar = h_flex()
+        .h(px(20.))
+        .flex_shrink_0()
+        .gap(px(6.))
+        .px(px(9.))
+        .mb(px(1.))
         .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .border_2()
-        .border_color(if selected {
-            theme.foreground.opacity(0.92)
-        } else {
-            theme.border.opacity(0.0)
-        })
-        .when(!selected, |el| {
-            el.hover(|s| {
-                s.border_color(theme.muted_foreground.opacity(0.55))
-                    .bg(theme.secondary.opacity(0.4))
-            })
-        })
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.set_accent_preset(AccentPreset::Custom, window, cx);
-        }))
+        .border_b_1()
+        .border_color(c(t.border))
         .child(
             div()
-                .size(px(20.))
-                .rounded_full()
-                .bg(plate)
+                .flex_1()
+                .h(px(7.))
+                .rounded(px(3.))
                 .border_1()
-                .border_color(theme.border.opacity(0.5))
-                .flex()
-                .items_center()
-                .justify_center()
+                .border_color(c(t.border))
+                .bg(c(t.surface)),
+        )
+        .child(div().w(px(34.)).h(px(8.)).rounded(px(3.)).bg(c(t.btnbg)));
+
+    // (state dot, name width, progress: (fill width, fill color), selected)
+    let rows: [(u32, f32, Option<(f32, u32)>, bool); 6] = [
+        (t.accent, 0.80, Some((0.62, t.progress)), false),
+        (t.accent, 0.66, Some((0.18, t.progress)), t.bold),
+        (t.warn, 0.72, Some((0.34, t.warn)), false),
+        (t.muted, 0.60, None, false),
+        (t.ok, 0.68, None, false),
+        (t.err, 0.56, None, false),
+    ];
+    let list = v_flex().flex_1().gap(px(7.)).children(rows.into_iter().map(
+        |(dot, name_w, progress, row_selected)| {
+            h_flex()
+                .px(px(9.))
+                .gap(px(6.))
+                .items_start()
                 .child(
-                    Icon::empty()
-                        .path("icons/paintbrush.svg")
-                        .with_size(px(12.))
-                        .text_color(brush),
-                ),
+                    div()
+                        .mt(px(1.))
+                        .size(px(5.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(c(dot)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .gap(px(3.))
+                        .child(bar(name_w, 4., c(t.text).opacity(0.8)))
+                        .when_some(progress, |col, (fill_w, fill)| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .h(px(3.))
+                                    .rounded(px(2.))
+                                    .overflow_hidden()
+                                    .bg(c(t.border))
+                                    .child(div().h_full().w(relative(fill_w)).bg(c(fill))),
+                            )
+                        }),
+                )
+                .when(row_selected, |row| {
+                    row.mx(px(5.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .my(px(-2.))
+                        .rounded(px(3.))
+                        .bg(c(t.rowsel))
+                })
+        },
+    ));
+
+    h_flex()
+        .h(px(124.))
+        .w_full()
+        .rounded(px(5.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(c(t.border))
+        .bg(c(t.bg))
+        .child(sidebar)
+        .child(
+            v_flex()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .pb(px(8.))
+                .gap(px(7.))
+                .child(toolbar)
+                .child(list),
         )
 }
 
