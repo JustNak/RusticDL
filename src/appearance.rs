@@ -763,7 +763,8 @@ mod tests {
                 theme.primary,
                 theme.primary_foreground,
             ]
-            .map(|c| c.to_hex());
+            // Rounded, as painted (`Colorize::to_hex` truncates, e.g. 0A → 09).
+            .map(|c| hsla_to_hex(c).to_uppercase());
             assert_eq!(got, want, "{preset:?} dark={dark}");
         }
     }

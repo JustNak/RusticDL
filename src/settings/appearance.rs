@@ -26,36 +26,6 @@ pub enum AccentPreset {
     Custom,
 }
 
-impl AccentPreset {
-    pub const ALL: [AccentPreset; 10] = [
-        AccentPreset::Default,
-        AccentPreset::Blue,
-        AccentPreset::Cyan,
-        AccentPreset::Emerald,
-        AccentPreset::Amber,
-        AccentPreset::Rose,
-        AccentPreset::Violet,
-        AccentPreset::Orange,
-        AccentPreset::Slate,
-        AccentPreset::Custom,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Default",
-            Self::Blue => "Blue",
-            Self::Cyan => "Cyan",
-            Self::Emerald => "Emerald",
-            Self::Amber => "Amber",
-            Self::Rose => "Rose",
-            Self::Violet => "Violet",
-            Self::Orange => "Orange",
-            Self::Slate => "Slate",
-            Self::Custom => "Custom",
-        }
-    }
-}
-
 /// Whole-look theme preset (Settings → Appearance → Preset).
 ///
 /// `Default` keeps the stock theme untouched. `Custom` is the "Customize" card:
