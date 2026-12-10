@@ -28,7 +28,8 @@
   function normalizeAppearance(settings) {
     return {
       theme: normalizeTheme(settings && settings.theme),
-      accentColor: desktopAccentColor(settings && settings.accentColor),
+      accentColorLight: desktopAccentColor(settings && settings.accentColorLight),
+      accentColorDark: desktopAccentColor(settings && settings.accentColorDark),
     };
   }
 
@@ -57,7 +58,9 @@
   const dark =
     settings.theme === 'dark'
     || (settings.theme === 'system' && systemPrefersDark());
-  const accent = normalizeAccentColor(settings.accentColor);
+  // Accent for the mode this page paints (the old single accentColor is ignored).
+  const desktopAccent = dark ? settings.accentColorDark : settings.accentColorLight;
+  const accent = normalizeAccentColor(desktopAccent);
 
   root.classList.toggle('light', settings.theme === 'light');
   root.classList.toggle('dark', dark);
@@ -80,7 +83,7 @@
   );
 
   // Popup accent tokens (POPUP-SPEC.md §3): desktop accent or Default preset values.
-  const popupAccent = desktopAccentColor(settings.accentColor);
+  const popupAccent = desktopAccent;
   if (popupAccent) {
     root.style.setProperty('--popup-accent', popupAccent);
     root.style.setProperty('--popup-accent-text', popupAccent);

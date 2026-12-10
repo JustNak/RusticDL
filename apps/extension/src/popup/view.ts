@@ -4,12 +4,21 @@ import type { PopupStateResponse } from '../shared/messages';
 
 type Connection = PopupStateResponse['connection'];
 
-/** Visible header word (POPUP-SPEC.md §5a, §8). `lastError` wins over `connection`. */
+/** Fixed phrases for the Sync status slot while the desktop app is offline. */
+export const OFFLINE_SLOT_TEXT = {
+  host_missing: 'Host not installed',
+  app_missing: 'App not running',
+  app_unreachable: 'App not running',
+} as const;
+
+/**
+ * Visible header word (POPUP-SPEC.md §5a, §8). It follows `connection`.
+ * `Error` shows for `connection === 'error'`, or `connected` with `lastError`.
+ */
 export function headerWord(connection: Connection, hasError: boolean): string {
-  if (hasError) return 'Error';
   switch (connection) {
     case 'connected':
-      return 'Connected';
+      return hasError ? 'Error' : 'Connected';
     case 'host_missing':
     case 'app_missing':
       return 'Offline';
@@ -22,11 +31,10 @@ export function headerWord(connection: Connection, hasError: boolean): string {
   }
 }
 
-/** Header dot role: success, danger, or muted (`checking`). */
+/** Header dot role: success, danger, or muted (`checking`). Follows the header word. */
 export function headerDot(connection: Connection, hasError: boolean): 'success' | 'danger' | 'muted' {
-  if (hasError) return 'danger';
-  if (connection === 'connected') return 'success';
   if (connection === 'checking') return 'muted';
+  if (connection === 'connected') return hasError ? 'danger' : 'success';
   return 'danger';
 }
 
@@ -35,16 +43,34 @@ export function showsOpenApp(connection: Connection): boolean {
   return connection === 'host_missing' || connection === 'app_missing' || connection === 'app_unreachable';
 }
 
-/** `#status-line` content (POPUP-SPEC.md §5b). */
+export interface StatusSlot {
+  /** Whole text when the slot is not the active/total counts. */
+  text?: string;
+  /** `<n> active` part, drawn in the accent text colour. */
+  active?: string;
+  /** ` / <n> total` or `<n> total` part. */
+  total?: string;
+  /** Tooltip: the full `lastError.message`. */
+  title?: string;
+}
+
+/** `#status-line` content (POPUP-SPEC.md §5b). One line, never more. */
 export function statusLineParts(
   state: Pick<PopupStateResponse, 'connection' | 'lastError' | 'queueSummary'>,
-): { error?: string; active?: string; total?: string } {
+): StatusSlot {
+  const full = state.lastError?.message || undefined;
+  if (
+    state.connection === 'host_missing'
+    || state.connection === 'app_missing'
+    || state.connection === 'app_unreachable'
+  ) {
+    return { text: OFFLINE_SLOT_TEXT[state.connection], title: full };
+  }
   if (state.lastError || state.connection === 'error') {
-    return { error: state.lastError?.message || 'Connection error' };
+    return { text: full ?? 'Connection error', title: full };
   }
   const summary = state.queueSummary;
   if (!summary) return {};
   const total = `${summary.total} total`;
   return summary.active > 0 ? { active: `${summary.active} active`, total: ` / ${total}` } : { total };
 }
-

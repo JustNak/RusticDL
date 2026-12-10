@@ -60,12 +60,13 @@ try {
   };
   const OPEN = new Set(['host_missing', 'app_missing', 'app_unreachable']);
 
-  test('§5a header word and dot per connection, lastError forces Error + danger', () => {
+  test('§5a header word and dot follow connection; Error only for error or connected+lastError (Atlas 2026-12-10)', () => {
     for (const c of CONNECTIONS) {
       assert.equal(view.headerWord(c, false), WORD[c], c);
       assert.equal(view.headerDot(c, false), DOT[c], c);
-      assert.equal(view.headerWord(c, true), 'Error', c);
-      assert.equal(view.headerDot(c, true), 'danger', c);
+      const withError = c === 'connected' ? 'Error' : WORD[c];
+      assert.equal(view.headerWord(c, true), withError, `${c} + lastError`);
+      assert.equal(view.headerDot(c, true), c === 'connected' ? 'danger' : DOT[c], `${c} + lastError dot`);
     }
   });
 
@@ -73,33 +74,34 @@ try {
     for (const c of CONNECTIONS) assert.equal(view.showsOpenApp(c), OPEN.has(c), c);
   });
 
-  test('§5b #status-line parts', () => {
+  test('§5b Sync status slot: fixed offline phrases, message otherwise, tooltip = full message', () => {
     const q = (active, total) => ({ total, active, attention: 0, queued: 0, downloading: active, completed: 0, failed: 0 });
+    const err = { code: 'APP_UNREACHABLE', message: 'RusticDL did not respond on the app transport.' };
     assert.deepEqual(view.statusLineParts({ connection: 'connected', queueSummary: q(0, 7) }), { total: '7 total' });
-    assert.deepEqual(view.statusLineParts({ connection: 'connected', queueSummary: q(2, 7) }), {
-      active: '2 active',
-      total: ' / 7 total',
-    });
-    assert.deepEqual(view.statusLineParts({ connection: 'app_unreachable' }), {});
-    assert.deepEqual(view.statusLineParts({ connection: 'error', queueSummary: q(2, 7) }), { error: 'Connection error' });
-    for (const c of CONNECTIONS) {
-      const parts = view.statusLineParts({
-        connection: c,
-        queueSummary: q(2, 7),
-        lastError: { code: 'internal_error', message: 'Native host exited' },
-      });
-      assert.deepEqual(parts, { error: 'Native host exited' }, c);
-    }
+    assert.deepEqual(view.statusLineParts({ connection: 'connected', queueSummary: q(2, 7) }), { active: '2 active', total: ' / 7 total' });
+    assert.deepEqual(view.statusLineParts({ connection: 'checking' }), {});
+    assert.deepEqual(view.statusLineParts({ connection: 'host_missing', lastError: err }), { text: 'Host not installed', title: err.message });
+    assert.deepEqual(view.statusLineParts({ connection: 'app_missing', lastError: err }), { text: 'App not running', title: err.message });
+    assert.deepEqual(view.statusLineParts({ connection: 'app_unreachable', lastError: err, queueSummary: q(2, 7) }), { text: 'App not running', title: err.message });
+    assert.deepEqual(view.statusLineParts({ connection: 'app_unreachable' }), { text: 'App not running', title: undefined });
+    assert.deepEqual(view.statusLineParts({ connection: 'error', queueSummary: q(2, 7) }), { text: 'Connection error', title: undefined });
+    assert.deepEqual(view.statusLineParts({ connection: 'error', lastError: err }), { text: err.message, title: err.message });
+    assert.deepEqual(view.statusLineParts({ connection: 'connected', lastError: err, queueSummary: q(2, 7) }), { text: err.message, title: err.message });
   });
 
-  test('§3 no desktop accent clears the four popup accent tokens (Default preset values apply)', () => {
+  test('§3 desktop accent per variant; none, invalid or the old single accentColor keeps Default tokens', () => {
     assert.deepEqual(appearance.DEFAULT_APPEARANCE_SETTINGS, { theme: 'light' });
     assert.deepEqual(appearance.normalizeAppearanceSettings({ theme: 'dark' }), { theme: 'dark' });
-    assert.deepEqual(appearance.normalizeAppearanceSettings({ theme: 'dark', accentColor: 'blue' }), { theme: 'dark' });
-    assert.deepEqual(appearance.normalizeAppearanceSettings({ theme: 'light', accentColor: ' #8A5A00 ' }), {
-      theme: 'light',
-      accentColor: '#8a5a00',
-    });
+    assert.deepEqual(appearance.normalizeAppearanceSettings({ theme: 'dark', accentColor: '#60a5fa' }), { theme: 'dark' });
+    assert.deepEqual(appearance.normalizeAppearanceSettings({ theme: 'dark', accentColorDark: 'blue', accentColorLight: '#fff' }), { theme: 'dark' });
+    assert.deepEqual(
+      appearance.normalizeAppearanceSettings({ theme: 'system', accentColorLight: ' #8A5A00 ', accentColorDark: '#E5A63B' }),
+      { theme: 'system', accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' },
+    );
+    const s = { theme: 'system', accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' };
+    assert.equal(appearance.accentForMode(s, true), '#e5a63b');
+    assert.equal(appearance.accentForMode(s, false), '#8a5a00');
+    assert.equal(appearance.accentForMode({ theme: 'dark' }, true), undefined);
     // Options page keeps its own fallback.
     assert.equal(appearance.normalizeAccentColor(undefined), '#3b82f6');
 
@@ -222,6 +224,20 @@ try {
     for (const sel of ['.pop .li', '.pop .switch .trk', '.pop .switch .thm']) assert.ok(motion.includes(sel), sel);
   });
 
+  test('Sync status slot CSS: label never wraps, slot is one line with an ellipsis', () => {
+    const rule = (sel) => {
+      const i = stripped.indexOf(`${sel} {`);
+      assert.notEqual(i, -1, sel);
+      return stripped.slice(i, stripped.indexOf('}', i));
+    };
+    const slot = rule('.pop .li .r.slot');
+    for (const decl of ['min-width: 0', 'overflow: hidden', 'text-overflow: ellipsis', 'white-space: nowrap']) {
+      assert.ok(slot.includes(decl), `slot ${decl}`);
+    }
+    const lbl = rule('.pop .li .lbl');
+    assert.ok(lbl.includes('flex: none') && lbl.includes('white-space: nowrap'), 'label flex none + nowrap');
+  });
+
   test('§7/§8/§10.14 copy, tooltips, ids and Lucide path data', () => {
     for (const id of [
       'connection-status',
@@ -235,7 +251,7 @@ try {
     ]) {
       assert.match(html, new RegExp(`id="${id}"`), id);
     }
-    assert.match(html, /id="status-line" class="r" role="status" aria-live="polite"/);
+    assert.match(html, /id="status-line" class="r slot" role="status" aria-live="polite"/);
     assert.match(html, /title="Auto-send without a prompt"/);
     assert.match(html, /title="Intercept browser downloads"/);
     assert.doesNotMatch(html, /class="hint"|Browser handoff/);

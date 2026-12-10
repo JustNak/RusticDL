@@ -138,8 +138,13 @@ export interface QueueSummary {
 
 export interface AppearanceSettings {
   theme: AppearanceTheme;
-  /** `#rrggbb` accent of the active desktop preset. Omitted for the Default preset. */
-  accentColor?: string;
+  /**
+   * Text-safe `#rrggbb` accent of the active desktop preset for each variant.
+   * The extension picks the one matching its own light/dark mode. Both are
+   * omitted for the Default preset.
+   */
+  accentColorLight?: string;
+  accentColorDark?: string;
 }
 
 export interface ExtensionIntegrationSettings {

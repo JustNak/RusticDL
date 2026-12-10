@@ -1059,11 +1059,25 @@ input[type="search"]:focus {
   color: var(--popup-text);
 }
 
+.pop .li .lbl {
+  flex: none;
+  white-space: nowrap;
+}
+
 .pop .li .r {
   margin-left: auto;
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+
+/* Sync status slot: always one line, so the row stays 38px (POPUP-SPEC.md §5b). */
+.pop .li .r.slot {
+  min-width: 0;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pop .li .r .act {

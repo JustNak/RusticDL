@@ -8,6 +8,7 @@ import {
   applyExtensionAppearance,
   DEFAULT_APPEARANCE_SETTINGS,
   normalizeAppearanceSettings,
+  watchColorScheme,
   readCachedAppearance,
 } from '../shared/appearance';
 
@@ -50,11 +51,13 @@ function connectionLabel(connection: PopupStateResponse['connection']): string {
 
 function renderStatusLine(target: HTMLElement, state: PopupStateResponse) {
   const parts = statusLineParts(state);
-  if (parts.error !== undefined) {
-    target.textContent = parts.error;
+  target.textContent = '';
+  if (parts.title) target.title = parts.title;
+  else target.removeAttribute('title');
+  if (parts.text !== undefined) {
+    target.textContent = parts.text;
     return;
   }
-  target.textContent = '';
   if (parts.active) {
     const active = document.createElement('span');
     active.className = 'act';
@@ -149,6 +152,8 @@ silentDownloadToggle?.addEventListener('change', () => {
 extensionEnabledToggle?.addEventListener('change', () => {
   void patchSettings({ enabled: extensionEnabledToggle.checked });
 });
+
+watchColorScheme();
 
 // Background may refresh appearance on connection health / ping — apply without polling.
 browser.storage.onChanged.addListener((changes, area) => {
