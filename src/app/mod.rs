@@ -381,6 +381,8 @@ impl DownloadApp {
         // Theme → System: repaint when the OS switches light/dark.
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.settings.theme == AppTheme::System {
+                // A migrated named accent differs per mode: keep the mixer on it.
+                this.reseed_mixer(window, cx);
                 apply_appearance(&this.settings, Some(window), cx);
                 cx.notify();
             }
