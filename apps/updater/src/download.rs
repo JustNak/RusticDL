@@ -1,6 +1,6 @@
 //! Download and verify the update package (NSIS setup on Windows, tarball on Linux).
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -9,6 +9,7 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, RANGE, USER_AGENT};
 use reqwest::StatusCode;
 
 use crate::ui::ProgressSink;
+use crate::work::{ensure_private_dir, open_file_no_follow, private_updater_dir};
 
 #[cfg(windows)]
 const SETUP_ASSET_NAME: &str = "RusticDL-windows-x64-setup.exe";
@@ -86,8 +87,11 @@ pub fn download_installer(
     progress.set_progress_unknown();
 
     let client = http_client()?;
-    let temp_dir = std::env::temp_dir().join("rusticdl-update");
-    std::fs::create_dir_all(&temp_dir).map_err(|e| format!("Could not create temp folder: {e}"))?;
+    let temp_dir = private_updater_dir()
+        .map(|d| d.join("downloads"))
+        .ok_or_else(|| "Could not resolve private updater download directory.".to_string())?;
+    ensure_private_dir(&temp_dir)
+        .map_err(|e| format!("Could not create private download folder: {e}"))?;
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -177,9 +181,7 @@ fn download_attempt(
     let resumed = can_resume && status == StatusCode::PARTIAL_CONTENT;
     let content_len = response.content_length().filter(|&n| n > 0);
     let (mut file, mut downloaded, total) = if resumed {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .open(part_path)
+        let mut f = open_file_no_follow(part_path, false)
             .map_err(|e| (format!("Could not reopen partial installer: {e}"), false))?;
         f.seek(SeekFrom::End(0))
             .map_err(|e| (format!("Could not seek partial installer: {e}"), false))?;
@@ -189,7 +191,7 @@ fn download_attempt(
         (f, existing_len, total)
     } else {
         let _ = std::fs::remove_file(part_path);
-        let f = File::create(part_path)
+        let f = open_file_no_follow(part_path, true)
             .map_err(|e| (format!("Could not create installer file: {e}"), false))?;
         let total = content_len.or(expected_size.filter(|&n| n > 0));
         (f, 0_u64, total)

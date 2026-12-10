@@ -1,6 +1,8 @@
 //! Run the NSIS installer (or extract the Linux tarball) and relaunch the main app.
 
 use std::path::Path;
+#[cfg(any(target_os = "linux", test))]
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -20,6 +22,7 @@ pub fn installer_silent_args() -> &'static [&'static str] {
 /// NSIS requires `/D=` to be the LAST parameter on the command line and NEVER
 /// wrapped in quotes (even when the path contains spaces). Passing it guarantees
 /// silent upgrades overwrite the exact directory `app_exe` ran from.
+#[cfg(windows)]
 pub(crate) fn format_nsis_install_dir_arg(app_exe: &Path) -> Option<String> {
     let dir = app_exe.parent()?;
     let raw = dir.to_string_lossy();
@@ -130,15 +133,11 @@ fn extract_linux_tarball(
         ));
     }
 
-    if let Err(err) = move_dir_contents(&staging, prefix) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(err);
-    }
-    let _ = std::fs::remove_dir_all(&staging);
-
+    // Set executable permissions in staging before committing so binaries are ready
+    // the moment they are atomically renamed into place.
     use std::os::unix::fs::PermissionsExt;
     for name in ["rusticdl", "rusticdl-native-host", "rusticdl-updater"] {
-        let bin = prefix.join(name);
+        let bin = staging.join(name);
         if !bin.is_file() {
             continue;
         }
@@ -149,34 +148,169 @@ fn extract_linux_tarball(
         }
     }
 
+    let backup = prefix.join(format!(".rusticdl-update-backup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&backup);
+
+    let commit_res = commit_staged_tree(&staging, prefix, &backup);
+    let _ = std::fs::remove_dir_all(&staging);
+    match commit_res {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(&backup);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&backup);
+            Err(err)
+        }
+    }
+}
+
+/// Transactional file replacement from `staging` into `dest` using a same-filesystem
+/// `backup` directory. If any file swap fails mid-way, every previously swapped file
+/// is restored from `backup` and newly created files/dirs are removed so the install
+/// directory is never left in a mixed old/new state.
+#[cfg(any(target_os = "linux", test))]
+fn commit_staged_tree(staging: &Path, dest: &Path, backup: &Path) -> Result<(), String> {
+    let mut rel_files = Vec::new();
+    collect_relative_files(staging, Path::new(""), &mut rel_files)?;
+    rel_files.sort();
+
+    std::fs::create_dir_all(backup)
+        .map_err(|e| format!("Could not create backup directory: {e}"))?;
+
+    let mut swapped: Vec<(PathBuf, bool)> = Vec::with_capacity(rel_files.len());
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+
+    for rel in rel_files {
+        let src = staging.join(&rel);
+        let dst = dest.join(&rel);
+        let bak = backup.join(&rel);
+
+        if let Some(parent) = dst.parent() {
+            if let Err(e) = ensure_dirs_tracking(dest, parent, &mut created_dirs) {
+                rollback_swapped(dest, backup, &swapped, &created_dirs);
+                return Err(format!(
+                    "Could not create directory {} ({e}). Previous installation was restored.",
+                    parent.display()
+                ));
+            }
+        }
+
+        let mut had_backup = false;
+        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
+            if dst_meta.is_dir() {
+                rollback_swapped(dest, backup, &swapped, &created_dirs);
+                return Err(format!(
+                    "Could not replace {}: destination is a directory. Previous installation was restored.",
+                    dst.display()
+                ));
+            }
+            if let Some(bak_parent) = bak.parent() {
+                if let Err(e) = std::fs::create_dir_all(bak_parent) {
+                    rollback_swapped(dest, backup, &swapped, &created_dirs);
+                    return Err(format!(
+                        "Could not prepare backup for {} ({e}). Previous installation was restored.",
+                        dst.display()
+                    ));
+                }
+            }
+            if let Err(e) = std::fs::rename(&dst, &bak) {
+                rollback_swapped(dest, backup, &swapped, &created_dirs);
+                return Err(format!(
+                    "Could not back up {} ({e}). Previous installation was restored.",
+                    dst.display()
+                ));
+            }
+            had_backup = true;
+        }
+
+        if let Err(e) = std::fs::rename(&src, &dst) {
+            if had_backup {
+                let _ = std::fs::rename(&bak, &dst);
+            }
+            rollback_swapped(dest, backup, &swapped, &created_dirs);
+            return Err(format!(
+                "Could not install {} ({e}). Previous installation was restored.",
+                dst.display()
+            ));
+        }
+
+        swapped.push((rel, had_backup));
+    }
+
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn move_dir_contents(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
-    let entries = std::fs::read_dir(src_dir)
-        .map_err(|e| format!("Could not read staged update directory: {e}"))?;
+#[cfg(any(target_os = "linux", test))]
+fn collect_relative_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let dir = if rel.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let entries = std::fs::read_dir(&dir)
+        .map_err(|e| format!("Could not read staged directory {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("Could not read staged entry: {e}"))?;
-        let src = entry.path();
-        let dst = dst_dir.join(entry.file_name());
-        if src.is_dir() {
-            std::fs::create_dir_all(&dst)
-                .map_err(|e| format!("Could not create directory {}: {e}", dst.display()))?;
-            move_dir_contents(&src, &dst)?;
+        let name = entry.file_name();
+        let entry_rel = rel.join(&name);
+        let full = entry.path();
+        let meta = std::fs::symlink_metadata(&full)
+            .map_err(|e| format!("Could not stat staged entry {}: {e}", full.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to install symlink entry from update archive: {}",
+                entry_rel.display()
+            ));
+        }
+        if meta.is_dir() {
+            collect_relative_files(root, &entry_rel, out)?;
         } else {
-            if let Err(rename_err) = std::fs::rename(&src, &dst) {
-                std::fs::copy(&src, &dst).map_err(|copy_err| {
-                    format!(
-                        "Could not replace {} (rename: {rename_err}; copy: {copy_err})",
-                        dst.display()
-                    )
-                })?;
-                let _ = std::fs::remove_file(&src);
-            }
+            out.push(entry_rel);
         }
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn ensure_dirs_tracking(
+    base: &Path,
+    target_dir: &Path,
+    created: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    if target_dir.is_dir() {
+        return Ok(());
+    }
+    let rel = target_dir.strip_prefix(base).unwrap_or(target_dir);
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if !cur.exists() {
+            std::fs::create_dir(&cur)?;
+            created.push(cur.clone());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rollback_swapped(
+    dest: &Path,
+    backup: &Path,
+    swapped: &[(PathBuf, bool)],
+    created_dirs: &[PathBuf],
+) {
+    for (rel, had_backup) in swapped.iter().rev() {
+        let dst = dest.join(rel);
+        let bak = backup.join(rel);
+        let _ = std::fs::remove_file(&dst);
+        if *had_backup {
+            let _ = std::fs::rename(&bak, &dst);
+        }
+    }
+    for dir in created_dirs.iter().rev() {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 /// Run a downloaded NSIS setup silently. Updater owns relaunch, so no `/R`.
@@ -449,6 +583,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn nsis_install_dir_arg_strips_verbatim_prefix_and_keeps_spaces_unquoted() {
         assert_eq!(
@@ -527,6 +662,60 @@ mod tests {
             std::fs::read(prefix.join("rusticdl")).expect("read rusticdl"),
             b"new-bin"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_staged_tree_rolls_back_all_files_on_mid_swap_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusticdl-rollback-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let dest = dir.join("dest");
+        let staging = dir.join("staging");
+        let backup = dir.join("backup");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(staging.join("assets")).unwrap();
+
+        // Existing installation in `dest`
+        std::fs::write(dest.join("a-rusticdl"), b"old-bin").unwrap();
+        std::fs::write(dest.join("untouched.txt"), b"keep-me").unwrap();
+        // Blocking directory at `zz-conflict` causes the final swap to fail AFTER
+        // `a-rusticdl` and `assets/new-icon.svg` have already been moved in.
+        std::fs::create_dir_all(dest.join("zz-conflict")).unwrap();
+
+        // Staged new release
+        std::fs::write(staging.join("a-rusticdl"), b"new-bin").unwrap();
+        std::fs::write(staging.join("assets/new-icon.svg"), b"<svg/>").unwrap();
+        std::fs::write(staging.join("zz-conflict"), b"new-file-hitting-dir").unwrap();
+
+        let err = commit_staged_tree(&staging, &dest, &backup)
+            .expect_err("swap hitting a directory must fail and roll back");
+        assert!(err.contains("restored"), "unexpected error: {err}");
+
+        assert_eq!(
+            std::fs::read(dest.join("a-rusticdl")).unwrap(),
+            b"old-bin",
+            "first swapped file must be rolled back to old contents"
+        );
+        assert!(
+            !dest.join("assets/new-icon.svg").exists(),
+            "newly added file must be removed on rollback"
+        );
+        assert!(
+            !dest.join("assets").exists(),
+            "newly created empty subdir must be removed on rollback"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("untouched.txt")).unwrap(),
+            b"keep-me"
+        );
+        assert!(dest.join("zz-conflict").is_dir());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

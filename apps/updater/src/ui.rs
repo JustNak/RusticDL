@@ -20,6 +20,7 @@ pub trait ProgressSink: Send + Sync {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct UiConfig {
     pub title: String,
     pub version_badge: Option<String>,
@@ -92,6 +93,7 @@ impl Rgb {
 
 /// Resolved palette mirroring RusticDL's `gpui-component` Light & Dark themes.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct Palette {
     pub is_dark: bool,
     pub bg: Rgb,

@@ -41,18 +41,19 @@ pub fn try_acquire_single_instance() -> bool {
     }
     #[cfg(unix)]
     {
-        use std::fs::OpenOptions;
+        use crate::work::{ensure_private_dir, open_file_no_follow, private_updater_dir};
         use std::os::unix::io::AsRawFd;
         use std::sync::OnceLock;
 
         static LOCK: OnceLock<std::fs::File> = OnceLock::new();
-        let path = std::env::temp_dir().join("rusticdl-updater.lock");
-        let file = match OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&path)
-        {
+        let Some(dir) = private_updater_dir() else {
+            return true;
+        };
+        if ensure_private_dir(&dir).is_err() {
+            return true;
+        }
+        let path = dir.join("rusticdl-updater.lock");
+        let file = match open_file_no_follow(&path, false) {
             Ok(file) => file,
             Err(_) => return true,
         };
@@ -206,6 +207,27 @@ fn wait_for_unix_pid(pid: u32, timeout: Duration) -> Result<(), WaitError> {
     }
 }
 
+/// How long to wait gracefully for `wait_pid` to exit on its own before escalating.
+///
+/// On Unix, RusticDL has no `SIGTERM` handler (so `SIGTERM` terminates immediately
+/// without draining downloads or flushing `state.json`); honor the full configured
+/// `--wait-timeout-secs` before escalating. On Windows, reserve a short tail for
+/// `WM_CLOSE` / `TerminateProcess` while still granting almost the full timeout.
+pub(crate) fn graceful_wait_budget(timeout: Duration) -> Duration {
+    #[cfg(unix)]
+    {
+        timeout
+    }
+    #[cfg(not(unix))]
+    {
+        if timeout > Duration::from_secs(10) {
+            timeout.saturating_sub(Duration::from_secs(8))
+        } else {
+            timeout.max(Duration::from_secs(2))
+        }
+    }
+}
+
 /// Close rusticdl (and sibling native-host helper) before NSIS overwrites files.
 ///
 /// Asks matching processes to quit, then terminates leftovers, and verifies that
@@ -225,10 +247,8 @@ pub fn close_app_for_replace(
     let deadline = Instant::now() + timeout;
 
     if let Some(pid) = wait_pid {
-        // Wait gracefully for a bounded slice first so a stuck app doesn't stall
-        // for the entire 90s before we send WM_CLOSE / terminate.
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let graceful = remaining.min(Duration::from_secs(15));
+        let graceful = remaining.min(graceful_wait_budget(timeout));
         if !graceful.is_zero() {
             let _ = wait_for_process_exit(pid, app_exe, graceful, progress);
         }
@@ -275,8 +295,7 @@ pub fn close_app_for_replace(
                 unsafe {
                     let _ = libc::kill(pid as i32, libc::SIGTERM);
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() || wait_for_unix_pid(pid, remaining).is_err() {
+                if wait_for_unix_pid(pid, Duration::from_secs(3)).is_err() {
                     unsafe {
                         let _ = libc::kill(pid as i32, libc::SIGKILL);
                     }
@@ -627,5 +646,21 @@ mod tests {
         ));
         assert!(!is_target_app_exe_name("notepad.exe", "rusticdl.exe"));
         assert!(!is_target_app_exe_name("", "rusticdl.exe"));
+    }
+
+    #[test]
+    fn graceful_wait_respects_configured_timeout() {
+        let budget = graceful_wait_budget(Duration::from_secs(90));
+        #[cfg(unix)]
+        assert_eq!(
+            budget,
+            Duration::from_secs(90),
+            "Unix must wait the full --wait-timeout-secs before force-killing"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            budget >= Duration::from_secs(80),
+            "Windows must give almost the full timeout for graceful drain, got {budget:?}"
+        );
     }
 }

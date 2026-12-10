@@ -6,8 +6,8 @@ use crate::install::{apply_update_package, relaunch_app};
 use crate::process::{close_app_for_replace, WaitError};
 use crate::ui::ProgressSink;
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -68,14 +68,190 @@ pub fn update_success_phases(has_download_url: bool) -> &'static [UpdatePhase] {
     }
 }
 
-/// Best-effort diagnostic log in `%TEMP%/rusticdl-update/updater.log`.
+/// Return a private, user-owned directory for updater logs/staging/locks.
+///
+/// Never falls back to shared `/tmp` on Unix, preventing cross-account symlink
+/// attacks on multi-user machines.
+pub(crate) fn private_updater_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(local).join("RusticDL").join("updater"));
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(roaming).join("RusticDL").join("updater"));
+        }
+        None
+    }
+    #[cfg(unix)]
+    {
+        let candidate = |var: &str, suffix: &[&str]| -> Option<PathBuf> {
+            let val = std::env::var_os(var)?;
+            let mut p = PathBuf::from(val);
+            if !p.is_absolute() {
+                return None;
+            }
+            for part in suffix {
+                p.push(part);
+            }
+            Some(p)
+        };
+        candidate("XDG_STATE_HOME", &["rusticdl", "updater"])
+            .or_else(|| candidate("XDG_RUNTIME_DIR", &["rusticdl", "updater"]))
+            .or_else(|| candidate("XDG_CACHE_HOME", &["rusticdl", "updater"]))
+            .or_else(|| candidate("HOME", &[".local", "state", "rusticdl", "updater"]))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
+/// Ensure `dir` exists as a real, user-owned directory (never a symlink) with `0o700` on Unix.
+pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to use symlink or non-directory as private updater dir",
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private updater dir is a symlink",
+            ));
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private updater dir is not owned by current user",
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o700);
+            std::fs::set_permissions(dir, perms)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private updater dir is a symlink",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Open a regular file for writing without ever following symlinks or reparse points.
+///
+/// When `truncate` is true, truncation happens only after confirming the opened
+/// handle is a regular file (never a symlink), preventing arbitrary file-wipe attacks.
+pub(crate) fn open_file_no_follow(path: &Path, truncate: bool) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to open symlink or non-regular file",
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        if truncate {
+            opts.truncate(true);
+        } else {
+            opts.append(true);
+        }
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to write to non-regular file",
+            ));
+        }
+        Ok(file)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::io::{Seek, SeekFrom};
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+        // Open without truncating first, then verify the handle is not a reparse point.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to write to symlink or reparse point",
+            ));
+        }
+        if truncate {
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+        } else {
+            file.seek(SeekFrom::End(0))?;
+        }
+        Ok(file)
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true);
+        if truncate {
+            opts.truncate(true);
+        } else {
+            opts.append(true);
+        }
+        opts.open(path)
+    }
+}
+
+/// Best-effort diagnostic log in the user-private updater directory.
 /// Overwritten on each updater launch so it stays small and readable.
 pub fn init_log(args: &UpdaterArgs) {
-    let path = log_file_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = std::fs::File::create(&path) {
+    let Some(path) = log_file_path() else {
+        return;
+    };
+    if let Ok(mut f) = open_file_no_follow(&path, true) {
         let ts = unix_secs();
         let _ = writeln!(
             f,
@@ -94,16 +270,16 @@ pub fn init_log(args: &UpdaterArgs) {
 }
 
 pub fn log_line(msg: &str) {
-    let path = log_file_path();
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+    let Some(path) = log_file_path() else {
+        return;
+    };
+    if let Ok(mut f) = open_file_no_follow(&path, false) {
         let _ = writeln!(f, "[{}] {msg}", unix_secs());
     }
 }
 
-fn log_file_path() -> PathBuf {
-    std::env::temp_dir()
-        .join("rusticdl-update")
-        .join("updater.log")
+fn log_file_path() -> Option<PathBuf> {
+    Some(private_updater_dir()?.join("updater.log"))
 }
 
 fn unix_secs() -> u64 {
@@ -526,5 +702,96 @@ mod tests {
                 Call::CleanupDownloaded,
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_file_never_uses_shared_tmp_and_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        if let Some(p) = log_file_path() {
+            assert!(
+                !p.starts_with("/tmp/rusticdl-update"),
+                "updater log must not live in shared /tmp/rusticdl-update: {}",
+                p.display()
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rusticdl-log-symlink-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"do-not-wipe").unwrap();
+
+        let log_dir = dir.join("logs");
+        ensure_private_dir(&log_dir).unwrap();
+        let planted = log_dir.join("updater.log");
+        symlink(&victim, &planted).unwrap();
+
+        assert!(
+            open_file_no_follow(&planted, true).is_err(),
+            "truncate open must refuse symlink"
+        );
+        assert!(
+            open_file_no_follow(&planted, false).is_err(),
+            "append open must refuse symlink"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"do-not-wipe",
+            "victim file must remain untouched"
+        );
+
+        // Also refuse when parent directory itself is a symlink
+        let linked_dir = dir.join("linked_logs");
+        symlink(&log_dir, &linked_dir).unwrap();
+        assert!(
+            open_file_no_follow(&linked_dir.join("updater.log"), true).is_err(),
+            "must refuse symlinked parent directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_file_no_follow_writes_and_appends_regular_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusticdl-log-regular-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let log_dir = dir.join("logs");
+        ensure_private_dir(&log_dir).unwrap();
+        let log = log_dir.join("updater.log");
+
+        {
+            let mut f = open_file_no_follow(&log, true).unwrap();
+            writeln!(f, "line1").unwrap();
+        }
+        {
+            let mut f = open_file_no_follow(&log, false).unwrap();
+            writeln!(f, "line2").unwrap();
+        }
+        let body = std::fs::read_to_string(&log).unwrap();
+        assert!(body.contains("line1"));
+        assert!(body.contains("line2"));
+
+        {
+            let mut f = open_file_no_follow(&log, true).unwrap();
+            writeln!(f, "fresh").unwrap();
+        }
+        let fresh = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(fresh.trim(), "fresh");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

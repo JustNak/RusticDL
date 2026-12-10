@@ -32,20 +32,86 @@ pub fn updater_exe_path() -> Result<PathBuf, String> {
     Ok(updater)
 }
 
-/// Copy the install-dir updater to a unique per-run temp path before spawn.
+/// Copy the install-dir updater to a unique per-run private path before spawn.
 ///
 /// NSIS overwrites `$INSTDIR\rusticdl-updater.exe` during silent update. Running
-/// from `%TEMP%` avoids locking the install copy, and a unique per-run filename
-/// prevents sharing violations when a previous updater or AV scanner still holds
-/// an older staged file.
+/// from a private staging folder avoids locking the install copy, a unique per-run
+/// filename prevents sharing violations against AV/previous runs, and avoiding
+/// shared `/tmp` on Unix prevents cross-account symlink attacks.
 fn stage_updater_exe(installed: &Path) -> Result<PathBuf, String> {
-    let temp_dir = std::env::temp_dir().join("rusticdl-update");
+    let temp_dir = private_staging_dir()?;
     stage_updater_exe_in(installed, &temp_dir)
 }
 
+fn private_staging_dir() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(local)
+                .join("RusticDL")
+                .join("updater")
+                .join("staged"));
+        }
+        Ok(std::env::temp_dir().join("rusticdl-update"))
+    }
+    #[cfg(unix)]
+    {
+        let candidate = |var: &str, suffix: &[&str]| -> Option<PathBuf> {
+            let val = std::env::var_os(var)?;
+            let mut p = PathBuf::from(val);
+            if !p.is_absolute() {
+                return None;
+            }
+            for part in suffix {
+                p.push(part);
+            }
+            Some(p)
+        };
+        candidate("XDG_RUNTIME_DIR", &["rusticdl", "updater", "staged"])
+            .or_else(|| candidate("XDG_CACHE_HOME", &["rusticdl", "updater", "staged"]))
+            .or_else(|| {
+                candidate(
+                    "HOME",
+                    &[".local", "state", "rusticdl", "updater", "staged"],
+                )
+            })
+            .ok_or_else(|| "Could not resolve private user directory to stage updater.".to_string())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        Ok(std::env::temp_dir().join("rusticdl-update"))
+    }
+}
+
 fn stage_updater_exe_in(installed: &Path, temp_dir: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(temp_dir)
-        .map_err(|e| format!("Could not create updater temp folder: {e}"))?;
+    if let Ok(meta) = std::fs::symlink_metadata(temp_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("Refusing to stage updater in a symlink or non-directory.".into());
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(temp_dir)
+            .map_err(|e| format!("Could not create updater staging folder: {e}"))?;
+        let meta = std::fs::symlink_metadata(temp_dir)
+            .map_err(|e| format!("Could not stat updater staging folder: {e}"))?;
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || meta.uid() != unsafe { libc::geteuid() }
+        {
+            return Err("Updater staging folder failed ownership/symlink verification.".into());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(temp_dir)
+            .map_err(|e| format!("Could not create updater temp folder: {e}"))?;
+    }
 
     // Best-effort cleanup of stale staged updater copies from previous runs.
     if let Ok(entries) = std::fs::read_dir(temp_dir) {
@@ -65,22 +131,35 @@ fn stage_updater_exe_in(installed: &Path, temp_dir: &Path) -> Result<PathBuf, St
     let pid = std::process::id();
     let staged_name = staged_updater_filename(pid, stamp);
     let staged = temp_dir.join(staged_name);
-    std::fs::copy(installed, &staged).map_err(|e| {
+
+    // Create destination exclusively (no symlink following) and stream bytes across.
+    let mut src = std::fs::File::open(installed).map_err(|e| {
         format!(
-            "Could not stage {UPDATER_NAME} for update:\n{}\n→ {}\n{e}",
-            installed.display(),
+            "Could not read {UPDATER_NAME} for staging:\n{}\n{e}",
+            installed.display()
+        )
+    })?;
+    let mut dst_opts = std::fs::OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        dst_opts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut dst = dst_opts.open(&staged).map_err(|e| {
+        format!(
+            "Could not create staged {UPDATER_NAME}:\n{}\n{e}",
             staged.display()
         )
     })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(&staged) {
-            let mut perms = meta.permissions();
-            perms.set_mode(perms.mode() | 0o755);
-            let _ = std::fs::set_permissions(&staged, perms);
-        }
+    if let Err(e) = std::io::copy(&mut src, &mut dst) {
+        drop(dst);
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!(
+            "Could not stage {UPDATER_NAME} for update:\n{}\n→ {}\n{e}",
+            installed.display(),
+            staged.display()
+        ));
     }
 
     Ok(staged)
