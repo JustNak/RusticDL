@@ -39,7 +39,7 @@ impl DownloadApp {
             ))
             .child(
                 settings_bays()
-                    .when(cfg!(target_os = "linux"), |bays| {
+                    .when(cfg!(any(target_os = "linux", target_os = "macos")), |bays| {
                         bays.child(
                             SettingsBay::new("Native host")
                                 .child(settings_control_row(

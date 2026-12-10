@@ -245,75 +245,145 @@ jobs:
           path: fragment-windows.txt
           if-no-files-found: error
 
-      - name: Confirm stable tag
+      - name: Upload Windows release assets
         if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
-          PUBLISH: ${{ needs.resolve.outputs.publish }}
-          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
-          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
-          COMMIT: ${{ needs.resolve.outputs.sha }}
-        run: |
-          set -euo pipefail
-          if [ "$PUBLISH" != "true" ] || [ "$DRY_RUN" != "false" ] || [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            echo "REFUSING_PUBLISH publish=${PUBLISH} dry_run=${DRY_RUN} event=${GITHUB_EVENT_NAME}"
-            exit 1
-          fi
-          # Read-only. softprops/action-gh-release creates a missing tag via the
-          # Releases API at the resolved commit. This step never pushes a ref.
-          "$PY" "${RUNNER_TEMP}/stable-release.py" confirm-tag \
-            --tag "$RELEASE_TAG" \
-            --commit "$COMMIT"
-
-      - name: Create GitHub Release
-        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
-        uses: softprops/action-gh-release@v2
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ needs.resolve.outputs.release_tag }}
-          target_commitish: ${{ needs.resolve.outputs.sha }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          make_latest: true
-          prerelease: false
-          files: |
+          name: stable-assets-windows
+          path: |
             dist-release/RusticDL-windows-x64-setup.exe
             dist-release/RusticDL-windows-x64.zip
             dist-release/RusticDL-full-windows-x64.zip
             dist-release/extension-chromium.zip
             dist-release/extension-firefox.zip
-          body: |
-            ## RusticDL ${{ needs.resolve.outputs.release_tag }}
+          if-no-files-found: error
 
-            Local-first HTTP(S) download manager for Windows and Linux.
+  release-macos:
+    name: Build release (macOS)
+    needs: resolve
+    runs-on: macos-latest
+    timeout-minutes: 180
+    env:
+      RUSTICDL_VERSION: ${{ needs.resolve.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - name: Checkout workflow sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-            ### Downloads
-            | Asset | Contents |
-            | --- | --- |
-            | **RusticDL-windows-x64-setup.exe** | **Recommended** — NSIS installer (app + native host + browser host registration) |
-            | **RusticDL-windows-x64.zip** | Portable desktop app only |
-            | **RusticDL-full-windows-x64.zip** | Portable app + native host + scripts + extensions |
-            | **RusticDL-linux-x64.tar.gz** | Linux app + native host + updater + install.sh |
-            | **SHA256SUMS** | GNU sha256sum listing (Linux tarball + Windows setup.exe) |
-            | **extension-chromium.zip** | Chromium / Edge / Brave extension |
-            | **extension-firefox.zip** | Firefox extension |
+      - name: Save release helpers
+        run: |
+          set -euo pipefail
+          cp scripts/stable-release.py "${RUNNER_TEMP}/stable-release.py"
+          cp scripts/package-macos.sh "${RUNNER_TEMP}/package-macos.sh"
+          cp scripts/install-macos.sh "${RUNNER_TEMP}/install-macos.sh"
+          test -s "${RUNNER_TEMP}/stable-release.py"
+          echo "PY=python3" >> "$GITHUB_ENV"
 
-            ### Quick start
-            1. Download **RusticDL-windows-x64-setup.exe**
-            2. Run the installer (per-user, no admin required)
-            3. Launch RusticDL from the Start Menu
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+          clean: true
+          fetch-depth: 1
 
-            Browser handoff still requires loading the extension (see README). The installer registers the native messaging host automatically.
+      - name: Record publish gate
+        env:
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          PUBLISH: ${{ needs.resolve.outputs.publish }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          COMMIT: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test -s "${RUNNER_TEMP}/stable-release.py"
+          "$PY" "${RUNNER_TEMP}/stable-release.py" publish-gate \
+            --dry-run "$DRY_RUN" \
+            --publish "$PUBLISH" \
+            --release-tag "$RELEASE_TAG" \
+            --commit "$COMMIT"
 
-            See the [README](https://github.com/JustNak/RusticDL#readme) for portable ZIP and build-from-source docs.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.89.0
 
-            **Linux:** extract `RusticDL-linux-x64.tar.gz` and run `./install-linux.sh` (per-user, no sudo). In-app updates replace that prefix. Snap/Flatpak browsers may not see the native messaging host.
+      - name: Record toolchain
+        run: |
+          set -euo pipefail
+          "$PY" "${RUNNER_TEMP}/stable-release.py" record-toolchain \
+            --rustc-file "${RUNNER_TEMP}/rustc-version.txt" \
+            --cargo-file "${RUNNER_TEMP}/cargo-version.txt"
 
-            **License:** MIT — commercial use allowed; keep attribution (copyright notice).
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: stable-release
+
+      - name: Build macOS release binaries
+        run: |
+          cargo build --release -p rusticdl
+          cargo build --release -p rusticdl-native-host
+          cargo build --release -p rusticdl-updater
+
+      - name: Verify Mach-O min OS and arch
+        run: |
+          set -euo pipefail
+          for name in rusticdl rusticdl-native-host rusticdl-updater; do
+            bin="target/release/${name}"
+            vtool -show-build "$bin" >"$RUNNER_TEMP/vtool-${name}.txt"
+            test "$(grep -F -c -x ' platform MACOS' "$RUNNER_TEMP/vtool-${name}.txt" || true)" -eq 1
+            test "$(grep -F -c -x '    minos 12.0' "$RUNNER_TEMP/vtool-${name}.txt" || true)" -eq 1
+            test "$(lipo -archs "$bin" | tr -d '\r')" = "arm64"
+          done
+
+      - name: Package macOS tarball
+        run: |
+          set -euo pipefail
+          if [ -f scripts/package-macos.sh ] && [ -f scripts/install-macos.sh ]; then
+            bash scripts/package-macos.sh
+          else
+            RUSTICDL_ROOT="$PWD" RUSTICDL_INSTALL_SCRIPT="${RUNNER_TEMP}/install-macos.sh" \
+              bash "${RUNNER_TEMP}/package-macos.sh"
+          fi
+
+      - name: Upload macOS SHA256SUMS line
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-sha256sums
+          path: dist-release/SHA256SUMS.macos
+          if-no-files-found: error
+
+      - name: Record build manifest
+        run: |
+          set -euo pipefail
+          "$PY" "${RUNNER_TEMP}/stable-release.py" manifest \
+            --os macos \
+            --runner macos-latest \
+            --commit "${{ needs.resolve.outputs.sha }}" \
+            --version "${{ needs.resolve.outputs.version }}" \
+            --rustc-file "${RUNNER_TEMP}/rustc-version.txt" \
+            --cargo-file "${RUNNER_TEMP}/cargo-version.txt" \
+            --dist dist-release \
+            --out fragment-macos.txt
+
+      - name: Upload manifest fragment
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest-fragment-macos
+          path: fragment-macos.txt
+          if-no-files-found: error
+
+      - name: Upload macOS release assets
+        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stable-assets-macos
+          path: dist-release/RusticDL-macos-arm64.tar.gz
+          if-no-files-found: error
 
   release-linux:
     name: Build release (Linux)
-    needs: [resolve, release-windows]
+    needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
@@ -388,14 +458,18 @@ jobs:
             test -x target/release/$bin
           done
 
-      - name: Download Windows SHA256SUMS line
-        uses: actions/download-artifact@v4
-        with:
-          name: windows-sha256sums
-          path: dist-release
-
       - name: Package tarball
-        run: bash scripts/package-linux.sh
+        run: |
+          set -euo pipefail
+          bash scripts/package-linux.sh
+          cp dist-release/SHA256SUMS dist-release/SHA256SUMS.linux
+
+      - name: Upload Linux SHA256SUMS line
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-sha256sums
+          path: dist-release/SHA256SUMS.linux
+          if-no-files-found: error
 
       - name: Record build manifest
         run: |
@@ -417,26 +491,23 @@ jobs:
           path: fragment-linux.txt
           if-no-files-found: error
 
-      - name: Upload Linux tarball
+      - name: Upload Linux release assets
         if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
-          PUBLISH: ${{ needs.resolve.outputs.publish }}
-          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
-          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          if [ "$PUBLISH" != "true" ] || [ "$DRY_RUN" != "false" ] || [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            echo "REFUSING_PUBLISH publish=${PUBLISH} dry_run=${DRY_RUN} event=${GITHUB_EVENT_NAME}"
-            exit 1
-          fi
-          gh release upload "$RELEASE_TAG" \
-            dist-release/RusticDL-linux-x64.tar.gz \
-            dist-release/SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: stable-assets-linux
+          path: dist-release/RusticDL-linux-x64.tar.gz
+          if-no-files-found: error
 
   manifest:
-    name: Write release manifest
-    needs: [resolve, release-windows, release-linux]
+    name: Write manifest & publish release
+    needs: [resolve, release-windows, release-macos, release-linux]
+    if: >-
+      always() &&
+      needs.resolve.result == 'success' &&
+      (needs.release-windows.result == 'success' ||
+       needs.release-linux.result == 'success' ||
+       needs.release-macos.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -445,12 +516,84 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download manifest fragments
+      - name: Download Windows manifest fragment
+        if: needs.release-windows.result == 'success'
         uses: actions/download-artifact@v4
         with:
-          pattern: release-manifest-fragment-*
-          merge-multiple: true
+          name: release-manifest-fragment-windows
           path: fragments
+
+      - name: Download Linux manifest fragment
+        if: needs.release-linux.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-manifest-fragment-linux
+          path: fragments
+
+      - name: Download macOS manifest fragment
+        if: needs.release-macos.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-manifest-fragment-macos
+          path: fragments
+
+      - name: Download Windows SHA256SUMS line
+        if: needs.release-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-sha256sums
+          path: sums
+
+      - name: Download Linux SHA256SUMS line
+        if: needs.release-linux.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-sha256sums
+          path: sums
+
+      - name: Download macOS SHA256SUMS line
+        if: needs.release-macos.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-sha256sums
+          path: sums
+
+      - name: Download Windows release assets
+        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request' && needs.release-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: stable-assets-windows
+          path: publish-assets
+
+      - name: Download Linux release assets
+        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request' && needs.release-linux.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: stable-assets-linux
+          path: publish-assets
+
+      - name: Download macOS release assets
+        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request' && needs.release-macos.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: stable-assets-macos
+          path: publish-assets
+
+      - name: Merge SHA256SUMS
+        env:
+          PUBLISH: ${{ needs.resolve.outputs.publish }}
+        run: |
+          set -euo pipefail
+          mkdir -p publish-assets
+          bash scripts/merge-sha256sums.sh \
+            publish-assets/SHA256SUMS \
+            sums/SHA256SUMS.linux \
+            sums/SHA256SUMS.windows \
+            sums/SHA256SUMS.macos
+          test -s publish-assets/SHA256SUMS
+          if [ "$PUBLISH" = "true" ] && [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            python3 scripts/stable-release.py verify-sums --dist publish-assets
+          fi
 
       - name: Write stable release manifest
         env:
@@ -461,10 +604,18 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
           NIGHTLY_TAG: ${{ needs.resolve.outputs.nightly_tag }}
           COMMIT: ${{ needs.resolve.outputs.sha }}
+          WIN_RESULT: ${{ needs.release-windows.result }}
+          LINUX_RESULT: ${{ needs.release-linux.result }}
+          MACOS_RESULT: ${{ needs.release-macos.result }}
         run: |
           set -euo pipefail
+          os_args=()
+          if [ "$WIN_RESULT" = "success" ]; then os_args+=(--os windows); fi
+          if [ "$LINUX_RESULT" = "success" ]; then os_args+=(--os linux); fi
+          if [ "$MACOS_RESULT" = "success" ]; then os_args+=(--os macos); fi
           python3 scripts/stable-release.py merge \
             --fragments fragments \
+            --sums publish-assets/SHA256SUMS \
             --out stable-release-manifest.txt \
             --dry-run "$DRY_RUN" \
             --publish "$PUBLISH" \
@@ -472,7 +623,8 @@ jobs:
             --version "$VERSION" \
             --release-tag "$RELEASE_TAG" \
             --nightly-tag "$NIGHTLY_TAG" \
-            --commit "$COMMIT"
+            --commit "$COMMIT" \
+            "${os_args[@]}"
 
       - name: Upload manifest
         uses: actions/upload-artifact@v4
@@ -480,3 +632,67 @@ jobs:
           name: stable-release-manifest
           path: stable-release-manifest.txt
           if-no-files-found: error
+
+      - name: Confirm stable tag
+        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          PUBLISH: ${{ needs.resolve.outputs.publish }}
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          COMMIT: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" != "true" ] || [ "$DRY_RUN" != "false" ] || [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            echo "REFUSING_PUBLISH publish=${PUBLISH} dry_run=${DRY_RUN} event=${GITHUB_EVENT_NAME}"
+            exit 1
+          fi
+          # Read-only. softprops/action-gh-release creates a missing tag via the
+          # Releases API at the resolved commit. This step never pushes a ref.
+          python3 scripts/stable-release.py confirm-tag \
+            --tag "$RELEASE_TAG" \
+            --commit "$COMMIT"
+
+      - name: Create GitHub Release
+        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GH_TOKEN || github.token }}
+          tag_name: ${{ needs.resolve.outputs.release_tag }}
+          target_commitish: ${{ needs.resolve.outputs.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          make_latest: true
+          prerelease: false
+          files: publish-assets/*
+          body: |
+            ## RusticDL ${{ needs.resolve.outputs.release_tag }}
+
+            Local-first HTTP(S) download manager for Windows, macOS, and Linux.
+
+            ### Downloads
+            | Asset | Contents |
+            | --- | --- |
+            | **RusticDL-windows-x64-setup.exe** | **Recommended** — NSIS installer (app + native host + browser host registration) |
+            | **RusticDL-windows-x64.zip** | Portable desktop app only |
+            | **RusticDL-full-windows-x64.zip** | Portable app + native host + scripts + extensions |
+            | **RusticDL-macos-arm64.tar.gz** | macOS (Apple Silicon) `RusticDL.app` + native host + updater + install-macos.sh |
+            | **RusticDL-linux-x64.tar.gz** | Linux app + native host + updater + install.sh |
+            | **SHA256SUMS** | GNU sha256sum listing (Linux tarball + Windows setup.exe + macOS tarball) |
+            | **extension-chromium.zip** | Chromium / Edge / Brave extension |
+            | **extension-firefox.zip** | Firefox extension |
+
+            ### Quick start
+            1. Download **RusticDL-windows-x64-setup.exe**
+            2. Run the installer (per-user, no admin required)
+            3. Launch RusticDL from the Start Menu
+
+            Browser handoff still requires loading the extension (see README). The installer registers the native messaging host automatically.
+
+            See the [README](https://github.com/JustNak/RusticDL#readme) for portable ZIP and build-from-source docs.
+
+            **macOS (Apple Silicon, macOS 12+):** extract `RusticDL-macos-arm64.tar.gz` and run `./install-macos.sh` (installs `~/Applications/RusticDL.app` and registers the browser native host).
+
+            **Linux:** extract `RusticDL-linux-x64.tar.gz` and run `./install-linux.sh` (per-user, no sudo). In-app updates replace that prefix. Snap/Flatpak browsers may not see the native messaging host.
+
+            **License:** MIT — commercial use allowed; keep attribution (copyright notice).

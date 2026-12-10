@@ -13,7 +13,9 @@ use crate::ui::ProgressSink;
 const SETUP_ASSET_NAME: &str = "RusticDL-windows-x64-setup.exe";
 #[cfg(target_os = "linux")]
 const SETUP_ASSET_NAME: &str = "RusticDL-linux-x64.tar.gz";
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+const SETUP_ASSET_NAME: &str = "RusticDL-macos-arm64.tar.gz";
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 const SETUP_ASSET_NAME: &str = "RusticDL-update.bin";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
@@ -28,7 +30,7 @@ pub(crate) enum Sha256Verify {
 }
 
 fn sha256_verify_mode() -> Sha256Verify {
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         Sha256Verify::Required
     } else {
         Sha256Verify::Optional
@@ -46,8 +48,7 @@ pub(crate) fn expected_sha256_for_verify(
     match mode {
         Sha256Verify::Required => value
             .ok_or_else(|| {
-                "Linux update is missing SHA-256. Refuse to install an unverified archive."
-                    .to_string()
+                "Update is missing SHA-256. Refuse to install an unverified archive.".to_string()
             })
             .map(Some),
         Sha256Verify::Optional => Ok(value),

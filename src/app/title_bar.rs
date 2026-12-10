@@ -125,7 +125,8 @@ fn linux_left_window_controls(window: &Window, cx: &App) -> impl IntoElement {
 impl DownloadApp {
     pub(crate) fn render_title_bar(
         &mut self,
-        #[cfg_attr(not(target_os = "linux"), allow(unused))] window: &Window,
+        #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused))]
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = cx.theme().clone();
@@ -239,7 +240,9 @@ impl DownloadApp {
         #[cfg(not(target_os = "macos"))]
         let bar = bar.pl(px(TITLE_BAR_LEFT_PAD));
         #[cfg(target_os = "macos")]
-        let bar = bar.pr(px(TITLE_BAR_LEFT_PAD));
+        let bar = bar
+            .pr(px(TITLE_BAR_LEFT_PAD))
+            .when(window.is_fullscreen(), |el| el.pl(px(TITLE_BAR_LEFT_PAD)));
         bar.child(content).into_any_element()
     }
 

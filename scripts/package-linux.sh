@@ -58,6 +58,9 @@ tar -czf "$dist/RusticDL-linux-x64.tar.gz" -C "$stage" \
   if [ -f SHA256SUMS.windows ]; then
     bash "$root/scripts/merge-sha256sums.sh" "$dist/SHA256SUMS" "$dist/SHA256SUMS.windows"
   fi
+  if [ -f SHA256SUMS.macos ]; then
+    bash "$root/scripts/merge-sha256sums.sh" "$dist/SHA256SUMS" "$dist/SHA256SUMS.macos"
+  fi
 )
 
 echo "Wrote $dist/RusticDL-linux-x64.tar.gz"

@@ -1,6 +1,6 @@
 //! Run the NSIS installer and relaunch the main app.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ pub fn installer_silent_args() -> &'static [&'static str] {
     &["/S"]
 }
 
-/// Apply a downloaded update package (NSIS on Windows, tarball on Linux).
+/// Apply a downloaded update package (NSIS on Windows, tarball on Linux/macOS).
 pub fn apply_update_package(
     path: &Path,
     app_exe: &Path,
@@ -29,11 +29,193 @@ pub fn apply_update_package(
     {
         extract_linux_tarball(path, app_exe, progress)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        extract_macos_tarball(path, app_exe, progress)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (path, app_exe, progress);
         Err("In-app updates are not supported on this platform.".into())
     }
+}
+
+/// If `app_exe` lives at `<Bundle>.app/Contents/MacOS/<bin>`, return `<Bundle>.app`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_app_bundle_root(app_exe: &Path) -> Option<PathBuf> {
+    let macos_dir = app_exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    let bundle_name = bundle_dir.file_name()?.to_str()?;
+    bundle_name
+        .ends_with(".app")
+        .then(|| bundle_dir.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn extract_macos_tarball(
+    archive: &Path,
+    app_exe: &Path,
+    progress: &dyn ProgressSink,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    progress.set_status("Installing update…".into());
+    progress.set_progress_unknown();
+
+    if !archive.is_file() {
+        return Err(format!("Update archive missing: {}", archive.display()));
+    }
+
+    let staging = std::env::temp_dir().join(format!(
+        "rusticdl-macos-stage-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| format!("Could not create staging directory: {e}"))?;
+
+    progress.set_status("Extracting update…".into());
+    let status = Command::new("tar")
+        .arg("-xzf")
+        .arg(archive)
+        .arg("-C")
+        .arg(&staging)
+        .status()
+        .map_err(|e| format!("Could not extract update (tar): {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!(
+            "tar exited with code {:?}. RusticDL was not modified.",
+            status.code()
+        ));
+    }
+
+    let staged_bundle = staging.join("RusticDL.app");
+    if let Some(target_bundle) = macos_app_bundle_root(app_exe) {
+        if !staged_bundle.is_dir() {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err("Update archive does not contain RusticDL.app.".into());
+        }
+        let parent = target_bundle
+            .parent()
+            .ok_or_else(|| "Could not resolve Applications directory.".to_string())?;
+        let backup = parent.join(format!(
+            ".{}.old-{}",
+            target_bundle
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("RusticDL.app"),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&backup);
+
+        let had_existing = target_bundle.exists();
+        if had_existing {
+            std::fs::rename(&target_bundle, &backup).map_err(|e| {
+                let _ = std::fs::remove_dir_all(&staging);
+                format!(
+                    "Could not move existing app bundle aside ({}): {e}",
+                    target_bundle.display()
+                )
+            })?;
+        }
+
+        let moved = match std::fs::rename(&staged_bundle, &target_bundle) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                // Cross-filesystem move (e.g. /var/folders -> /Applications): use ditto/cp.
+                Command::new("/usr/bin/ditto")
+                    .arg(&staged_bundle)
+                    .arg(&target_bundle)
+                    .status()
+                    .map_err(|e| format!("Could not copy updated bundle: {e}"))
+                    .and_then(|st| {
+                        if st.success() {
+                            Ok(())
+                        } else {
+                            Err(format!("ditto exited with code {:?}", st.code()))
+                        }
+                    })
+            }
+        };
+
+        if let Err(err) = moved {
+            let _ = std::fs::remove_dir_all(&target_bundle);
+            if had_existing {
+                let _ = std::fs::rename(&backup, &target_bundle);
+            }
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!(
+                "Could not install updated RusticDL.app: {err}. The previous version was restored."
+            ));
+        }
+
+        if had_existing {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+
+        let macos_dir = target_bundle.join("Contents/MacOS");
+        for name in ["rusticdl", "rusticdl-native-host", "rusticdl-updater"] {
+            let bin = macos_dir.join(name);
+            if let Ok(meta) = std::fs::metadata(&bin) {
+                let mut perms = meta.permissions();
+                perms.set_mode(perms.mode() | 0o755);
+                let _ = std::fs::set_permissions(&bin, perms);
+            }
+        }
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(&target_bundle)
+            .status();
+        return Ok(());
+    }
+
+    // Flat/portable macOS install (binaries directly in `prefix`).
+    let prefix = app_exe
+        .parent()
+        .ok_or_else(|| "Could not resolve install directory.".to_string())?;
+    if !prefix.is_dir() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!(
+            "Install directory is missing:\n{}",
+            prefix.display()
+        ));
+    }
+    let bin_source = if staged_bundle.join("Contents/MacOS").is_dir() {
+        staged_bundle.join("Contents/MacOS")
+    } else {
+        staging.clone()
+    };
+    for name in ["rusticdl", "rusticdl-native-host", "rusticdl-updater"] {
+        let src = bin_source.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = prefix.join(name);
+        std::fs::copy(&src, &dst).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&staging);
+            format!("Could not replace {}: {e}", dst.display())
+        })?;
+        if let Ok(meta) = std::fs::metadata(&dst) {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o755);
+            let _ = std::fs::set_permissions(&dst, perms);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -235,7 +417,20 @@ pub fn relaunch_app(app_exe: &Path) -> Result<(), String> {
         Ok(())
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bundle) = macos_app_bundle_root(app_exe) {
+            if Command::new("open").arg("-n").arg(&bundle).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        Command::new(app_exe)
+            .spawn()
+            .map_err(|e| format!("Could not start RusticDL: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Command::new(app_exe)
             .spawn()
@@ -327,6 +522,62 @@ mod tests {
         assert_eq!(
             std::fs::read(prefix.join("rusticdl")).expect("read rusticdl"),
             b"new-bin"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_macos_app_bundle_root() {
+        let exe = Path::new("/Applications/RusticDL.app/Contents/MacOS/rusticdl");
+        assert_eq!(
+            macos_app_bundle_root(exe),
+            Some(PathBuf::from("/Applications/RusticDL.app"))
+        );
+        assert_eq!(
+            macos_app_bundle_root(Path::new("/usr/local/bin/rusticdl")),
+            None
+        );
+        assert_eq!(
+            macos_app_bundle_root(Path::new("/Applications/RusticDL/Contents/MacOS/rusticdl")),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_update_package_replaces_macos_app_bundle() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusticdl-macos-extract-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let target_app = dir.join("Applications/RusticDL.app");
+        let target_macos = target_app.join("Contents/MacOS");
+        let src_stage = dir.join("src");
+        let src_macos = src_stage.join("RusticDL.app/Contents/MacOS");
+        std::fs::create_dir_all(&target_macos).expect("target bundle");
+        std::fs::create_dir_all(&src_macos).expect("src bundle");
+        std::fs::write(target_macos.join("rusticdl"), b"old-mac-bin").expect("old bin");
+        std::fs::write(src_macos.join("rusticdl"), b"new-mac-bin").expect("new bin");
+        let archive = dir.join("RusticDL-macos-arm64.tar.gz");
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src_stage)
+            .arg("RusticDL.app")
+            .status()
+            .expect("tar create");
+        assert!(status.success(), "tar create failed");
+
+        apply_update_package(&archive, &target_macos.join("rusticdl"), &NoopProgress)
+            .expect("extract macos bundle");
+        assert_eq!(
+            std::fs::read(target_macos.join("rusticdl")).expect("read updated bin"),
+            b"new-mac-bin"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

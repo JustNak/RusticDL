@@ -44,7 +44,7 @@ impl DownloadApp {
             return;
         }
 
-        if no_mods && key == "delete" {
+        if no_mods && is_delete_shortcut_key(key) {
             if self.queue_shortcuts_active() {
                 self.shortcut_confirm_remove(window, cx);
             }
@@ -52,7 +52,7 @@ impl DownloadApp {
             return;
         }
 
-        if modifiers.shift && modifiers.number_of_modifiers() == 1 && key == "delete" {
+        if modifiers.shift && modifiers.number_of_modifiers() == 1 && is_delete_shortcut_key(key) {
             if self.queue_shortcuts_active() {
                 self.shortcut_confirm_delete(window, cx);
             }
@@ -161,5 +161,26 @@ impl DownloadApp {
         }
         self.search_input
             .update(cx, |input, cx| input.focus(window, cx));
+    }
+}
+
+fn is_delete_shortcut_key(key: &str) -> bool {
+    is_delete_shortcut_key_for(key, cfg!(target_os = "macos"))
+}
+
+fn is_delete_shortcut_key_for(key: &str, macos: bool) -> bool {
+    key == "delete" || (macos && key == "backspace")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_delete_key_accepts_backspace_and_forward_delete() {
+        assert!(is_delete_shortcut_key_for("delete", true));
+        assert!(is_delete_shortcut_key_for("backspace", true));
+        assert!(is_delete_shortcut_key_for("delete", false));
+        assert!(!is_delete_shortcut_key_for("backspace", false));
     }
 }
