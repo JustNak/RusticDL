@@ -20,5 +20,5 @@ pub(crate) use queue::{
 pub(crate) use settings::{
     accent_hsl_slider_row, field_hint, field_label, preset_card, settings_bays,
     settings_control_row, settings_field_label, settings_input_with_reset, ExclusiveOpt,
-    SettingsBay, SettingsExclusiveRow, SettingsToggleRow, TypeFolderStrip,
+    SettingsBay, SettingsExclusiveRow, SettingsSegmentedRow, SettingsToggleRow, TypeFolderStrip,
 };

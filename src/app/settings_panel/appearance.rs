@@ -8,10 +8,11 @@ use gpui_component::{
 
 use super::super::widgets::{
     accent_hsl_slider_row, field_hint, preset_card, settings_bays, settings_field_label,
-    styled_progress, ExclusiveOpt, SettingsBay, SettingsExclusiveRow, SettingsToggleRow,
+    styled_progress, ExclusiveOpt, SettingsBay, SettingsExclusiveRow, SettingsSegmentedRow,
+    SettingsToggleRow,
 };
 use super::super::DownloadApp;
-use crate::appearance::{custom_accent_hsla, resolve_theme_mode};
+use crate::appearance::{custom_accent_hsla, preset_chrome};
 use crate::settings::{AppTheme, CornerRadiusScale, ProgressStyle, ThemePreset, UiDensity};
 
 impl DownloadApp {
@@ -34,17 +35,6 @@ impl DownloadApp {
         let accent_sat = self.settings.accent_saturation;
         let accent_light = self.settings.accent_lightness;
         let custom_color = custom_accent_hsla(accent_hue, accent_sat, accent_light);
-        let resolved_mode = resolve_theme_mode(theme_choice, None, cx);
-        let mode_hint = match theme_choice {
-            AppTheme::System => {
-                if resolved_mode.is_dark() {
-                    Some("Following system (currently dark).")
-                } else {
-                    Some("Following system (currently light).")
-                }
-            }
-            AppTheme::Light | AppTheme::Dark => None,
-        };
         let app = cx.entity();
         let form = self
             .settings_form
@@ -55,17 +45,20 @@ impl DownloadApp {
             .child(
                 SettingsBay::new("Theme & color")
                     .child(
-                        SettingsExclusiveRow::new(
+                        SettingsSegmentedRow::new(
                             "theme",
                             "Theme",
                             theme_choice,
                             [
                                 ExclusiveOpt::new(AppTheme::Light, "theme-light", "Light")
-                                    .icon(IconName::Sun),
+                                    .icon(IconName::Sun)
+                                    .tooltip("Always use the light theme"),
                                 ExclusiveOpt::new(AppTheme::Dark, "theme-dark", "Dark")
-                                    .icon(IconName::Moon),
+                                    .icon(IconName::Moon)
+                                    .tooltip("Always use the dark theme"),
                                 ExclusiveOpt::new(AppTheme::System, "theme-system", "System")
-                                    .icon(IconName::Settings),
+                                    .icon_path("icons/monitor.svg")
+                                    .tooltip("Follow the system light or dark setting"),
                             ],
                             {
                                 let app = app.clone();
@@ -75,8 +68,7 @@ impl DownloadApp {
                                     });
                                 }
                             },
-                        )
-                        .hint_dynamic(mode_hint),
+                        ),
                     )
                     .child(
                         v_flex()
@@ -191,6 +183,7 @@ impl DownloadApp {
                                         64.0,
                                         theme.progress_bar,
                                         progress_style,
+                                        preset_chrome(cx).map(|c| c.track),
                                     )))
                                     .child(
                                         div()
