@@ -363,6 +363,27 @@ mod tests {
     }
 
     #[test]
+    fn theme_preset_survives_save_and_load_and_missing_file_is_default() {
+        use crate::settings::{AppTheme, ThemePreset};
+        let paths = temp_paths("preset");
+        assert_eq!(
+            load_settings(&paths).active_preset(),
+            ThemePreset::Default,
+            "missing settings.json"
+        );
+        let s = Settings {
+            theme: AppTheme::Dark,
+            theme_preset: Some(ThemePreset::GraphiteAmber),
+            ..Settings::default()
+        };
+        save_settings(&paths, &s).unwrap();
+        let raw = fs::read_to_string(&paths.settings).unwrap();
+        assert!(raw.contains("\"themePreset\": \"graphite_amber\""), "{raw}");
+        assert_eq!(load_settings(&paths), s);
+        let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
     fn pending_whats_new_round_trip() {
         let paths = temp_paths("round");
         let pending = PendingWhatsNew {

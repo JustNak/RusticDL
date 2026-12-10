@@ -45,7 +45,7 @@ use gpui_component::{
 
 use crate::appearance::{
     apply_appearance, clear_film_grain_cache, film_grain_image_with_eviction, noise_enabled,
-    vignette_edge_alpha, vignette_enabled,
+    resolve_theme_mode, seed_mixer_from_accent, vignette_edge_alpha, vignette_enabled,
 };
 use crate::download::{EngineEvent, EngineHandle, FileTypeKind, Job};
 use crate::extension_settings::ExtensionIntegrationSettings;
@@ -53,7 +53,7 @@ use crate::ipc::IpcBridge;
 use crate::notifications::{BalloonContextMap, OsNotifyBuffer};
 use crate::persistence::{load_pending_whats_new, AppPaths, PendingWhatsNew};
 use crate::settings::{
-    AccentPreset, Settings, MAX_NOISE_INTENSITY, MAX_VIGNETTE_INTENSITY, MAX_WINDOW_TRANSPARENCY,
+    AppTheme, Settings, MAX_NOISE_INTENSITY, MAX_VIGNETTE_INTENSITY, MAX_WINDOW_TRANSPARENCY,
 };
 use crate::startup::launched_minimized;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -229,9 +229,7 @@ impl SettingsForm {
             cx.subscribe(&hue_slider, |this, _, event: &SliderEvent, cx| {
                 let SliderEvent::Change(v) = event;
                 this.settings.accent_hue = v.start().rem_euclid(360.0);
-                if this.settings.accent_preset == AccentPreset::Custom {
-                    apply_appearance(&this.settings, None, cx);
-                }
+                this.mix_custom_accent(cx);
                 cx.notify();
             }),
         );
@@ -239,9 +237,7 @@ impl SettingsForm {
             cx.subscribe(&sat_slider, |this, _, event: &SliderEvent, cx| {
                 let SliderEvent::Change(v) = event;
                 this.settings.accent_saturation = v.start().clamp(0.0, 100.0);
-                if this.settings.accent_preset == AccentPreset::Custom {
-                    apply_appearance(&this.settings, None, cx);
-                }
+                this.mix_custom_accent(cx);
                 cx.notify();
             }),
         );
@@ -249,9 +245,7 @@ impl SettingsForm {
             cx.subscribe(&light_slider, |this, _, event: &SliderEvent, cx| {
                 let SliderEvent::Change(v) = event;
                 this.settings.accent_lightness = v.start().clamp(0.0, 100.0);
-                if this.settings.accent_preset == AccentPreset::Custom {
-                    apply_appearance(&this.settings, None, cx);
-                }
+                this.mix_custom_accent(cx);
                 cx.notify();
             }),
         );
@@ -384,6 +378,16 @@ impl DownloadApp {
         .detach();
 
         apply_appearance(&settings, Some(window), cx);
+        // Theme → System: repaint when the OS switches light/dark.
+        cx.observe_window_appearance(window, |this, window, cx| {
+            if this.settings.theme == AppTheme::System {
+                // A migrated named accent differs per mode: keep the mixer on it.
+                this.reseed_mixer(window, cx);
+                apply_appearance(&this.settings, Some(window), cx);
+                cx.notify();
+            }
+        })
+        .detach();
 
         // Escape must run *before* widget keybindings (Input binds Escape).
         // Root `capture_key_down` only runs after actions, so Esc was swallowed
@@ -694,6 +698,9 @@ impl DownloadApp {
         self.filter = filter;
         if filter == FilterKind::Settings {
             self.sync_extension_settings_from_bridge(true);
+            // Show a migrated named accent's real color in the Customize mixer.
+            let dark = resolve_theme_mode(self.settings.theme, Some(window), cx).is_dark();
+            seed_mixer_from_accent(&mut self.settings, dark);
             // Always construct fresh from current settings (replaces any old form).
             self.settings_form = Some(SettingsForm::new(&self.settings, window, cx));
             self.draft_multi_connection_enabled = self.settings.multi_connection_enabled;

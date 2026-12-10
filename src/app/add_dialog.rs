@@ -17,6 +17,7 @@ use gpui_component::{
 use super::dialog_layout::dialog_margin_top_in;
 use super::widgets::{browse_directory, field_hint, field_label, shorten_path_display};
 use super::DownloadApp;
+use crate::appearance::{accent_fill, preset_chrome};
 use crate::download::{
     derive_filename_from_url, sanitize_filename, EngineCommand, FilenameConflictPolicy,
 };
@@ -178,6 +179,7 @@ impl DownloadApp {
                 let settings_preview = settings.clone();
                 let theme = cx.theme().clone();
                 let muted = theme.muted_foreground;
+                let toggle_on = accent_fill(&theme, preset_chrome(cx));
                 let is_advanced = advanced_open.get();
                 let is_multi = multi_urls.get();
                 let typed_dir = PathBuf::from(dir_input.read(cx).value().to_string());
@@ -300,7 +302,7 @@ impl DownloadApp {
                                                             .rounded(px(16.))
                                                             .p(px(2.))
                                                             .bg(if is_multi {
-                                                                theme.primary
+                                                                toggle_on
                                                             } else {
                                                                 theme.secondary
                                                             })

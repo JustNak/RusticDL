@@ -5,12 +5,15 @@ use gpui_component::WindowExt;
 
 use super::confirm_dialogs;
 use super::DownloadApp;
-use crate::appearance::{apply_appearance, apply_window_opacity};
+use crate::appearance::{
+    apply_appearance, apply_window_opacity, resolve_theme_mode, seed_mixer_from_accent,
+};
 use crate::download::{EngineCommand, EngineRuntimeConfig, FileTypeKind};
 use crate::extension_settings::{DownloadHandoffMode, ExtensionIntegrationSettings};
 use crate::persistence::save_settings;
 use crate::settings::{
-    AccentPreset, AppTheme, CornerRadiusScale, OsNotifyMode, ProgressStyle, Settings, UiDensity,
+    AccentPreset, AppTheme, CornerRadiusScale, OsNotifyMode, ProgressStyle, Settings, ThemePreset,
+    UiDensity,
 };
 use crate::startup::apply_launch_at_startup;
 
@@ -477,19 +480,59 @@ impl DownloadApp {
         cx: &mut Context<Self>,
     ) {
         self.settings.theme = theme;
+        self.reseed_mixer(window, cx);
         apply_appearance(&self.settings, Some(window), cx);
         cx.notify();
     }
 
-    pub(crate) fn set_accent_preset(
+    /// Keep the Customize mixer on the accent that is painted. Only a
+    /// migrated named accent needs it (see `seed_mixer_from_accent`); it
+    /// follows the light/dark variant because named accents differ per mode.
+    pub(crate) fn reseed_mixer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dark = resolve_theme_mode(self.settings.theme, Some(window), cx).is_dark();
+        if !seed_mixer_from_accent(&mut self.settings, dark) {
+            return;
+        }
+        if let Some(form) = self.settings_form.as_ref() {
+            let (hue, sat, light) = (
+                self.settings.accent_hue,
+                self.settings.accent_saturation,
+                self.settings.accent_lightness,
+            );
+            form.hue_slider
+                .update(cx, |s, cx| s.set_value(hue, window, cx));
+            form.sat_slider
+                .update(cx, |s, cx| s.set_value(sat, window, cx));
+            form.light_slider
+                .update(cx, |s, cx| s.set_value(light, window, cx));
+        }
+    }
+
+    /// Pick a preset card. Customize keeps a saved custom or legacy named
+    /// accent; with none saved it starts the HSL mixer from its stored values.
+    pub(crate) fn set_theme_preset(
         &mut self,
-        preset: AccentPreset,
+        preset: ThemePreset,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings.accent_preset = preset;
+        self.settings.theme_preset = Some(preset);
+        if preset == ThemePreset::Custom && self.settings.accent_preset == AccentPreset::Default {
+            self.settings.accent_preset = AccentPreset::Custom;
+        }
+        self.reseed_mixer(window, cx);
         apply_appearance(&self.settings, Some(window), cx);
         cx.notify();
+    }
+
+    /// An HSL mixer slider moved. Only Customize uses the mixer; the first
+    /// move turns a legacy named accent into a custom one.
+    pub(crate) fn mix_custom_accent(&mut self, cx: &mut Context<Self>) {
+        if self.settings.active_preset() != ThemePreset::Custom {
+            return;
+        }
+        self.settings.accent_preset = AccentPreset::Custom;
+        apply_appearance(&self.settings, None, cx);
     }
 
     pub(crate) fn reset_appearance_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -18,6 +18,7 @@ use super::filter::FilterKind;
 #[cfg(target_os = "linux")]
 use super::layout::sidebar_on_right;
 use super::DownloadApp;
+use crate::appearance::preset_chrome;
 use crate::download::{EngineCommand, JobState};
 #[cfg(target_os = "linux")]
 use crate::hyprland;
@@ -150,11 +151,14 @@ impl DownloadApp {
             .when(show_queue_chrome, |el| {
                 el.child(
                     div().flex_1().min_w(px(180.)).child(
-                        Input::new(&self.search_input).w_full().prefix(
-                            Icon::new(IconName::Search)
-                                .with_size(px(14.))
-                                .text_color(theme.muted_foreground),
-                        ),
+                        Input::new(&self.search_input)
+                            .w_full()
+                            .when_some(preset_chrome(cx), |input, c| input.bg(c.surface))
+                            .prefix(
+                                Icon::new(IconName::Search)
+                                    .with_size(px(14.))
+                                    .text_color(theme.muted_foreground),
+                            ),
                     ),
                 )
             });
