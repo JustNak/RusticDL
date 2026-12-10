@@ -6,12 +6,17 @@
 (function () {
   const CACHE_KEY = 'rusticdl-appearance';
   const DEFAULT_ACCENT_COLOR = '#3b82f6';
-  const DEFAULT_APPEARANCE = { theme: 'light', accentColor: DEFAULT_ACCENT_COLOR };
+  // Never connected: light theme and no desktop accent (popup keeps Default preset tokens).
+  const DEFAULT_APPEARANCE = { theme: 'light' };
   const root = document.documentElement;
 
-  function normalizeAccentColor(rawColor) {
+  function desktopAccentColor(rawColor) {
     const color = typeof rawColor === 'string' ? rawColor.trim() : '';
-    return /^#[0-9a-f]{6}$/i.test(color) ? color.toLowerCase() : DEFAULT_ACCENT_COLOR;
+    return /^#[0-9a-f]{6}$/i.test(color) ? color.toLowerCase() : undefined;
+  }
+
+  function normalizeAccentColor(rawColor) {
+    return desktopAccentColor(rawColor) || DEFAULT_ACCENT_COLOR;
   }
 
   function normalizeTheme(theme) {
@@ -23,7 +28,7 @@
   function normalizeAppearance(settings) {
     return {
       theme: normalizeTheme(settings && settings.theme),
-      accentColor: normalizeAccentColor(settings && settings.accentColor),
+      accentColor: desktopAccentColor(settings && settings.accentColor),
     };
   }
 
@@ -73,4 +78,18 @@
     '--color-selected',
     `color-mix(in oklch, ${accent} 24%, var(--color-background))`,
   );
+
+  // Popup accent tokens (POPUP-SPEC.md §3): desktop accent or Default preset values.
+  const popupAccent = desktopAccentColor(settings.accentColor);
+  if (popupAccent) {
+    root.style.setProperty('--popup-accent', popupAccent);
+    root.style.setProperty('--popup-accent-text', popupAccent);
+    root.style.setProperty('--popup-focus-ring', popupAccent);
+    root.style.setProperty('--popup-accent-contrast', readableForegroundForHex(popupAccent));
+  } else {
+    root.style.removeProperty('--popup-accent');
+    root.style.removeProperty('--popup-accent-text');
+    root.style.removeProperty('--popup-focus-ring');
+    root.style.removeProperty('--popup-accent-contrast');
+  }
 })();

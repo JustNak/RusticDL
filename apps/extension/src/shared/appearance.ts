@@ -6,23 +6,40 @@ export const APPEARANCE_CACHE_KEY = 'rusticdl-appearance';
 /** browser.storage.local key — cached desktop appearance for the extension. */
 export const APPEARANCE_STORAGE_KEY = 'appearance-settings';
 
+/**
+ * Popup tokens the desktop accent feeds (POPUP-SPEC.md §3). With no valid
+ * desktop accent they are removed, so the Default preset values in theme.css apply.
+ */
+export const POPUP_ACCENT_TOKENS = [
+  '--popup-accent',
+  '--popup-accent-text',
+  '--popup-focus-ring',
+  '--popup-accent-contrast',
+] as const;
+
+/** Never connected: light theme and no desktop accent. */
 export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   theme: 'light',
-  accentColor: DEFAULT_ACCENT_COLOR,
 };
 
+/** A valid desktop accent as lowercase `#rrggbb`, or `undefined` when none or invalid. */
+export function desktopAccentColor(rawColor: unknown): string | undefined {
+  const color = typeof rawColor === 'string' ? rawColor.trim() : '';
+  return /^#[0-9a-f]{6}$/i.test(color) ? color.toLowerCase() : undefined;
+}
+
+/** Desktop accent, or the options page fallback `DEFAULT_ACCENT_COLOR`. */
 export function normalizeAccentColor(rawColor: string | undefined): string {
-  const color = rawColor?.trim() ?? '';
-  return /^#[0-9a-f]{6}$/i.test(color) ? color.toLowerCase() : DEFAULT_ACCENT_COLOR;
+  return desktopAccentColor(rawColor) ?? DEFAULT_ACCENT_COLOR;
 }
 
 export function normalizeAppearanceSettings(
   settings?: Partial<AppearanceSettings> | null,
 ): AppearanceSettings {
-  return {
-    theme: normalizeTheme(settings?.theme),
-    accentColor: normalizeAccentColor(settings?.accentColor),
-  };
+  const accentColor = desktopAccentColor(settings?.accentColor);
+  return accentColor
+    ? { theme: normalizeTheme(settings?.theme), accentColor }
+    : { theme: normalizeTheme(settings?.theme) };
 }
 
 export function readableForegroundForHex(hex: string): string {
@@ -89,6 +106,20 @@ export function applyExtensionAppearance(settings: Partial<AppearanceSettings> |
     '--color-selected',
     `color-mix(in oklch, ${accent} 24%, var(--color-background))`,
   );
+  applyPopupAccent(root, normalized.accentColor);
 
   cacheAppearanceLocally(normalized);
+}
+
+/** Feed the desktop accent into the four popup accent tokens, or clear them. */
+export function applyPopupAccent(root: HTMLElement, accentColor: string | undefined): void {
+  const accent = desktopAccentColor(accentColor);
+  if (!accent) {
+    for (const token of POPUP_ACCENT_TOKENS) root.style.removeProperty(token);
+    return;
+  }
+  root.style.setProperty('--popup-accent', accent);
+  root.style.setProperty('--popup-accent-text', accent);
+  root.style.setProperty('--popup-focus-ring', accent);
+  root.style.setProperty('--popup-accent-contrast', readableForegroundForHex(accent));
 }

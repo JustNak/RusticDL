@@ -1,0 +1,276 @@
+/**
+ * Popup direction 2 (design/polish-2026-12-10/POPUP-SPEC.md) regressions.
+ * Run: node ./scripts/test-popup.mjs
+ */
+import * as esbuild from 'esbuild';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const tmp = mkdtempSync(join(tmpdir(), 'rusticdl-popup-'));
+const require = createRequire(import.meta.url);
+const read = (rel) => readFileSync(join(root, rel), 'utf8');
+
+async function load(entry) {
+  const outfile = join(tmp, `${entry.replace(/[\\/]/g, '_')}.cjs`);
+  await esbuild.build({
+    entryPoints: [join(root, entry)],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile,
+    logLevel: 'silent',
+  });
+  return require(outfile);
+}
+
+let passed = 0;
+function test(name, fn) {
+  fn();
+  passed += 1;
+  console.log(`ok - ${name}`);
+}
+
+try {
+  const view = await load('src/popup/view.ts');
+  const appearance = await load('src/shared/appearance.ts');
+  const css = read('src/shared/theme.css');
+  const html = read('src/popup/index.html');
+
+  const CONNECTIONS = ['connected', 'checking', 'host_missing', 'app_missing', 'app_unreachable', 'error'];
+  const WORD = {
+    connected: 'Connected',
+    checking: '',
+    host_missing: 'Offline',
+    app_missing: 'Offline',
+    app_unreachable: 'Unreachable',
+    error: 'Error',
+  };
+  const DOT = {
+    connected: 'success',
+    checking: 'muted',
+    host_missing: 'danger',
+    app_missing: 'danger',
+    app_unreachable: 'danger',
+    error: 'danger',
+  };
+  const OPEN = new Set(['host_missing', 'app_missing', 'app_unreachable']);
+
+  test('§5a header word and dot per connection, lastError forces Error + danger', () => {
+    for (const c of CONNECTIONS) {
+      assert.equal(view.headerWord(c, false), WORD[c], c);
+      assert.equal(view.headerDot(c, false), DOT[c], c);
+      assert.equal(view.headerWord(c, true), 'Error', c);
+      assert.equal(view.headerDot(c, true), 'danger', c);
+    }
+  });
+
+  test('§5a Open RusticDL follows connection only', () => {
+    for (const c of CONNECTIONS) assert.equal(view.showsOpenApp(c), OPEN.has(c), c);
+  });
+
+  test('§5b #status-line parts', () => {
+    const q = (active, total) => ({ total, active, attention: 0, queued: 0, downloading: active, completed: 0, failed: 0 });
+    assert.deepEqual(view.statusLineParts({ connection: 'connected', queueSummary: q(0, 7) }), { total: '7 total' });
+    assert.deepEqual(view.statusLineParts({ connection: 'connected', queueSummary: q(2, 7) }), {
+      active: '2 active',
+      total: ' / 7 total',
+    });
+    assert.deepEqual(view.statusLineParts({ connection: 'app_unreachable' }), {});
+    assert.deepEqual(view.statusLineParts({ connection: 'error', queueSummary: q(2, 7) }), { error: 'Connection error' });
+    for (const c of CONNECTIONS) {
+      const parts = view.statusLineParts({
+        connection: c,
+        queueSummary: q(2, 7),
+        lastError: { code: 'internal_error', message: 'Native host exited' },
+      });
+      assert.deepEqual(parts, { error: 'Native host exited' }, c);
+    }
+  });
+
+  test('§3 no desktop accent clears the four popup accent tokens (Default preset values apply)', () => {
+    assert.deepEqual(appearance.DEFAULT_APPEARANCE_SETTINGS, { theme: 'light' });
+    assert.deepEqual(appearance.normalizeAppearanceSettings({ theme: 'dark' }), { theme: 'dark' });
+    assert.deepEqual(appearance.normalizeAppearanceSettings({ theme: 'dark', accentColor: 'blue' }), { theme: 'dark' });
+    assert.deepEqual(appearance.normalizeAppearanceSettings({ theme: 'light', accentColor: ' #8A5A00 ' }), {
+      theme: 'light',
+      accentColor: '#8a5a00',
+    });
+    // Options page keeps its own fallback.
+    assert.equal(appearance.normalizeAccentColor(undefined), '#3b82f6');
+
+    const calls = [];
+    const fakeRoot = {
+      style: {
+        setProperty: (k, v) => calls.push(['set', k, v]),
+        removeProperty: (k) => calls.push(['remove', k]),
+      },
+    };
+    appearance.applyPopupAccent(fakeRoot, undefined);
+    assert.deepEqual(calls, [
+      ['remove', '--popup-accent'],
+      ['remove', '--popup-accent-text'],
+      ['remove', '--popup-focus-ring'],
+      ['remove', '--popup-accent-contrast'],
+    ]);
+    calls.length = 0;
+    appearance.applyPopupAccent(fakeRoot, '#e5a63b');
+    assert.deepEqual(calls, [
+      ['set', '--popup-accent', '#e5a63b'],
+      ['set', '--popup-accent-text', '#e5a63b'],
+      ['set', '--popup-focus-ring', '#e5a63b'],
+      ['set', '--popup-accent-contrast', '#0a0f14'],
+    ]);
+    calls.length = 0;
+    appearance.applyPopupAccent(fakeRoot, '#8a5a00');
+    assert.deepEqual(calls.at(-1), ['set', '--popup-accent-contrast', '#ffffff']);
+  });
+
+  // Token blocks: light in `:root` and `:root.light`, dark in `:root.dark` and
+  // the prefers-color-scheme block.
+  const LIGHT = {
+    '--popup-surface': '#FFFFFF',
+    '--popup-surface-raised': '#FAFAFA',
+    '--popup-text': '#171717',
+    '--popup-icon': '#525252',
+    '--popup-border': '#E5E5E5',
+    '--popup-accent': '#171717',
+    '--popup-accent-text': '#171717',
+    '--popup-accent-contrast': '#FAFAFA',
+    '--popup-success': '#15803D',
+    '--popup-danger': '#B91C1C',
+    '--popup-hover': '#EAEAEA',
+    '--popup-pressed': 'var(--popup-hover)',
+    '--popup-switch-off': '#7F7F7F',
+    '--popup-switch-thumb-off': '#FFFFFF',
+    '--popup-tooltip-bg': '#171717',
+    '--popup-tooltip-text': '#FFFFFF',
+    '--popup-focus-ring': 'var(--popup-accent-text)',
+    '--popup-disabled-opacity': '0.45',
+  };
+  const DARK = {
+    '--popup-surface': '#0A0A0A',
+    '--popup-surface-raised': '#161616',
+    '--popup-text': '#F5F5F5',
+    '--popup-icon': '#A3A3A3',
+    '--popup-border': '#262626',
+    '--popup-accent': '#E5E5E5',
+    '--popup-accent-text': '#E5E5E5',
+    '--popup-accent-contrast': '#0A0A0A',
+    '--popup-success': '#4ADE80',
+    '--popup-danger': '#F87171',
+    '--popup-hover': '#262626',
+    '--popup-pressed': 'var(--popup-hover)',
+    '--popup-switch-off': '#8B8B8B',
+    '--popup-switch-thumb-off': '#F5F5F5',
+    '--popup-tooltip-bg': '#F5F5F5',
+    '--popup-tooltip-text': '#0A0A0A',
+    '--popup-focus-ring': 'var(--popup-accent-text)',
+    '--popup-disabled-opacity': '0.45',
+  };
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, (m) => ' '.repeat(m.length));
+  function block(selector) {
+    const start = stripped.indexOf(`${selector} {`);
+    assert.notEqual(start, -1, selector);
+    let depth = 0;
+    for (let i = stripped.indexOf('{', start); i < stripped.length; i += 1) {
+      if (stripped[i] === '{') depth += 1;
+      if (stripped[i] === '}' && --depth === 0) return { start, end: i + 1, body: stripped.slice(start, i + 1) };
+    }
+    throw new Error(`unclosed ${selector}`);
+  }
+  const BLOCKS = [
+    [':root', LIGHT],
+    [':root.light', LIGHT],
+    [':root.dark', DARK],
+    [':root:not(.light):not(.dark)', DARK],
+  ];
+
+  test('§3 every --popup-* token has the exact Default preset value in each token block', () => {
+    for (const [selector, want] of BLOCKS) {
+      const { body } = block(selector);
+      const got = Object.fromEntries(
+        [...body.matchAll(/(--popup-[a-z-]+):\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]),
+      );
+      assert.deepEqual(got, want, selector);
+    }
+    assert.ok(stripped.includes('@media (prefers-color-scheme: dark)'));
+  });
+
+  test('§10.4 hex only inside token blocks (theme.css and popup HTML)', () => {
+    const ranges = BLOCKS.map(([s]) => block(s));
+    const outside = [...stripped.matchAll(/#[0-9a-fA-F]{3,8}\b/g)].filter(
+      (m) => !ranges.some((r) => m.index > r.start && m.index < r.end),
+    );
+    assert.deepEqual(outside.map((m) => m[0]), []);
+    assert.deepEqual(html.match(/#[0-9a-fA-F]{3,8}\b/g), null);
+  });
+
+  test('§9 popup CSS uses tokens only, no preset names, no outline removal, no @font-face', () => {
+    const popupCss = stripped.slice(stripped.indexOf('.popup-page {'), stripped.indexOf('@media (prefers-reduced-motion'));
+    assert.ok(popupCss.includes('.pop .li'));
+    assert.doesNotMatch(popupCss, /--color-/);
+    assert.doesNotMatch(popupCss, /graphite|amber|harbor|paper|linen|moss|copper/i);
+    assert.doesNotMatch(popupCss, /outline:\s*(none|0)\b/);
+    assert.doesNotMatch(stripped, /@font-face/);
+    assert.match(popupCss, /\.pop \.li:focus-visible,\s*\.pop \.switch input:focus-visible \{\s*outline: 2px solid var\(--popup-focus-ring\);\s*outline-offset: 2px;/);
+    const motion = stripped.slice(stripped.indexOf('@media (prefers-reduced-motion'));
+    for (const sel of ['.pop .li', '.pop .switch .trk', '.pop .switch .thm']) assert.ok(motion.includes(sel), sel);
+  });
+
+  test('§7/§8/§10.14 copy, tooltips, ids and Lucide path data', () => {
+    for (const id of [
+      'connection-status',
+      'connection-status-label',
+      'silent-download-toggle',
+      'extension-enabled-toggle',
+      'open-app-button',
+      'sync-button',
+      'status-line',
+      'advanced-button',
+    ]) {
+      assert.match(html, new RegExp(`id="${id}"`), id);
+    }
+    assert.match(html, /id="status-line" class="r" role="status" aria-live="polite"/);
+    assert.match(html, /title="Auto-send without a prompt"/);
+    assert.match(html, /title="Intercept browser downloads"/);
+    assert.doesNotMatch(html, /class="hint"|Browser handoff/);
+    const text = html
+      .replace(/<script[\s\S]*?<\/script>|<title>[\s\S]*?<\/title>|<svg[\s\S]*?<\/svg>/g, '')
+      .replace(/<[^>]+>/g, '\n')
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    assert.deepEqual(text, [
+      'RusticDL',
+      'Checking connection',
+      'Silent download',
+      'Capture downloads',
+      'Open RusticDL',
+      'Sync status',
+      'Options',
+    ]);
+    const pathData = (svg) => [...svg.matchAll(/<path d="([^"]+)"/g)].map((m) => m[1]);
+    for (const name of ['zap', 'arrow-down-to-line']) {
+      const want = pathData(read(`src/icons/${name}.svg`));
+      assert.ok(want.length > 0, name);
+      assert.ok(html.includes(want.map((d) => `<path d="${d}"/>`).join('')), name);
+    }
+  });
+
+  test('§10.14 Lucide ISC notice exists and the build ships it', () => {
+    const notice = read('THIRD_PARTY_NOTICES.md');
+    assert.match(notice, /ISC License/);
+    assert.match(notice, /Copyright \(c\) \d{4} Lucide Icons and Contributors/);
+    assert.match(notice, /Permission to use, copy, modify, and\/or distribute this software/);
+    assert.match(read('scripts/build.mjs'), /THIRD_PARTY_NOTICES\.md/);
+  });
+
+  console.log(`popup: ${passed} passed`);
+} finally {
+  rmSync(tmp, { recursive: true, force: true });
+}

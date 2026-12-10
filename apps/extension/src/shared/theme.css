@@ -36,11 +36,49 @@
   --radius-md: 6px;
   --radius-lg: 8px;
   --font-size: 14px;
+  /* Extension popup tokens: Default preset v2 (light). Hex lives only in token blocks. */
+  --popup-surface: #FFFFFF;
+  --popup-surface-raised: #FAFAFA;
+  --popup-text: #171717;
+  --popup-icon: #525252;
+  --popup-border: #E5E5E5;
+  --popup-accent: #171717;
+  --popup-accent-text: #171717;
+  --popup-accent-contrast: #FAFAFA;
+  --popup-success: #15803D;
+  --popup-danger: #B91C1C;
+  --popup-hover: #EAEAEA;
+  --popup-pressed: var(--popup-hover);
+  --popup-switch-off: #7F7F7F;
+  --popup-switch-thumb-off: #FFFFFF;
+  --popup-tooltip-bg: #171717;
+  --popup-tooltip-text: #FFFFFF;
+  --popup-focus-ring: var(--popup-accent-text);
+  --popup-disabled-opacity: 0.45;
   font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
 }
 
 :root.light {
   color-scheme: light;
+  /* Extension popup tokens: Default preset v2 (light). */
+  --popup-surface: #FFFFFF;
+  --popup-surface-raised: #FAFAFA;
+  --popup-text: #171717;
+  --popup-icon: #525252;
+  --popup-border: #E5E5E5;
+  --popup-accent: #171717;
+  --popup-accent-text: #171717;
+  --popup-accent-contrast: #FAFAFA;
+  --popup-success: #15803D;
+  --popup-danger: #B91C1C;
+  --popup-hover: #EAEAEA;
+  --popup-pressed: var(--popup-hover);
+  --popup-switch-off: #7F7F7F;
+  --popup-switch-thumb-off: #FFFFFF;
+  --popup-tooltip-bg: #171717;
+  --popup-tooltip-text: #FFFFFF;
+  --popup-focus-ring: var(--popup-accent-text);
+  --popup-disabled-opacity: 0.45;
 }
 
 :root.dark {
@@ -64,6 +102,25 @@
   --color-warning: hsl(38 92% 55%);
   --color-title-bar: hsl(240 8% 5.5%);
   --color-title-bar-border: hsl(240 3.7% 18%);
+  /* Extension popup tokens: Default preset v2 (dark). */
+  --popup-surface: #0A0A0A;
+  --popup-surface-raised: #161616;
+  --popup-text: #F5F5F5;
+  --popup-icon: #A3A3A3;
+  --popup-border: #262626;
+  --popup-accent: #E5E5E5;
+  --popup-accent-text: #E5E5E5;
+  --popup-accent-contrast: #0A0A0A;
+  --popup-success: #4ADE80;
+  --popup-danger: #F87171;
+  --popup-hover: #262626;
+  --popup-pressed: var(--popup-hover);
+  --popup-switch-off: #8B8B8B;
+  --popup-switch-thumb-off: #F5F5F5;
+  --popup-tooltip-bg: #F5F5F5;
+  --popup-tooltip-text: #0A0A0A;
+  --popup-focus-ring: var(--popup-accent-text);
+  --popup-disabled-opacity: 0.45;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -88,6 +145,25 @@
     --color-warning: hsl(38 92% 55%);
     --color-title-bar: hsl(240 8% 5.5%);
     --color-title-bar-border: hsl(240 3.7% 18%);
+    /* Extension popup tokens: Default preset v2 (dark). */
+    --popup-surface: #0A0A0A;
+    --popup-surface-raised: #161616;
+    --popup-text: #F5F5F5;
+    --popup-icon: #A3A3A3;
+    --popup-border: #262626;
+    --popup-accent: #E5E5E5;
+    --popup-accent-text: #E5E5E5;
+    --popup-accent-contrast: #0A0A0A;
+    --popup-success: #4ADE80;
+    --popup-danger: #F87171;
+    --popup-hover: #262626;
+    --popup-pressed: var(--popup-hover);
+    --popup-switch-off: #8B8B8B;
+    --popup-switch-thumb-off: #F5F5F5;
+    --popup-tooltip-bg: #F5F5F5;
+    --popup-tooltip-text: #0A0A0A;
+    --popup-focus-ring: var(--popup-accent-text);
+    --popup-disabled-opacity: 0.45;
   }
 }
 
@@ -128,72 +204,20 @@ p {
   margin: 0;
 }
 
-.popup-page {
-  width: 340px;
-  overflow: hidden;
-}
-
-.popup-shell {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 10px 12px 12px;
-  background: var(--color-background);
-}
-
-.popup-header,
 .status-actions,
 .options-topbar,
 .header-actions,
-.brand-lockup,
 .actions,
 .input-action {
   display: flex;
   align-items: center;
 }
 
-.popup-header {
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 32px;
-}
-
-.brand-lockup {
-  min-width: 0;
-  gap: 8px;
-}
-
-.brand-icon {
-  width: 26px;
-  height: 26px;
-  flex: 0 0 auto;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
-}
-
-.brand-text {
-  min-width: 0;
-}
-
-.brand-text h1,
 .title-block h1 {
   color: var(--color-foreground);
   font-weight: 600;
 }
 
-.brand-text h1 {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  overflow: hidden;
-  font-size: 13px;
-  line-height: 18px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.brand-text p,
 .subtitle,
 .save-state,
 .panel-note,
@@ -203,7 +227,6 @@ p {
   color: var(--color-muted-foreground);
 }
 
-.brand-text p,
 .save-state,
 .panel-note,
 .eyebrow {
@@ -291,11 +314,6 @@ p {
 
 .actions {
   gap: 8px;
-}
-
-.popup-page .actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
 }
 
 .version-compat-panel {
@@ -407,48 +425,6 @@ button:active {
   border-color: color-mix(in srgb, var(--color-destructive) 42%, var(--color-border));
   background: var(--color-destructive-soft);
   color: var(--color-destructive);
-}
-
-.popup-icon-actions {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-  flex: 0 0 auto;
-}
-
-.icon-action {
-  width: 28px;
-  min-height: 28px;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--color-muted-foreground);
-  padding: 0;
-}
-
-.icon-action:hover {
-  color: var(--color-foreground);
-  background: var(--color-muted);
-}
-
-.icon-action:active {
-  background: var(--color-row-hover);
-}
-
-.icon-action:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
-.icon-action svg {
-  width: 16px;
-  height: 16px;
-  fill: none;
-  stroke: currentColor;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-width: 2;
 }
 
 .connection-dot {
@@ -941,12 +917,241 @@ input[type="search"]:focus {
   background: var(--color-row-hover);
 }
 
+/*
+ * Extension popup, direction 2 "Menu list" (POPUP-SPEC.md).
+ * Components use var(--popup-*) only; token values live in the :root blocks.
+ */
+.popup-page {
+  width: 320px;
+  overflow: hidden;
+  background: var(--popup-surface);
+}
+
+.pop {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 320px;
+  padding: 12px 10px 8px;
+  border: 1px solid var(--popup-border);
+  border-radius: 12px;
+  background: var(--popup-surface);
+  color: var(--popup-text);
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 13px;
+  letter-spacing: 0;
+  -webkit-font-smoothing: antialiased;
+}
+
+.pop .hd {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 28px;
+  padding: 0 6px 4px;
+}
+
+.pop .logo {
+  display: inline-block;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  background: var(--popup-text);
+  -webkit-mask: url("icons/brand-mask.png") center / contain no-repeat;
+  mask: url("icons/brand-mask.png") center / contain no-repeat;
+}
+
+.pop .wm {
+  color: var(--popup-text);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: normal;
+}
+
+.pop .st {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: auto;
+  color: var(--popup-text);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.pop .st-word[hidden] {
+  display: none;
+}
+
+.pop .dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 99px;
+  background: var(--popup-icon);
+}
+
+.pop .dot[data-state="success"] {
+  background: var(--popup-success);
+}
+
+.pop .dot[data-state="danger"] {
+  background: var(--popup-danger);
+}
+
+.pop .li {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 11px;
+  width: 100%;
+  min-height: 38px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--popup-text);
+  font: inherit;
+  font-weight: 500;
+  line-height: normal;
+  text-align: left;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.pop .li[hidden] {
+  display: none;
+}
+
+.pop .li:hover {
+  background: var(--popup-hover);
+}
+
+.pop .li:active {
+  background: var(--popup-pressed);
+}
+
+.pop button.li:disabled {
+  cursor: default;
+  opacity: var(--popup-disabled-opacity);
+}
+
+.pop button.li:disabled:hover {
+  background: transparent;
+}
+
+.pop .li .i {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  stroke-width: 1.6;
+  color: var(--popup-icon);
+}
+
+.pop .li:has(input:checked) .i {
+  color: var(--popup-accent-text);
+}
+
+.pop .li.open {
+  color: var(--popup-text);
+  font-weight: 600;
+}
+
+.pop .li.open .i {
+  color: var(--popup-text);
+}
+
+.pop .li .r {
+  margin-left: auto;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pop .li .r .act {
+  color: var(--popup-accent-text);
+}
+
+.pop .rule {
+  height: 1px;
+  margin: 4px 8px;
+  background: var(--popup-border);
+}
+
+.pop .switch {
+  position: relative;
+  display: inline-block;
+  width: 34px;
+  height: 18px;
+  flex: none;
+  transition: opacity 140ms ease;
+}
+
+.pop .switch input {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border: 0;
+  border-radius: 99px;
+  background: transparent;
+  cursor: pointer;
+  opacity: 1;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.pop .switch .trk {
+  position: absolute;
+  inset: 0;
+  border-radius: 99px;
+  background: var(--popup-switch-off);
+  transition: background-color 140ms ease;
+}
+
+.pop .switch .thm {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 99px;
+  background: var(--popup-switch-thumb-off);
+  transition: left 140ms ease, background-color 140ms ease;
+}
+
+.pop .switch input:checked ~ .trk {
+  background: var(--popup-accent);
+}
+
+.pop .switch input:checked ~ .thm {
+  left: 19px;
+  background: var(--popup-accent-contrast);
+}
+
+.pop .switch:has(input:disabled) {
+  opacity: var(--popup-disabled-opacity);
+}
+
+.pop .switch input:disabled {
+  cursor: default;
+}
+
+.pop .li:focus-visible,
+.pop .switch input:focus-visible {
+  outline: 2px solid var(--popup-focus-ring);
+  outline-offset: 2px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .switch .track,
   .switch .thumb,
   .button,
   button,
-  .icon-action {
+  .pop .li,
+  .pop .switch,
+  .pop .switch .trk,
+  .pop .switch .thm {
     transition: none;
   }
 }

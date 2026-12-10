@@ -138,7 +138,8 @@ export interface QueueSummary {
 
 export interface AppearanceSettings {
   theme: AppearanceTheme;
-  accentColor: string;
+  /** `#rrggbb` accent of the active desktop preset. Omitted for the Default preset. */
+  accentColor?: string;
 }
 
 export interface ExtensionIntegrationSettings {

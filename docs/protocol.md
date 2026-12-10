@@ -36,7 +36,7 @@ Supported types:
 
 Only `http` and `https` URLs are accepted.
 
-`get_status` / `ping` return queue summary and extension integration settings. The desktop may still include `appearanceSettings` (`theme`, `accentColor`) for older clients, but the extension owns its own theme/accent in `browser.storage.local` and does not mirror the desktop look.
+`get_status` / `ping` return queue summary, extension integration settings and `appearanceSettings`. `appearanceSettings.theme` is `light`, `dark` or `system`. `appearanceSettings.accentColor` is the active desktop preset's accent as `#rrggbb`: the preset's `accent_text` for the light or dark variant the app is painting (Customize sends its chosen accent). It is omitted for the Default preset. The extension caches both in `browser.storage.local`; the popup feeds `accentColor` into `--popup-accent`, `--popup-accent-text`, `--popup-focus-ring` and `--popup-accent-contrast` only, and keeps its Default preset tokens when no accent is sent.
 
 ## Security
 

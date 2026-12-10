@@ -193,6 +193,10 @@ for (const target of targets) {
   for (const file of Object.values(extensionIcons)) {
     await cp(path.join(appRoot, 'src', file), path.join(outDir, file));
   }
+  // Popup header crab mask (tinted by CSS) and the Lucide ISC notice that must
+  // travel with the shipped icons.
+  await cp(path.join(appRoot, 'src/icons/brand-mask.png'), path.join(outDir, 'icons/brand-mask.png'));
+  await cp(path.join(appRoot, 'THIRD_PARTY_NOTICES.md'), path.join(outDir, 'THIRD_PARTY_NOTICES.md'));
 
   console.log(`Built ${target.name} → ${outDir}`);
   console.log(`  manifest_version=${target.manifest.manifest_version} format=${target.format}`);
