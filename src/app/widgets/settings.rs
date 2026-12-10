@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use gpui::{
     div, prelude::FluentBuilder, px, relative, rgb, AnyElement, App, Context, Corner, Div,
-    ElementId, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, RenderOnce,
-    SharedString, StatefulInteractiveElement, Styled, Window,
+    ElementId, Entity, FocusHandle, Hsla, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -270,10 +270,11 @@ fn preset_switch(
         }
         return switch.into_any_element();
     };
+    // Same hit target as the stock Switch (36×20 / 28×16).
     let (w, h, thumb) = if small {
         (28., 16., 10.)
     } else {
-        (34., 18., 12.)
+        (36., 20., 14.)
     };
     let pad = (h - thumb) / 2.0;
     div()
@@ -475,12 +476,31 @@ impl<V: Copy + PartialEq + 'static> SettingsSegmentedRow<V> {
 }
 
 impl<V: Copy + PartialEq + 'static> RenderOnce for SettingsSegmentedRow<V> {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let colors = segmented_colors(&theme, preset_chrome(cx));
+        let colors = segmented_colors(&theme, preset_chrome(cx), theme.is_dark());
         let selected_value = self.selected;
         let bar_id = self.bar_id;
         let on_select = self.on_select;
+        let options = self.options;
+
+        // One focus handle per segment, kept across renders. Radio-group
+        // keyboard model: Tab reaches the selected segment only, arrow keys
+        // (and Home/End) move the selection and the focus within the group.
+        let handles: Vec<FocusHandle> = options
+            .iter()
+            .map(|opt| {
+                window
+                    .use_keyed_state(
+                        SharedString::from(format!("{bar_id}-{}-focus", opt.id)),
+                        cx,
+                        |_, cx| cx.focus_handle(),
+                    )
+                    .read(cx)
+                    .clone()
+            })
+            .collect();
+        let values: Vec<V> = options.iter().map(|opt| opt.value).collect();
 
         let control = h_flex()
             .gap(px(2.))
@@ -488,11 +508,15 @@ impl<V: Copy + PartialEq + 'static> RenderOnce for SettingsSegmentedRow<V> {
             .rounded(px(7.))
             .border_1()
             .border_color(theme.border)
-            .bg(theme.secondary)
-            .children(self.options.into_iter().map(|opt| {
+            .bg(colors.container)
+            .children(options.into_iter().enumerate().map(|(index, opt)| {
                 let on = opt.value == selected_value;
                 let value = opt.value;
-                let on_select = on_select.clone();
+                let focused = handles[index].is_focused(window);
+                let on_select_click = on_select.clone();
+                let on_select_key = on_select.clone();
+                let key_handles = handles.clone();
+                let key_values = values.clone();
                 let icon = match (&opt.icon_path, &opt.icon) {
                     (Some(path), _) => Some(Icon::empty().path(path.clone())),
                     (None, Some(name)) => Some(Icon::new(name.clone())),
@@ -500,6 +524,8 @@ impl<V: Copy + PartialEq + 'static> RenderOnce for SettingsSegmentedRow<V> {
                 };
                 h_flex()
                     .id(SharedString::from(format!("{bar_id}-{}", opt.id)))
+                    .track_focus(&handles[index].clone().tab_index(0).tab_stop(on))
+                    .relative()
                     .h(px(26.))
                     .px(px(12.))
                     .gap(px(6.))
@@ -519,22 +545,60 @@ impl<V: Copy + PartialEq + 'static> RenderOnce for SettingsSegmentedRow<V> {
                         }))
                     })
                     .child(opt.label.clone())
+                    .when(focused, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(5.))
+                                .border_2()
+                                .border_color(colors.accent),
+                        )
+                    })
                     .when_some(opt.tooltip.clone(), |el, tip| {
                         el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     })
-                    .on_click(move |_, window, cx| on_select(value, window, cx))
+                    // Enter / Space on the focused segment arrive here too
+                    // (gpui turns them into a keyboard click).
+                    .on_click(move |_, window, cx| on_select_click(value, window, cx))
+                    .on_key_down(move |event, window, cx| {
+                        if let Some(next) =
+                            segment_after_key(index, key_values.len(), event.keystroke.key.as_str())
+                        {
+                            on_select_key(key_values[next], window, cx);
+                            key_handles[next].focus(window);
+                            cx.stop_propagation();
+                        }
+                    })
             }));
 
         row_shell(self.label, None, control, cx)
     }
 }
 
-/// Colors of the segmented control: the preset's own tokens under a named
-/// preset (muted text, nav-selection fill, accent icon); under Default and
-/// Customize the stock theme, with the Default muted token for unselected
-/// text so it keeps 4.5:1 on the surface.
+/// Which segment an arrow/Home/End key moves to (wraps around), or `None`
+/// for any other key.
+pub(crate) fn segment_after_key(current: usize, len: usize, key: &str) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match key {
+        "left" | "up" => Some((current + len - 1) % len),
+        "right" | "down" => Some((current + 1) % len),
+        "home" => Some(0),
+        "end" => Some(len - 1),
+        _ => None,
+    }
+}
+
+/// Colors of the segmented control. A named preset uses its own tokens
+/// (container = surface, fill = nav-selection, accent icon). Default and
+/// Customize follow Default chrome: its surface, nav-selection (`#262626`
+/// dark / `#EAEAEA` light), muted text and accent tokens, so the selected
+/// segment stays visible whatever the stock or custom theme paints.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SegmentedColors {
+    pub container: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
     pub selected: Hsla,
@@ -544,23 +608,27 @@ pub(crate) struct SegmentedColors {
 pub(crate) fn segmented_colors(
     theme: &Theme,
     chrome: Option<crate::appearance::PresetChrome>,
+    is_dark: bool,
 ) -> SegmentedColors {
     match chrome {
         Some(c) => SegmentedColors {
+            container: theme.secondary,
             text: theme.foreground,
             muted: theme.muted_foreground,
             selected: c.nav_active,
             accent: c.accent,
         },
-        None => SegmentedColors {
-            text: theme.foreground,
-            muted: rgb(
-                preset_tokens(ThemePreset::Default, theme.is_dark()).map_or(0xA3A3A3, |t| t.muted)
-            )
-            .into(),
-            selected: theme.accent,
-            accent: theme.primary,
-        },
+        None => {
+            let d = preset_tokens(ThemePreset::Default, is_dark)
+                .expect("Default has tokens in both variants");
+            SegmentedColors {
+                container: rgb(d.surface).into(),
+                text: theme.foreground,
+                muted: rgb(d.muted).into(),
+                selected: rgb(d.navsel).into(),
+                accent: rgb(d.accent).into(),
+            }
+        }
     }
 }
 
@@ -955,7 +1023,7 @@ mod tests {
         for preset in named() {
             for dark in [true, false] {
                 let t = preset_tokens(preset, dark).unwrap();
-                let c = segmented_colors(&theme, Some(PresetChrome::from_tokens(t)));
+                let c = segmented_colors(&theme, Some(PresetChrome::from_tokens(t)), dark);
                 assert_eq!(
                     hex(c.selected),
                     format!("#{:06X}", t.navsel),
@@ -971,15 +1039,94 @@ mod tests {
         }
     }
 
+    /// Default and Customize (no chrome) paint Default's exact tokens, not
+    /// `theme.accent`, which equals `theme.secondary` in the stock theme and
+    /// made the selected segment invisible.
     #[test]
-    fn segmented_control_default_and_customize_use_stock_theme() {
+    fn segmented_control_default_and_customize_use_default_chrome_tokens() {
         let theme = Theme::default();
-        let c = segmented_colors(&theme, None);
-        let dark = theme.is_dark();
-        let t = preset_tokens(ThemePreset::Default, dark).unwrap();
-        assert_eq!(hex(c.muted), format!("#{:06X}", t.muted));
-        assert_eq!(c.selected, theme.accent);
-        assert_eq!(c.accent, theme.primary);
-        assert_eq!(c.text, theme.foreground);
+        for (dark, container, selected, muted, accent) in [
+            (true, "#161616", "#262626", "#A3A3A3", "#E5E5E5"),
+            (false, "#FAFAFA", "#EAEAEA", "#525252", "#171717"),
+        ] {
+            let t = preset_tokens(ThemePreset::Default, dark).unwrap();
+            assert_eq!(
+                format!("#{:06X}", t.muted),
+                muted,
+                "table drifted dark={dark}"
+            );
+            let c = segmented_colors(&theme, None, dark);
+            assert_eq!(hex(c.container), container, "dark={dark}");
+            assert_eq!(hex(c.selected), selected, "dark={dark}");
+            assert_eq!(hex(c.muted), muted, "dark={dark}");
+            assert_eq!(hex(c.accent), accent, "dark={dark}");
+            assert_ne!(c.selected, theme.accent);
+        }
+    }
+
+    /// Visibility bar: the selected fill must differ from the container by at
+    /// least 1.10:1 (luminance ratio). The approved mockup pairs run from 1.14
+    /// (Linen light) to 1.43 (Copper dark); Default light is 1.15. The bar
+    /// also requires the selected icon and text to reach 3:1 / 4.5:1.
+    #[test]
+    fn selected_segment_is_visible_in_all_14_variants() {
+        let theme = Theme::default();
+        let h = |c: Hsla| u32::from_str_radix(hex(c).trim_start_matches('#'), 16).unwrap();
+        let mut rows: Vec<(String, SegmentedColors)> = Vec::new();
+        for dark in [true, false] {
+            // Stock foreground for the mode (Default's text token is the stock one).
+            let mut stock = Theme::default();
+            stock.foreground = rgb(preset_tokens(ThemePreset::Default, dark).unwrap().text).into();
+            rows.push((
+                format!("Default/Customize dark={dark}"),
+                segmented_colors(&stock, None, dark),
+            ));
+            for preset in named() {
+                let t = preset_tokens(preset, dark).unwrap();
+                // Container as painted: `theme.secondary` after apply_preset = surface.
+                let mut themed = Theme::default();
+                themed.secondary = rgb(t.surface).into();
+                themed.foreground = rgb(t.text).into();
+                themed.muted_foreground = rgb(t.muted).into();
+                rows.push((
+                    format!("{preset:?} dark={dark}"),
+                    segmented_colors(&themed, Some(PresetChrome::from_tokens(t)), dark),
+                ));
+            }
+        }
+        assert_eq!(rows.len(), 14);
+        for (name, c) in rows {
+            let ratio = crate::appearance::contrast_ratio(h(c.selected), h(c.container));
+            assert!(
+                ratio >= 1.10,
+                "{name}: selected vs container {ratio:.3} < 1.10"
+            );
+            assert_ne!(c.selected, c.container, "{name}");
+            let text = crate::appearance::contrast_ratio(h(c.text), h(c.selected));
+            assert!(text >= 4.5, "{name}: text {text:.2}");
+            let icon = crate::appearance::contrast_ratio(h(c.accent), h(c.selected));
+            assert!(icon >= 3.0, "{name}: selected icon {icon:.2} < 3");
+            let unselected = crate::appearance::contrast_ratio(h(c.muted), h(c.container));
+            assert!(
+                unselected >= 4.5,
+                "{name}: unselected label {unselected:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn arrow_keys_move_within_the_segment_group() {
+        // Light(0) Dark(1) System(2)
+        assert_eq!(segment_after_key(0, 3, "right"), Some(1));
+        assert_eq!(segment_after_key(1, 3, "down"), Some(2));
+        assert_eq!(segment_after_key(2, 3, "right"), Some(0), "wraps");
+        assert_eq!(segment_after_key(0, 3, "left"), Some(2), "wraps");
+        assert_eq!(segment_after_key(2, 3, "up"), Some(1));
+        assert_eq!(segment_after_key(1, 3, "home"), Some(0));
+        assert_eq!(segment_after_key(1, 3, "end"), Some(2));
+        for other in ["enter", "space", "tab", "a", "escape"] {
+            assert_eq!(segment_after_key(1, 3, other), None, "{other}");
+        }
+        assert_eq!(segment_after_key(0, 0, "right"), None);
     }
 }
