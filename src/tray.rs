@@ -208,14 +208,70 @@ pub fn main_window_hwnd(window: &gpui::Window) -> isize {
     }
 }
 
-/// Hide a GPUI window from the taskbar (true tray hide).
+/// Return freed heap pages back to the OS without hurting responsiveness.
+pub fn trim_process_heap() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
+        unsafe {
+            if let Ok(heap) = GetProcessHeap() {
+                let _ = HeapCompact(heap, HEAP_FLAGS(0));
+            }
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+/// Compact the heap and ask the OS to trim cold pages while hidden in the tray.
+///
+/// On Windows, `SetProcessWorkingSetSize(-1, -1)` moves clean/cold pages to
+/// the standby list (soft-faulting back in <2 ms on restore) while shrinking
+/// resident footprint dramatically during long idle tray periods.
+pub fn trim_process_memory_for_background() {
+    trim_process_heap();
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+}
+
+/// Shrink GPUI's DirectX swapchain + 4× MSAA path buffers on a hidden main HWND
+/// (e.g. when launched with `--minimized`), then trim process memory.
+pub fn shrink_hidden_main_window_hwnd(hwnd: isize) {
+    #[cfg(windows)]
+    {
+        if hwnd != 0 {
+            use windows::Win32::Foundation::HWND;
+            shrink_hidden_swapchain(HWND(hwnd as *mut core::ffi::c_void));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+    }
+    trim_process_memory_for_background();
+}
+
+/// Hide a GPUI window from the taskbar (true tray hide) or Dock on macOS.
 ///
 /// Returns whether the window actually left the screen (or was minimized
 /// somewhere that honours it). `false` means it is still visible, so callers
 /// must not record it as hidden or tell the user it is gone.
-pub fn hide_main_window(window: &gpui::Window) -> bool {
+pub fn hide_main_window(window: &gpui::Window, cx: &gpui::App) -> bool {
     #[cfg(windows)]
     {
+        let _ = cx;
         let hwnd = main_window_hwnd(window);
         if hwnd != 0 {
             show_hwnd(hwnd, false);
@@ -225,22 +281,32 @@ pub fn hide_main_window(window: &gpui::Window) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = cx;
         // Hyprland ignores minimize; a special workspace really takes the
         // window off screen. Elsewhere minimize works only on desktops that
         // implement it (tiling compositors silently drop the request).
         if crate::hyprland::hide_main_windows() {
+            trim_process_memory_for_background();
             return true;
         }
         let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
         if desktop_supports_minimize(desktop.as_deref()) {
             window.minimize_window();
+            trim_process_memory_for_background();
             return true;
         }
         false
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
     {
         let _ = window;
+        cx.hide();
+        trim_process_memory_for_background();
+        true
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (window, cx);
         false
     }
 }
@@ -297,9 +363,10 @@ pub(crate) fn desktop_supports_minimize(xdg_current_desktop: Option<&str>) -> bo
 /// clear minimized, so that session returns `false` unless Hyprland actually
 /// moved the window; the hidden flag then stays set until the compositor
 /// reports activation.
-pub fn show_main_window(window: &mut gpui::Window) -> bool {
+pub fn show_main_window(window: &mut gpui::Window, cx: &gpui::App) -> bool {
     #[cfg(windows)]
     {
+        let _ = cx;
         let hwnd = main_window_hwnd(window);
         if hwnd != 0 {
             show_hwnd(hwnd, true);
@@ -309,14 +376,22 @@ pub fn show_main_window(window: &mut gpui::Window) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = cx;
         // Compositor-side restore (Hyprland move, KWin unminimize) runs exactly
         // once per Show, in `DownloadApp::restore_main_window_now`. This render
         // path only activates; the hidden flag is owned by that restore.
         linux_restore::activate_for_restore(window);
         return false;
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
     {
+        cx.activate(true);
+        window.activate_window();
+        return true;
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = cx;
         window.activate_window();
         true
     }
@@ -735,6 +810,74 @@ fn hwnd_is_visible(hwnd_raw: isize) -> bool {
 }
 
 #[cfg(windows)]
+static HIDDEN_SWAPCHAIN_SHRUNK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Shrink a hidden GPUI window's D3D11 SwapChain + 4× MSAA path textures to
+/// 1×1 so tray-hidden idle does not pin ~40–60 MiB of GPU/shared buffers.
+///
+/// Uses asynchronous `PostMessageW` (never synchronous `SendMessageW`) so it
+/// cannot re-enter GPUI's `WndProc` / `RefCell` window state while called from
+/// `on_window_should_close`, `DownloadApp::new`, or `Render`. Safe because
+/// `resume_window` ignores `WM_SIZE` while `hidden_to_tray` is set and GPUI's
+/// `window_bounds()` reads Win32 `GetWindowPlacement` rather than `logical_size`.
+#[cfg(windows)]
+fn shrink_hidden_swapchain(hwnd: windows::Win32::Foundation::HWND) {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsWindowVisible, PostMessageW, SIZE_RESTORED, WM_SIZE,
+    };
+
+    let hidden_and_not_iconic =
+        unsafe { !IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+    if !hidden_and_not_iconic {
+        return;
+    }
+    if !HIDDEN_SWAPCHAIN_SHRUNK.swap(true, Ordering::AcqRel) {
+        let lparam = LPARAM((1isize << 16) | 1isize);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_SIZE, WPARAM(SIZE_RESTORED as usize), lparam);
+        }
+    }
+}
+
+/// Restore GPUI's D3D11 SwapChain to the HWND's real untouched client size
+/// when leaving tray-hidden mode.
+///
+/// Posted messages are dispatched ahead of `WM_PAINT` in Win32's message loop
+/// and avoid re-entering GPUI's `RefCell` state from `Render` / event handlers.
+#[cfg(windows)]
+fn restore_hidden_swapchain(hwnd: windows::Win32::Foundation::HWND) {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, IsIconic, IsZoomed, PostMessageW, SIZE_MAXIMIZED, SIZE_RESTORED, WM_SIZE,
+    };
+
+    if !HIDDEN_SWAPCHAIN_SHRUNK.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
+        let w = (rect.right - rect.left).max(1) as usize;
+        let h = (rect.bottom - rect.top).max(1) as usize;
+        let kind = if unsafe { IsZoomed(hwnd).as_bool() } {
+            SIZE_MAXIMIZED
+        } else {
+            SIZE_RESTORED
+        };
+        let lparam = LPARAM((((h & 0xFFFF) << 16) | (w & 0xFFFF)) as isize);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_SIZE, WPARAM(kind as usize), lparam);
+        }
+    }
+}
+
+#[cfg(windows)]
 fn show_hwnd(hwnd_raw: isize, show: bool) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -745,6 +888,10 @@ fn show_hwnd(hwnd_raw: isize, show: bool) {
     // A user show or hide is not an OS resume mutation.
     crate::resume_window::end_resume_gap();
     if show {
+        // Restore the D3D11 swapchain while `hidden_to_tray` is still true so
+        // `resume_window` ignores this internal `WM_SIZE`, and GPUI paints at
+        // full resolution on the very first visible frame.
+        restore_hidden_swapchain(hwnd);
         // Sample iconic/zoomed before publishing "shown", then move an
         // off-monitor restored window, and only then call ShowWindow.
         // A nested WM_DISPLAYCHANGE during ShowWindow must already see the
@@ -778,6 +925,8 @@ fn show_hwnd(hwnd_raw: isize, show: bool) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+        shrink_hidden_swapchain(hwnd);
+        trim_process_memory_for_background();
     }
 }
 

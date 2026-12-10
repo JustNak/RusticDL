@@ -8,7 +8,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     menu::{DropdownMenu, PopupMenuItem},
-    v_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt,
+    v_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt, Theme,
 };
 
 use super::layout::{QueueColumns, COL_ACTIONS_W, COL_DATE_W, COL_ETA_W, COL_SIZE_W, COL_SPEED_W};
@@ -28,9 +28,9 @@ pub(crate) fn render_job_row(
     main_w: f32,
     density: UiDensity,
     progress_style: ProgressStyle,
+    theme: &Theme,
     cx: &mut Context<DownloadApp>,
 ) -> impl IntoElement {
-    let theme = cx.theme().clone();
     let view = cx.entity();
     let id = job.id.clone();
     let id_for_select = job.id.clone();
@@ -59,7 +59,7 @@ pub(crate) fn render_job_row(
     let filename_tip: SharedString = job.filename.clone().into();
     let filename_label = ellipsize_name(&job.filename, name_char_budget(main_w, cols));
     let tone = job.state.tone();
-    let accent = status_color(tone, &theme);
+    let accent = status_color(tone, theme);
     let progress_color = if job.state == JobState::Paused {
         theme.warning
     } else {
@@ -112,7 +112,7 @@ pub(crate) fn render_job_row(
             &job.filename,
             status,
             accent,
-            &theme,
+            theme,
         ))
         .child(
             // GPUI `text_ellipsis` here — it can paint zero glyphs in this

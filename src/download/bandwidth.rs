@@ -1,11 +1,13 @@
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 use tokio::time::sleep;
 
 pub struct GlobalBandwidthLimiter {
+    /// Cached rate in bytes/sec (0 = unlimited) for a lock-free fast path.
+    rate_atomic: AtomicU64,
     state: Mutex<LimiterState>,
     notify: Notify,
 }
@@ -31,6 +33,7 @@ impl GlobalBandwidthLimiter {
         let rate = normalize_rate(bytes_per_second);
         let capacity = capacity_for(rate);
         Arc::new(Self {
+            rate_atomic: AtomicU64::new(rate.unwrap_or(0)),
             state: Mutex::new(LimiterState {
                 rate,
                 tokens: capacity,
@@ -41,9 +44,16 @@ impl GlobalBandwidthLimiter {
         })
     }
 
+    pub fn is_limited(&self) -> bool {
+        self.rate_atomic.load(Ordering::Acquire) != 0
+    }
+
     pub async fn set_limit(&self, bytes_per_second: Option<u64>) {
         {
-            let mut state = self.state.lock().await;
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             refill(&mut state);
             let rate = normalize_rate(bytes_per_second);
             state.rate = rate;
@@ -51,6 +61,7 @@ impl GlobalBandwidthLimiter {
             if state.tokens > state.capacity {
                 state.tokens = state.capacity;
             }
+            self.rate_atomic.store(rate.unwrap_or(0), Ordering::Release);
         }
         self.notify.notify_waiters();
     }
@@ -58,6 +69,10 @@ impl GlobalBandwidthLimiter {
     pub async fn acquire(&self, n: usize, control: Option<&AtomicU8>) -> bool {
         if n == 0 {
             return true;
+        }
+        // Lock-free fast path when no global bandwidth limit is configured.
+        if self.rate_atomic.load(Ordering::Acquire) == 0 {
+            return !control.is_some_and(|c| c.load(Ordering::Relaxed) != 0);
         }
         let mut remaining = n;
         while remaining > 0 {
@@ -83,7 +98,10 @@ impl GlobalBandwidthLimiter {
             // Notify lost-wakeup: enable the waiter under the mutex after re-checking tokens.
             let mut notified = std::pin::pin!(self.notify.notified());
             let wait_for = {
-                let mut state = self.state.lock().await;
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 match try_take(&mut state, need) {
                     TryTake::Done => return true,
                     TryTake::Wait(mut wait_for) => {
@@ -263,5 +281,15 @@ mod tests {
         assert!(cap >= GlobalBandwidthLimiter::MAX_ACQUIRE_QUANTUM as f64);
         let cap_hi = capacity_for(Some(1024 * 1024));
         assert!((cap_hi - 2.0 * 1024.0 * 1024.0).abs() < 1.0);
+    }
+
+    #[tokio::test]
+    async fn is_limited_tracks_dynamic_updates() {
+        let limiter = GlobalBandwidthLimiter::new(None);
+        assert!(!limiter.is_limited());
+        limiter.set_limit(Some(128 * 1024)).await;
+        assert!(limiter.is_limited());
+        limiter.set_limit(Some(0)).await;
+        assert!(!limiter.is_limited());
     }
 }

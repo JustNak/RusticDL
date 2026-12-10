@@ -48,6 +48,9 @@ export const WEAK_CAPTURE_EXTENSIONS = new Set([
 /** MIME substrings that mean "this is a real file the browser is saving". */
 export const DOWNLOAD_ITEM_MIME_HINTS = [
   'octet-stream',
+  'force-download',
+  'x-download',
+  'application/download',
   'zip',
   'x-rar',
   'x-7z',
@@ -55,19 +58,36 @@ export const DOWNLOAD_ITEM_MIME_HINTS = [
   'gzip',
   'x-bzip',
   'x-xz',
+  'zstd',
+  'lzma',
+  'lz4',
   'pdf',
   'msdownload',
   'x-msi',
+  'x-ms-installer',
+  'portable-executable',
+  'x-executable',
+  'x-dosexec',
+  'x-mach-binary',
+  'x-elf',
+  'appimage',
   'java-archive',
   'android.package',
   'x-iso9660',
+  'x-cd-image',
+  'x-raw-disk-image',
   'x-apple-diskimage',
   'x-debian',
   'x-redhat-package',
+  'vnd.ms-cab-compressed',
+  'x-bittorrent',
+  'epub+zip',
+  'x-mobipocket-ebook',
   'vnd.ms-excel',
   'vnd.ms-powerpoint',
   'msword',
   'officedocument',
+  'opendocument',
 ];
 
 export type DownloadItemLike = {
@@ -82,8 +102,12 @@ export type DownloadItemLike = {
   byExtensionId?: string;
   incognito?: boolean;
   cookieStoreId?: string;
-  /** Content-Disposition: attachment from Chromium header hints. */
+  /** Content-Disposition: attachment from header hints. */
   hasAttachment?: boolean;
+  /** Observed HTTP method (e.g. GET / POST) from webRequest. */
+  httpMethod?: string;
+  /** Observed HTTP status code from webRequest. */
+  statusCode?: number;
 };
 
 /** Prefer Firefox totalBytes, then fileSize (totalBytes is often -1 onCreated). */
@@ -91,6 +115,13 @@ export function knownDownloadBytes(item: DownloadItemLike): number | undefined {
   if (item.totalBytes && item.totalBytes > 0) return item.totalBytes;
   if (item.fileSize && item.fileSize > 0) return item.fileSize;
   return undefined;
+}
+
+/** True when known total size or received bytes already prove the body is not a tiny stub. */
+export function hasProvenMinBytes(item: DownloadItemLike): boolean {
+  const known = knownDownloadBytes(item);
+  if (known != null) return known >= MIN_CAPTURE_BYTES;
+  return typeof item.bytesReceived === 'number' && item.bytesReceived >= MIN_CAPTURE_BYTES;
 }
 
 export function filenameExtension(filename: string | undefined): string | undefined {
@@ -110,21 +141,33 @@ export function downloadBasename(filename: string | undefined): string | undefin
 }
 
 /**
- * Parse Content-Disposition `filename` / `filename*`.
- * Chromium onCreated often only has the URL token; Firefox webRequest already
- * uses this so the desktop confirm dialog gets the real name.
+ * Parse Content-Disposition `filename` / `filename*` (RFC 6266 / RFC 5987).
+ * Handles arbitrary charsets/language tags (`UTF-8'en'...`), quoted values
+ * containing semicolons or escaped quotes, and strips any path segments.
  */
 export function filenameFromContentDisposition(value: string): string | undefined {
-  const star = value.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;]+)/i);
+  const star = value.match(/filename\*\s*=\s*"?([^;"\r\n]+)"?/i);
   if (star?.[1]) {
+    const raw = star[1].trim().replace(/^[^']*'[^']*'/, '');
     try {
-      return decodeURIComponent(star[1].trim().replace(/^"|"$/g, '')) || undefined;
+      const decoded = downloadBasename(decodeURIComponent(raw));
+      if (decoded) return decoded;
     } catch {
-      // fall through to the plain filename= parameter
+      const fallback = downloadBasename(raw);
+      if (fallback) return fallback;
     }
   }
-  const plain = value.match(/filename\s*=\s*("?)([^";]+)\1/i);
-  return plain?.[2]?.trim() || undefined;
+  const quoted = value.match(/filename\s*=\s*"((?:\\.|[^"\\])*)"/i);
+  if (quoted?.[1]) {
+    const unescaped = quoted[1].replace(/\\(.)/g, '$1').trim();
+    const base = downloadBasename(unescaped);
+    if (base) return base;
+  }
+  const unquoted = value.match(/filename\s*=\s*([^;\r\n]+)/i);
+  if (unquoted?.[1]) {
+    return downloadBasename(unquoted[1].trim().replace(/^"|"$/g, ''));
+  }
+  return undefined;
 }
 
 /**
@@ -232,7 +275,12 @@ export function shouldCaptureDownloadItem(
   if (!settings.enabled || settings.downloadHandoffMode === 'off') return false;
   const url = item.finalUrl || item.url;
   if (!url || !(url.startsWith('http://') || url.startsWith('https://'))) return false;
-  if (isUrlHostExcludedByPatterns(url, settings.excludedHosts)) return false;
+  if (
+    isUrlHostExcludedByPatterns(url, settings.excludedHosts)
+    || (item.url && item.url !== url && isUrlHostExcludedByPatterns(item.url, settings.excludedHosts))
+  ) {
+    return false;
+  }
   if (
     shouldSkipAppOwnedDownloadOrigin({
       url: item.url,
@@ -244,6 +292,11 @@ export function shouldCaptureDownloadItem(
   }
   if (item.byExtensionId) return false;
   if (url.startsWith('blob:') || url.startsWith('data:')) return false;
+
+  // Non-GET requests (e.g. form POST) cannot be replayed safely as desktop GET.
+  if (item.httpMethod && item.httpMethod.toUpperCase() !== 'GET') return false;
+  // HTTP errors (404/500 error pages) are not downloads.
+  if (item.statusCode != null && item.statusCode !== 200 && item.statusCode !== 206) return false;
 
   const mime = (item.mime || '').toLowerCase().split(';')[0].trim();
   const ext = filenameExtension(item.filename);
@@ -293,12 +346,38 @@ export function shouldCaptureDownloadItem(
   }
 
   if (strongName) return true;
-  if (ext) return false;
-  // MIME-only octet-stream with no name is page noise. Chromium CDN tokens
-  // (UUID / long hex) still count so we can wait for Content-Disposition.
+  // Explicit Content-Disposition: attachment paired with a binary download MIME
+  // (e.g. huge.bin, .img, .AppImage, .gguf, .mkv) is a real file download.
   if (hasAttachment && dispositionHint) return true;
+  if (ext) {
+    // When the user explicitly cleared capturedFileExtensions, rely on MIME hints.
+    return captured.size === 0 && dispositionHint;
+  }
+  // Extension-less determined filenames (e.g. `/get?id=5` → `get` or CDN UUID
+  // tokens) with a download MIME are real browser downloads; empty/missing
+  // filenames must wait for filename determination instead of capturing blindly.
   const name = downloadBasename(item.filename);
-  return Boolean(name && isWeakSuggestedFilename(name) && dispositionHint);
+  return Boolean(name && dispositionHint);
+}
+
+/**
+ * True when Chromium's downloads.onCreated fired before Chrome determined the
+ * final filename (e.g. `<a download="app.zip">`, inline `.zip`, `/get?id=5`,
+ * or a CDN UUID token) and the response otherwise passes every capture veto.
+ */
+export function shouldWaitForDownloadName(
+  item: DownloadItemLike,
+  settings: ExtensionIntegrationSettings,
+): boolean {
+  if (!isWeakSuggestedFilename(item.filename)) return false;
+  return shouldCaptureDownloadItem(
+    {
+      ...item,
+      filename: '__pending_name__',
+      totalBytes: knownDownloadBytes(item) ?? MIN_CAPTURE_BYTES,
+    },
+    settings,
+  );
 }
 
 /**
@@ -310,7 +389,7 @@ export function shouldWaitForDownloadSize(
   item: DownloadItemLike,
   settings: ExtensionIntegrationSettings,
 ): boolean {
-  if (knownDownloadBytes(item) != null) return false;
+  if (knownDownloadBytes(item) != null || hasProvenMinBytes(item)) return false;
   // Assume a non-stub size so wait matches the eventual capture decision.
   return shouldCaptureDownloadItem({ ...item, totalBytes: MIN_CAPTURE_BYTES }, settings);
 }
@@ -438,6 +517,7 @@ export function followRestoreSkip(args: {
  * mint a fresh Location with the tab session.
  */
 const REDIRECT_TTL_MS = CAPTURE_SESSION_TTL_MS;
+const MAX_REDIRECT_ENTRIES = 500;
 const redirectSessionByUrl = new Map<string, { sessionUrl: string; ts: number }>();
 
 export function httpOrigin(url: string | undefined): string | undefined {
@@ -513,6 +593,11 @@ function pruneDownloadRedirects(now = Date.now()): void {
   for (const [key, entry] of redirectSessionByUrl) {
     if (now - entry.ts > REDIRECT_TTL_MS) redirectSessionByUrl.delete(key);
   }
+  while (redirectSessionByUrl.size > MAX_REDIRECT_ENTRIES) {
+    const oldest = redirectSessionByUrl.keys().next().value;
+    if (oldest === undefined) break;
+    redirectSessionByUrl.delete(oldest);
+  }
 }
 
 export function resetDownloadRedirectsForTests(): void {
@@ -520,21 +605,25 @@ export function resetDownloadRedirectsForTests(): void {
 }
 
 /**
- * Remember Canvas → Inst-FS / Drive so a download whose `url` is already the
- * signed hop can still replay the session gateway.
+ * Remember GET redirect chains (`from` → `to`) so handoff replays the original
+ * URL rather than an intermediate/final hop that may carry a consumed token.
+ * Non-GET redirects (e.g. POST → 303 → GET) are not chained back to the POST.
  */
-export function rememberDownloadRedirect(from: string, to: string): void {
+export function rememberDownloadRedirect(from: string, to: string, method?: string): void {
   if (!isHttpDownloadUrl(from) || !isHttpDownloadUrl(to)) return;
+  if (method && method.toUpperCase() !== 'GET') return;
   pruneDownloadRedirects();
   const fromKey = normalizeCaptureUrl(from);
+  const toKey = normalizeCaptureUrl(to);
+  if (fromKey === toKey) return;
   const inherited = redirectSessionByUrl.get(fromKey)?.sessionUrl;
   const session = isSessionGatewayUrl(from)
     ? from
-    : inherited ?? (isEphemeralSignedUrl(to) && !isEphemeralSignedUrl(from) ? from : undefined);
+    : inherited ?? from;
   if (!session || !isHttpDownloadUrl(session)) return;
   const rec = { sessionUrl: session, ts: Date.now() };
   redirectSessionByUrl.set(fromKey, rec);
-  redirectSessionByUrl.set(normalizeCaptureUrl(to), rec);
+  redirectSessionByUrl.set(toKey, rec);
 }
 
 export function lookupRedirectSessionUrl(url: string | undefined): string | undefined {
@@ -580,6 +669,7 @@ export function shouldSkipAppOwnedDownloadOrigin(args: {
 export function handoffUrlForCapturedDownload(item: {
   url?: string;
   finalUrl?: string;
+  originalMethod?: string;
 }): string | undefined {
   const original = isHttpDownloadUrl(item.url) ? item.url : undefined;
   const final = isHttpDownloadUrl(item.finalUrl) ? item.finalUrl : undefined;
@@ -588,23 +678,10 @@ export function handoffUrlForCapturedDownload(item: {
   if (remembered && isHttpDownloadUrl(remembered)) {
     return remembered;
   }
-  if (original && final && original !== final) {
-    const originalOrigin = httpOrigin(original);
-    const finalOrigin = httpOrigin(final);
-    if (originalOrigin && finalOrigin && originalOrigin !== finalOrigin) {
-      return original;
-    }
-    if (isEphemeralSignedUrl(final) && !isEphemeralSignedUrl(original)) {
-      return original;
-    }
-    if (isSessionGatewayUrl(original) && isEphemeralSignedUrl(final)) {
-      return original;
-    }
+  if (item.originalMethod && item.originalMethod.toUpperCase() !== 'GET' && final) {
+    return final;
   }
-  if (original && isSessionGatewayUrl(original)) {
-    return original;
-  }
-  return final || original;
+  return original || final;
 }
 
 /** First http(s) URL per origin — Canvas session plus Drive/CDN hop. */

@@ -1,10 +1,13 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::body::{reject_encoded_body, stream_body, PositionedSink, StreamEnd};
-use super::client::download_client;
+use reqwest::StatusCode;
+use tokio::sync::Notify;
+
+use super::body::{reject_encoded_body, stream_body_interruptible, PositionedSink, StreamEnd};
+use super::client::download_client_for_slot;
 use super::conn_budget::{host_key_for_budget, ConnectionBudget};
 use super::context::TransferContext;
 use super::eta::EtaSmoother;
@@ -29,11 +32,22 @@ use super::resume::{
     resume_oracle, ResumeOracle, FALLBACK_LEGACY_PARTIAL, FALLBACK_MAP_INCONSISTENT,
     FALLBACK_MAP_MISSING,
 };
-use super::segment::{partition, SegmentMap, SegmentState};
+use super::segment::{partition, Segment, SegmentMap, SegmentState, MIN_SEGMENT_SIZE};
 use super::segment_io::{try_preallocate, SegmentFileWriter};
 use super::verify::verify_sha256_if_expected;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(400);
+const MIN_SPLIT_HALF: u64 = 512 * 1024;
+const MIN_SPLIT_REMAINING: u64 = MIN_SPLIT_HALF * 2;
+const SPLIT_ALIGN: u64 = 4096;
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+const CHECKPOINT_MIN_DIRTY_BYTES: u64 = 32 * 1024 * 1024;
+const SLOW_OUTLIER_WINDOW: Duration = Duration::from_secs(8);
+const SLOW_OUTLIER_MAX_BPS: u64 = 32 * 1024;
+const SLOW_OUTLIER_PEER_FLOOR_BPS: u64 = 512 * 1024;
+const SLOW_OUTLIER_MIN_REMAINING: u64 = 512 * 1024;
+const MAX_SOFT_RECYCLES: u32 = 6;
+const RATE_LIMIT_HITS_BEFORE_RETIRE: u32 = 2;
 
 pub(crate) const RESUME_RESTART_MESSAGE: &str = "Multi-part incomplete; Restart required.";
 
@@ -162,25 +176,15 @@ pub async fn run_multi_segment_download(
     match result {
         Ok((DownloadOutcome::Completed, map)) => finalize_completed(ctx, writer, &map).await,
         Ok((outcome, map)) => {
-            // Workers already fsynced. A second failure must not persist a
-            // pause as clean, and must not advance written past that sync.
-            if matches!(outcome, DownloadOutcome::Paused | DownloadOutcome::Canceled) {
-                if let Err(error) = flush_writer_to_disk(&writer).await {
-                    persist_map_exit(ctx, &map, 0).await?;
-                    drop(writer);
-                    return Err(error);
-                }
-            }
+            // `run_segment_workers` already waited for in-flight writes and
+            // fsynced `writer` once before returning a clean Pause/Cancel.
             persist_map_exit(ctx, &map, 0).await?;
             drop(writer);
             Ok(outcome)
         }
         Err((error, map)) => {
-            if !may_convert_multi_to_single(&map) {
-                let _ = flush_writer_to_disk(&writer).await;
-            }
             persist_map_exit(ctx, &map, 0).await?;
-            if may_convert_multi_to_single(&map) {
+            if control_outcome(&ctx.control).is_none() && may_convert_multi_to_single(&map) {
                 drop(writer);
                 remove_unwritten_partial(ctx).await?;
                 fallback_to_single(ctx, fallback_reason_for(&error)).await
@@ -222,29 +226,43 @@ fn floor_after_flush(previous: &[u64], sampled_before: &[u64], flush_ok: bool) -
 async fn sync_writer_or_clamp(
     writer: &Arc<SegmentFileWriter>,
     shared: &SharedMulti,
-) -> Result<(), DownloadError> {
-    let sampled_before: Vec<u64> = {
-        let map = lock_map(&shared.map);
-        map.segments.iter().map(|segment| segment.written).collect()
+) -> Result<SegmentMap, DownloadError> {
+    // Capture per-slot (id, committed_written) BEFORE `flush_sync_data` so writes
+    // that land concurrently during `sync_data` cannot raise the confirmed floor.
+    let sampled_before: Vec<(u64, u64)> = {
+        let state = lock_state(&shared.state);
+        state
+            .slots
+            .iter()
+            .map(|slot| (slot.id, slot.committed_written()))
+            .collect()
     };
     let flush_result = flush_writer_to_disk(writer).await;
-    let previous = shared
-        .synced_written
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    let next = floor_after_flush(&previous, &sampled_before, flush_result.is_ok());
+    let mut state = lock_state(&shared.state);
+    let previous: Vec<u64> = state.slots.iter().map(|slot| slot.synced_written).collect();
+    let aligned_sampled: Vec<u64> = state
+        .slots
+        .iter()
+        .map(|slot| {
+            sampled_before
+                .iter()
+                .find(|(id, _)| *id == slot.id)
+                .map(|(_, written)| (*written).min(slot.length()))
+                .unwrap_or(slot.synced_written)
+        })
+        .collect();
+    let next = floor_after_flush(&previous, &aligned_sampled, flush_result.is_ok());
     if let Err(error) = flush_result {
-        let mut map = lock_map(&shared.map);
-        clamp_written_to_synced(&mut map, &next);
+        for (slot, durable) in state.slots.iter_mut().zip(next.iter()) {
+            slot.clamp_to_durable(*durable);
+        }
         return Err(error);
     }
-    let mut floor = shared
-        .synced_written
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *floor = next;
-    Ok(())
+    for (slot, durable) in state.slots.iter_mut().zip(next.iter()) {
+        slot.synced_written = (*durable).min(slot.length());
+    }
+    shared.dirty_bytes.store(0, Ordering::Relaxed);
+    Ok(state.snapshot_synced_map())
 }
 
 fn known_total(job: &super::job::Job) -> Result<u64, DownloadError> {
@@ -524,15 +542,205 @@ fn fallback_reason_for(error: &DownloadError) -> &'static str {
     }
 }
 
-struct SharedMulti {
-    map: Mutex<SegmentMap>,
-    /// `segment.written` values last confirmed by a successful `sync_data`.
-    synced_written: Mutex<Vec<u64>>,
-    active: AtomicU32,
-    reconnects: AtomicU32,
-    window: Mutex<SpeedWindow>,
+struct SegmentSlot {
+    id: u64,
+    start: u64,
+    end: u64,
+    /// Shared with the owning `PositionedSink` for zero-lock Dekker splitting.
+    dynamic_end: Arc<AtomicU64>,
+    /// Highest file offset accepted into the owning `PositionedSink` buffer.
+    accepted_cursor: Arc<AtomicU64>,
+    /// Highest file offset actually written to `SegmentFileWriter`.
+    committed_offset: Arc<AtomicU64>,
+    /// Highest relative `written` confirmed by `sync_data`.
+    synced_written: u64,
+    claimed: bool,
+    /// Set once this slot has received live 206 bytes during this run.
+    proven_live: Arc<AtomicBool>,
+    state: SegmentState,
 }
 
+impl SegmentSlot {
+    fn from_segment(id: u64, segment: &Segment) -> Self {
+        let offset = segment.start.saturating_add(segment.written);
+        Self {
+            id,
+            start: segment.start,
+            end: segment.end,
+            dynamic_end: Arc::new(AtomicU64::new(segment.end)),
+            accepted_cursor: Arc::new(AtomicU64::new(offset)),
+            committed_offset: Arc::new(AtomicU64::new(offset)),
+            synced_written: segment.written.min(segment.length()),
+            claimed: false,
+            proven_live: Arc::new(AtomicBool::new(false)),
+            state: segment.state,
+        }
+    }
+
+    fn length(&self) -> u64 {
+        self.end.saturating_sub(self.start).saturating_add(1)
+    }
+
+    fn committed_written(&self) -> u64 {
+        self.committed_offset
+            .load(Ordering::Acquire)
+            .saturating_sub(self.start)
+            .min(self.length())
+    }
+
+    fn live_written(&self) -> u64 {
+        let accepted = self.accepted_cursor.load(Ordering::Acquire);
+        let committed = self.committed_offset.load(Ordering::Acquire);
+        accepted
+            .max(committed)
+            .saturating_sub(self.start)
+            .min(self.length())
+    }
+
+    fn clamp_to_durable(&mut self, durable: u64) {
+        let clamped = durable.min(self.length());
+        self.synced_written = clamped;
+        let offset = self.start.saturating_add(clamped);
+        self.committed_offset.store(offset, Ordering::Release);
+        self.accepted_cursor.store(offset, Ordering::Release);
+        if clamped < self.length() && self.state == SegmentState::Completed {
+            self.state = SegmentState::Active;
+        }
+    }
+}
+
+struct MultiState {
+    total_bytes: u64,
+    preallocated: bool,
+    slots: Vec<SegmentSlot>,
+    next_id: u64,
+    splits_done: u32,
+    max_splits: u32,
+}
+
+impl MultiState {
+    fn from_map(map: &SegmentMap, max_segments: u32) -> Self {
+        let slots: Vec<SegmentSlot> = map
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(idx, seg)| SegmentSlot::from_segment(idx as u64, seg))
+            .collect();
+        let next_id = slots.len() as u64;
+        Self {
+            total_bytes: map.total_bytes,
+            preallocated: map.preallocated,
+            slots,
+            next_id,
+            splits_done: 0,
+            max_splits: max_segments.max(1).saturating_mul(4),
+        }
+    }
+
+    fn slot_mut(&mut self, id: u64) -> Option<&mut SegmentSlot> {
+        self.slots.iter_mut().find(|s| s.id == id)
+    }
+
+    fn snapshot_map(&self) -> SegmentMap {
+        let segments: Vec<Segment> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                let written = slot.committed_written();
+                let state = if written >= slot.length() {
+                    SegmentState::Completed
+                } else {
+                    slot.state
+                };
+                Segment {
+                    index: i as u32,
+                    start: slot.start,
+                    end: slot.end,
+                    written,
+                    state,
+                }
+            })
+            .collect();
+        SegmentMap {
+            total_bytes: self.total_bytes,
+            segment_count: segments.len() as u32,
+            segments,
+            preallocated: self.preallocated,
+        }
+    }
+
+    fn snapshot_synced_map(&self) -> SegmentMap {
+        let segments: Vec<Segment> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                let written = slot.synced_written.min(slot.length());
+                let state = if written >= slot.length() {
+                    SegmentState::Completed
+                } else if slot.state == SegmentState::Completed {
+                    SegmentState::Active
+                } else {
+                    slot.state
+                };
+                Segment {
+                    index: i as u32,
+                    start: slot.start,
+                    end: slot.end,
+                    written,
+                    state,
+                }
+            })
+            .collect();
+        SegmentMap {
+            total_bytes: self.total_bytes,
+            segment_count: segments.len() as u32,
+            segments,
+            preallocated: self.preallocated,
+        }
+    }
+
+    fn live_progress(&self) -> (u64, u64, Vec<u64>) {
+        let mut downloaded = 0u64;
+        let mut written = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let w = slot.live_written();
+            downloaded = downloaded.saturating_add(w);
+            written.push(w);
+        }
+        (downloaded, self.total_bytes, written)
+    }
+
+    fn all_completed(&self) -> bool {
+        self.slots
+            .iter()
+            .all(|slot| slot.committed_written() >= slot.length())
+    }
+}
+
+struct ClaimedSlot {
+    id: u64,
+    start: u64,
+    dynamic_end: Arc<AtomicU64>,
+    accepted_cursor: Arc<AtomicU64>,
+    committed_offset: Arc<AtomicU64>,
+    proven_live: Arc<AtomicBool>,
+}
+
+struct SharedMulti {
+    state: Mutex<MultiState>,
+    active: AtomicU32,
+    healthy_workers: AtomicU32,
+    reconnects: AtomicU32,
+    window_bytes: AtomicU64,
+    dirty_bytes: AtomicU64,
+    finished: AtomicBool,
+    window: Mutex<SpeedWindow>,
+    work_notify: Notify,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn clamp_written_to_synced(map: &mut SegmentMap, synced: &[u64]) {
     for (segment, durable) in map.segments.iter_mut().zip(synced.iter()) {
         if segment.written > *durable {
@@ -546,20 +754,20 @@ pub(crate) fn clamp_written_to_synced(map: &mut SegmentMap, synced: &[u64]) {
 
 struct SpeedWindow {
     start: Instant,
-    bytes: u64,
     eta: EtaSmoother,
 }
 
-fn lock_map(map: &Mutex<SegmentMap>) -> std::sync::MutexGuard<'_, SegmentMap> {
-    map.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn lock_state(state: &Mutex<MultiState>) -> std::sync::MutexGuard<'_, MultiState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn record_window_bytes(shared: &SharedMulti, n: u64) {
-    let mut window = shared
-        .window
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    window.bytes = window.bytes.saturating_add(n);
+    if n > 0 {
+        shared.window_bytes.fetch_add(n, Ordering::Relaxed);
+        shared.dirty_bytes.fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 fn take_due_sample(shared: &SharedMulti, remaining: u64) -> Option<(u64, u64)> {
@@ -571,9 +779,9 @@ fn take_due_sample(shared: &SharedMulti, remaining: u64) -> Option<(u64, u64)> {
         return None;
     }
     let elapsed = window.start.elapsed().as_secs_f64().max(0.001);
-    let speed = (window.bytes as f64 / elapsed) as u64;
+    let bytes = shared.window_bytes.swap(0, Ordering::Relaxed);
+    let speed = (bytes as f64 / elapsed) as u64;
     window.start = Instant::now();
-    window.bytes = 0;
     let (_, eta) = window.eta.observe(speed, remaining);
     Some((speed, eta))
 }
@@ -586,8 +794,195 @@ fn last_smoothed(shared: &SharedMulti) -> (Option<u64>, Option<u64>) {
     (window.eta.last_speed(), window.eta.last_eta())
 }
 
-struct SegmentTask {
-    index: u32,
+fn claim_or_steal_work(shared: &SharedMulti, preferred_id: Option<u64>) -> Option<ClaimedSlot> {
+    let mut state = lock_state(&shared.state);
+
+    // 1. Honor the worker's initial segment assignment if still unclaimed and incomplete.
+    if let Some(id) = preferred_id {
+        if let Some(slot) = state.slot_mut(id) {
+            if !slot.claimed && slot.committed_written() < slot.length() {
+                slot.claimed = true;
+                slot.state = SegmentState::Active;
+                return Some(ClaimedSlot {
+                    id: slot.id,
+                    start: slot.start,
+                    dynamic_end: slot.dynamic_end.clone(),
+                    accepted_cursor: slot.accepted_cursor.clone(),
+                    committed_offset: slot.committed_offset.clone(),
+                    proven_live: slot.proven_live.clone(),
+                });
+            }
+        }
+    }
+
+    // 2. Claim the largest unclaimed incomplete slot (including segments returned by
+    //    workers that retired under adaptive concurrency backoff).
+    let best_unclaimed = state
+        .slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.claimed && s.committed_written() < s.length())
+        .max_by_key(|(_, s)| s.length().saturating_sub(s.committed_written()))
+        .map(|(idx, _)| idx);
+
+    if let Some(idx) = best_unclaimed {
+        let slot = &mut state.slots[idx];
+        slot.claimed = true;
+        slot.state = SegmentState::Active;
+        return Some(ClaimedSlot {
+            id: slot.id,
+            start: slot.start,
+            dynamic_end: slot.dynamic_end.clone(),
+            accepted_cursor: slot.accepted_cursor.clone(),
+            committed_offset: slot.committed_offset.clone(),
+            proven_live: slot.proven_live.clone(),
+        });
+    }
+
+    // 3. Dynamic work-stealing: split the active proven-live segment with the largest
+    //    remaining bytes so fast workers help rescue tail/slow segments.
+    if state.splits_done >= state.max_splits {
+        return None;
+    }
+
+    let victim = state
+        .slots
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, slot)| {
+            if !slot.claimed || !slot.proven_live.load(Ordering::Acquire) {
+                return None;
+            }
+            let cursor = slot
+                .accepted_cursor
+                .load(Ordering::SeqCst)
+                .max(slot.committed_offset.load(Ordering::SeqCst))
+                .max(slot.start);
+            let remaining = slot.end.saturating_add(1).saturating_sub(cursor);
+            if remaining < MIN_SPLIT_REMAINING {
+                return None;
+            }
+            Some((idx, cursor, remaining))
+        })
+        .max_by_key(|(_, _, remaining)| *remaining);
+
+    let (victim_idx, cursor, remaining) = victim?;
+    let old_end = state.slots[victim_idx].end;
+    let raw_mid = cursor.saturating_add(remaining / 2);
+    let mid = ((raw_mid.saturating_add(SPLIT_ALIGN - 1)) / SPLIT_ALIGN).saturating_mul(SPLIT_ALIGN);
+    if mid <= cursor
+        || mid > old_end
+        || mid.saturating_sub(cursor) < MIN_SPLIT_HALF
+        || old_end.saturating_add(1).saturating_sub(mid) < MIN_SPLIT_HALF
+    {
+        return None;
+    }
+
+    // Dekker SeqCst handshake with the victim's `PositionedSink`: shrink `dynamic_end`
+    // first, then re-read `accepted_cursor`. If the victim already raced past `mid`,
+    // restore `dynamic_end` and skip this split.
+    let victim_slot = &mut state.slots[victim_idx];
+    victim_slot
+        .dynamic_end
+        .store(mid.saturating_sub(1), Ordering::SeqCst);
+    let recheck = victim_slot.accepted_cursor.load(Ordering::SeqCst);
+    if recheck > mid {
+        victim_slot.dynamic_end.store(old_end, Ordering::SeqCst);
+        return None;
+    }
+
+    victim_slot.end = mid.saturating_sub(1);
+    victim_slot.synced_written = victim_slot.synced_written.min(victim_slot.length());
+
+    let new_id = state.next_id;
+    state.next_id = state.next_id.saturating_add(1);
+    state.splits_done = state.splits_done.saturating_add(1);
+
+    let new_slot = SegmentSlot {
+        id: new_id,
+        start: mid,
+        end: old_end,
+        dynamic_end: Arc::new(AtomicU64::new(old_end)),
+        accepted_cursor: Arc::new(AtomicU64::new(mid)),
+        committed_offset: Arc::new(AtomicU64::new(mid)),
+        synced_written: 0,
+        claimed: true,
+        proven_live: Arc::new(AtomicBool::new(false)),
+        state: SegmentState::Active,
+    };
+    let claimed = ClaimedSlot {
+        id: new_slot.id,
+        start: new_slot.start,
+        dynamic_end: new_slot.dynamic_end.clone(),
+        accepted_cursor: new_slot.accepted_cursor.clone(),
+        committed_offset: new_slot.committed_offset.clone(),
+        proven_live: new_slot.proven_live.clone(),
+    };
+    state.slots.insert(victim_idx + 1, new_slot);
+    Some(claimed)
+}
+
+fn has_potential_future_work(shared: &SharedMulti) -> bool {
+    if shared.finished.load(Ordering::Acquire) {
+        return false;
+    }
+    let state = lock_state(&shared.state);
+    if state.all_completed() {
+        return false;
+    }
+    if state
+        .slots
+        .iter()
+        .any(|s| !s.claimed && s.committed_written() < s.length())
+    {
+        return true;
+    }
+    if state.splits_done >= state.max_splits {
+        return false;
+    }
+    state.slots.iter().any(|s| {
+        if !s.claimed {
+            return false;
+        }
+        let cursor = s
+            .accepted_cursor
+            .load(Ordering::Acquire)
+            .max(s.committed_offset.load(Ordering::Acquire))
+            .max(s.start);
+        s.end.saturating_add(1).saturating_sub(cursor) >= MIN_SPLIT_REMAINING
+    })
+}
+
+fn finish_slot(shared: &SharedMulti, slot_id: u64, state_val: SegmentState) {
+    let mut state = lock_state(&shared.state);
+    if let Some(slot) = state.slot_mut(slot_id) {
+        slot.claimed = false;
+        slot.state = state_val;
+    }
+}
+
+fn release_slot_to_queue(shared: &SharedMulti, slot_id: u64) {
+    {
+        let mut state = lock_state(&shared.state);
+        if let Some(slot) = state.slot_mut(slot_id) {
+            slot.claimed = false;
+            slot.proven_live.store(false, Ordering::Release);
+            let committed = slot.committed_offset.load(Ordering::Acquire);
+            slot.accepted_cursor.store(committed, Ordering::Release);
+            if slot.committed_written() < slot.length() {
+                slot.state = SegmentState::Pending;
+            } else {
+                slot.state = SegmentState::Completed;
+            }
+        }
+    }
+    shared.work_notify.notify_waiters();
+}
+
+struct WorkerTask {
+    worker_slot: usize,
+    initial_slot_id: Option<u64>,
+    is_helper: bool,
     job_url: String,
     pinned_url: String,
     host: String,
@@ -606,31 +1001,61 @@ async fn run_segment_workers(
     writer: Arc<SegmentFileWriter>,
     map: SegmentMap,
 ) -> Result<(DownloadOutcome, SegmentMap), (DownloadError, SegmentMap)> {
-    let client = match download_client() {
-        Ok(client) => client,
-        Err(error) => return Err((error, map)),
-    };
-
     let host = host_key_for_budget(&ctx.resolved_url);
     let shared = Arc::new(SharedMulti {
-        map: Mutex::new(map.clone()),
-        synced_written: Mutex::new(map.segments.iter().map(|segment| segment.written).collect()),
+        state: Mutex::new(MultiState::from_map(&map, ctx.multi_max_segments)),
         active: AtomicU32::new(0),
+        healthy_workers: AtomicU32::new(0),
         reconnects: AtomicU32::new(ctx.job.reconnect_count),
+        window_bytes: AtomicU64::new(0),
+        dirty_bytes: AtomicU64::new(0),
+        finished: AtomicBool::new(false),
         window: Mutex::new(SpeedWindow {
             start: Instant::now(),
-            bytes: 0,
             eta: EtaSmoother::new(),
         }),
+        work_notify: Notify::new(),
     });
 
+    let incomplete_ids: Vec<u64> = {
+        let state = lock_state(&shared.state);
+        state
+            .slots
+            .iter()
+            .filter(|s| s.committed_written() < s.length())
+            .map(|s| s.id)
+            .collect()
+    };
+
+    if incomplete_ids.is_empty() {
+        return Ok((DownloadOutcome::Completed, map));
+    }
+
+    let total_remaining = map.total_bytes.saturating_sub(map.written_sum());
+    let max_useful_workers = (total_remaining / MIN_SEGMENT_SIZE).max(1) as usize;
+    let desired_workers = (ctx.multi_max_segments.max(1) as usize)
+        .min(max_useful_workers)
+        .max(incomplete_ids.len());
+
     let mut set = tokio::task::JoinSet::new();
-    for segment in &map.segments {
-        if segment.written >= segment.length() {
-            continue;
-        }
-        let task = SegmentTask {
-            index: segment.index,
+    for worker_slot in 0..desired_workers {
+        let client = match download_client_for_slot(worker_slot) {
+            Ok(client) => client,
+            Err(error) => {
+                shared.finished.store(true, Ordering::Release);
+                shared.work_notify.notify_waiters();
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                writer.wait_in_flight().await;
+                return Err((error, map));
+            }
+        };
+        let initial_slot_id = incomplete_ids.get(worker_slot).copied();
+        let is_helper = initial_slot_id.is_none();
+        let task = WorkerTask {
+            worker_slot,
+            initial_slot_id,
+            is_helper,
             job_url: ctx.job.url.clone(),
             pinned_url: ctx.resolved_url.clone(),
             host: host.clone(),
@@ -643,50 +1068,85 @@ async fn run_segment_workers(
             shared: shared.clone(),
             validators: ctx.job.validators.clone(),
         };
-        let client = client.clone();
-        set.spawn(async move { run_segment(client, task).await });
+        set.spawn(async move { run_worker(client, task).await });
     }
 
-    if set.is_empty() {
-        return Ok((DownloadOutcome::Completed, map));
-    }
+    let mut checkpoint_tick = tokio::time::interval(CHECKPOINT_INTERVAL);
+    checkpoint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate t=0 tick.
+    checkpoint_tick.tick().await;
 
     let mut first_error = None;
-    while let Some(result) = set.join_next().await {
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                if first_error.is_none() {
-                    first_error = Some(error);
+    loop {
+        tokio::select! {
+            next = set.join_next() => {
+                let Some(result) = next else {
+                    break;
+                };
+                match result {
+                    Ok(Ok(())) => {
+                        let all_done = lock_state(&shared.state).all_completed();
+                        if all_done {
+                            shared.finished.store(true, Ordering::Release);
+                            shared.work_notify.notify_waiters();
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                        shared.finished.store(true, Ordering::Release);
+                        shared.work_notify.notify_waiters();
+                        set.abort_all();
+                    }
+                    Err(join) if join.is_cancelled() => {}
+                    Err(join) => {
+                        if first_error.is_none() {
+                            first_error = Some(download_error(
+                                FailureCategory::Internal,
+                                format!("Segment worker failed: {join}"),
+                                false,
+                            ));
+                        }
+                        shared.finished.store(true, Ordering::Release);
+                        shared.work_notify.notify_waiters();
+                        set.abort_all();
+                    }
                 }
-                set.abort_all();
             }
-            Err(join) if join.is_cancelled() => {}
-            Err(join) => {
-                if first_error.is_none() {
-                    first_error = Some(download_error(
-                        FailureCategory::Internal,
-                        format!("Segment worker failed: {join}"),
-                        false,
-                    ));
+            _ = checkpoint_tick.tick(), if first_error.is_none() => {
+                if shared.dirty_bytes.load(Ordering::Relaxed) >= CHECKPOINT_MIN_DIRTY_BYTES {
+                    if let Ok(durable_map) = sync_writer_or_clamp(&writer, &shared).await {
+                        let _ = commit_multi_identity(ctx, &durable_map).await;
+                    }
                 }
-                set.abort_all();
             }
         }
     }
 
-    if let Err(error) = sync_writer_or_clamp(&writer, &shared).await {
+    shared.finished.store(true, Ordering::Release);
+    shared.work_notify.notify_waiters();
+    // Ensure every detached double-buffered `spawn_blocking` write completes before
+    // `sync_data` and before `drop(writer)` can release the OS file handle.
+    writer.wait_in_flight().await;
+
+    let sync_result = sync_writer_or_clamp(&writer, &shared).await;
+    if let Err(error) = &sync_result {
         if first_error.is_none() {
-            first_error = Some(error);
+            first_error = Some(error.clone());
         }
     }
 
-    let map = lock_map(&shared.map).clone();
+    let map = lock_state(&shared.state).snapshot_map();
     ctx.job.reconnect_count = shared.reconnects.load(Ordering::Relaxed);
     ctx.job.segment_map = Some(map.clone());
     ctx.job.downloaded_bytes = map.written_sum();
 
     if let Some(outcome) = control_outcome(&ctx.control) {
+        // A failed `sync_data` on Pause/Cancel must not persist the exit as clean.
+        if let Err(error) = sync_result {
+            return Err((error, map));
+        }
         return Ok((outcome, map));
     }
 
@@ -708,7 +1168,32 @@ async fn run_segment_workers(
     ))
 }
 
-async fn run_segment(client: reqwest::Client, task: SegmentTask) -> Result<(), DownloadError> {
+async fn run_worker(client: reqwest::Client, mut task: WorkerTask) -> Result<(), DownloadError> {
+    // Helper workers (spawned on resume when fewer segments than max_segments remain)
+    // wait to acquire a connection permit until a primary segment has proven 206 works
+    // and can actually be split.
+    if task.is_helper {
+        loop {
+            if control_outcome(&task.control).is_some()
+                || task.shared.finished.load(Ordering::Acquire)
+            {
+                return Ok(());
+            }
+            let mut notified = std::pin::pin!(task.shared.work_notify.notified());
+            notified.as_mut().enable();
+            if has_stealable_or_unclaimed(&task.shared) {
+                break;
+            }
+            if !has_potential_future_work(&task.shared) {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = notified.as_mut() => {}
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    }
+
     let permit = match task
         .budget
         .acquire_interruptible(&task.host, &task.control)
@@ -720,14 +1205,43 @@ async fn run_segment(client: reqwest::Client, task: SegmentTask) -> Result<(), D
 
     task.active_add();
     emit_progress(&task, false);
-    let result = run_segment_loop(&client, &task).await;
+    let mut counted_healthy = false;
+    let result = run_worker_loop(&client, &mut task, &mut counted_healthy).await;
+    if counted_healthy {
+        task.shared.healthy_workers.fetch_sub(1, Ordering::Relaxed);
+    }
     task.active_sub();
     emit_progress(&task, false);
     drop(permit);
     result
 }
 
-impl SegmentTask {
+fn has_stealable_or_unclaimed(shared: &SharedMulti) -> bool {
+    let state = lock_state(&shared.state);
+    if state
+        .slots
+        .iter()
+        .any(|s| !s.claimed && s.committed_written() < s.length())
+    {
+        return true;
+    }
+    if state.splits_done >= state.max_splits {
+        return false;
+    }
+    state.slots.iter().any(|s| {
+        if !s.claimed || !s.proven_live.load(Ordering::Acquire) {
+            return false;
+        }
+        let cursor = s
+            .accepted_cursor
+            .load(Ordering::Acquire)
+            .max(s.committed_offset.load(Ordering::Acquire))
+            .max(s.start);
+        s.end.saturating_add(1).saturating_sub(cursor) >= MIN_SPLIT_REMAINING
+    })
+}
+
+impl WorkerTask {
     fn active_add(&self) {
         self.shared.active.fetch_add(1, Ordering::Relaxed);
     }
@@ -737,53 +1251,83 @@ impl SegmentTask {
     }
 }
 
-async fn run_segment_loop(
+enum SlotOutcome {
+    Completed,
+    Control,
+    RetireWorker,
+}
+
+async fn run_worker_loop(
     client: &reqwest::Client,
-    task: &SegmentTask,
+    task: &mut WorkerTask,
+    counted_healthy: &mut bool,
 ) -> Result<(), DownloadError> {
+    loop {
+        if control_outcome(&task.control).is_some() || task.shared.finished.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+
+        let Some(claim) = claim_or_steal_work(&task.shared, task.initial_slot_id.take()) else {
+            return Ok(());
+        };
+
+        match run_claimed_slot(client, task, &claim, counted_healthy).await {
+            Ok(SlotOutcome::Completed) => {
+                finish_slot(&task.shared, claim.id, SegmentState::Completed);
+                emit_progress(task, false);
+                continue;
+            }
+            Ok(SlotOutcome::Control) => {
+                release_slot_to_queue(&task.shared, claim.id);
+                return Ok(());
+            }
+            Ok(SlotOutcome::RetireWorker) => {
+                release_slot_to_queue(&task.shared, claim.id);
+                return Ok(());
+            }
+            Err(error) => {
+                finish_slot(&task.shared, claim.id, SegmentState::Failed);
+                return Err(error);
+            }
+        }
+    }
+}
+
+async fn run_claimed_slot(
+    client: &reqwest::Client,
+    task: &WorkerTask,
+    claim: &ClaimedSlot,
+    counted_healthy: &mut bool,
+) -> Result<SlotOutcome, DownloadError> {
     let mut short_reconnects = 0u32;
+    let mut rate_limit_hits = 0u32;
+    let mut soft_recycles = 0u32;
 
     loop {
         if control_outcome(&task.control).is_some() {
-            return Ok(());
+            return Ok(SlotOutcome::Control);
         }
 
-        let (start, end, written) = {
-            let map = lock_map(&task.shared.map);
-            let segment = map.segments.get(task.index as usize).ok_or_else(|| {
-                download_error(
-                    FailureCategory::Internal,
-                    "Segment index missing from map.".into(),
-                    false,
-                )
-            })?;
-            (segment.start, segment.end, segment.written)
-        };
+        let current_end = claim.dynamic_end.load(Ordering::Acquire);
+        let committed = claim.committed_offset.load(Ordering::Acquire);
+        let written = committed.saturating_sub(claim.start);
+        let seg_len = current_end.saturating_sub(claim.start).saturating_add(1);
 
-        if written >= end.saturating_sub(start).saturating_add(1) {
-            mark_segment(&task.shared, task.index, |s| {
-                s.state = SegmentState::Completed;
-            });
-            return Ok(());
+        if written >= seg_len {
+            return Ok(SlotOutcome::Completed);
         }
 
-        {
-            let mut map = lock_map(&task.shared.map);
-            if let Some(segment) = map.segments.get_mut(task.index as usize) {
-                if segment.state != SegmentState::Completed {
-                    segment.state = SegmentState::Active;
-                }
-            }
-        }
+        let range_start = claim.start.saturating_add(written);
+        claim.accepted_cursor.store(range_start, Ordering::Release);
 
-        let range_start = start.saturating_add(written);
         let fetch = fetch_range(FetchRequest {
             client,
             job_url: &task.job_url,
             url: &task.pinned_url,
             range: RangeSpec::Closed {
                 start: range_start,
-                end,
+                end: current_end,
             },
             validators: &task.validators,
             handoff: task.handoff.as_ref(),
@@ -793,17 +1337,17 @@ async fn run_segment_loop(
         })
         .await;
 
-        let (response, range_status) = match fetch {
-            Ok(outcome) => (outcome.response, outcome.status),
-            Err(error) => match fail_or_reconnect(task, error, &mut short_reconnects).await {
+        let (response, range_status, retry_after) = match fetch {
+            Ok(outcome) => (outcome.response, outcome.status, outcome.retry_after),
+            Err(error) => match fail_or_reconnect(task, error, None, &mut short_reconnects).await {
                 Ok(true) => continue,
-                Ok(false) => return Ok(()),
+                Ok(false) => return Ok(SlotOutcome::Control),
                 Err(error) => return Err(error),
             },
         };
 
         if control_outcome(&task.control).is_some() {
-            return Ok(());
+            return Ok(SlotOutcome::Control);
         }
 
         // A 206 is about to be written at this offset. Name a non-identity
@@ -811,72 +1355,94 @@ async fn run_segment_loop(
         if matches!(range_status, RangeStatus::Partial { .. }) {
             if let Err(error) = reject_encoded_body(response.headers()) {
                 if control_outcome(&task.control).is_some() {
-                    return Ok(());
+                    return Ok(SlotOutcome::Control);
                 }
-                mark_segment(&task.shared, task.index, |segment| {
-                    segment.state = SegmentState::Failed;
-                });
                 return Err(error);
             }
         }
 
+        let is_rate_limited = matches!(
+            range_status,
+            RangeStatus::Other {
+                status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
+                ..
+            }
+        );
+
         if let Err(error) = classify_segment_status(
             &range_status,
             range_start,
-            end,
+            current_end,
             task.validators.expected_size,
         ) {
-            if error.retryable && try_segment_reconnect(task, &error, &mut short_reconnects).await?
+            // Adaptive concurrency backoff: if the server is rate-limiting excess
+            // connections while sibling workers are actively downloading, gracefully
+            // retire this excess worker and return the segment to the queue instead
+            // of exhausting retries and aborting healthy siblings.
+            if is_rate_limited
+                && task.shared.active.load(Ordering::Relaxed) > 1
+                && task.shared.healthy_workers.load(Ordering::Relaxed) >= 1
+            {
+                rate_limit_hits = rate_limit_hits.saturating_add(1);
+                if rate_limit_hits >= RATE_LIMIT_HITS_BEFORE_RETIRE {
+                    return Ok(SlotOutcome::RetireWorker);
+                }
+            }
+            if error.retryable
+                && try_segment_reconnect(task, &error, retry_after, &mut short_reconnects).await?
             {
                 continue;
             }
             if control_outcome(&task.control).is_some() {
-                return Ok(());
+                return Ok(SlotOutcome::Control);
             }
-            mark_segment(&task.shared, task.index, |s| {
-                s.state = SegmentState::Failed;
-            });
             return Err(error);
         }
+
+        rate_limit_hits = 0;
 
         // Honor a shorter 206. The next loop requests the remainder.
         let response_end = match range_status {
             RangeStatus::Partial { end: got, .. } => got,
-            _ => end,
+            _ => current_end,
         };
 
-        match stream_segment(response, task, range_start, response_end).await {
-            Ok(true) => {
-                let complete = {
-                    let map = lock_map(&task.shared.map);
-                    map.segments
-                        .get(task.index as usize)
-                        .is_some_and(|segment| segment.written >= segment.length())
-                };
-                if complete {
-                    mark_segment(&task.shared, task.index, |s| {
-                        s.state = SegmentState::Completed;
-                    });
-                    emit_progress(task, false);
-                    return Ok(());
+        let can_soft_recycle = soft_recycles < MAX_SOFT_RECYCLES;
+        match stream_segment(
+            response,
+            task,
+            claim,
+            range_start,
+            response_end,
+            counted_healthy,
+            can_soft_recycle,
+        )
+        .await
+        {
+            Ok(StreamSegmentEnd::Done) => {
+                let latest_end = claim.dynamic_end.load(Ordering::Acquire);
+                let latest_committed = claim.committed_offset.load(Ordering::Acquire);
+                let latest_len = latest_end.saturating_sub(claim.start).saturating_add(1);
+                if latest_committed.saturating_sub(claim.start) >= latest_len {
+                    return Ok(SlotOutcome::Completed);
                 }
                 short_reconnects = 0;
                 continue;
             }
-            Ok(false) => return Ok(()),
+            Ok(StreamSegmentEnd::Recycled) => {
+                soft_recycles = soft_recycles.saturating_add(1);
+                short_reconnects = 0;
+                continue;
+            }
+            Ok(StreamSegmentEnd::Control) => return Ok(SlotOutcome::Control),
             Err(error) => {
-                let wrote = {
-                    let map = lock_map(&task.shared.map);
-                    map.segments
-                        .get(task.index as usize)
-                        .is_some_and(|segment| segment.written > written)
-                };
-                if wrote {
+                let latest_committed = claim.committed_offset.load(Ordering::Acquire);
+                if latest_committed > range_start {
                     short_reconnects = 0;
                 }
-                match fail_or_reconnect(task, error, &mut short_reconnects).await {
+                match fail_or_reconnect(task, error, None, &mut short_reconnects).await {
                     Ok(true) => continue,
-                    Ok(false) => return Ok(()),
+                    Ok(false) => return Ok(SlotOutcome::Control),
                     Err(error) => return Err(error),
                 }
             }
@@ -885,77 +1451,147 @@ async fn run_segment_loop(
 }
 
 async fn fail_or_reconnect(
-    task: &SegmentTask,
+    task: &WorkerTask,
     error: DownloadError,
+    retry_after: Option<Duration>,
     short_reconnects: &mut u32,
 ) -> Result<bool, DownloadError> {
     if control_outcome(&task.control).is_some() {
         return Ok(false);
     }
-    if try_segment_reconnect(task, &error, short_reconnects).await? {
+    if try_segment_reconnect(task, &error, retry_after, short_reconnects).await? {
         return Ok(true);
     }
     if control_outcome(&task.control).is_some() {
         return Ok(false);
     }
-    mark_segment(&task.shared, task.index, |s| {
-        s.state = SegmentState::Failed;
-    });
     Err(error)
+}
+
+enum StreamSegmentEnd {
+    Done,
+    Recycled,
+    Control,
 }
 
 async fn stream_segment(
     response: reqwest::Response,
-    task: &SegmentTask,
+    task: &WorkerTask,
+    claim: &ClaimedSlot,
     offset: u64,
     end: u64,
-) -> Result<bool, DownloadError> {
-    let mut sink = PositionedSink::new(task.writer.clone(), offset, end);
+    counted_healthy: &mut bool,
+    can_soft_recycle: bool,
+) -> Result<StreamSegmentEnd, DownloadError> {
+    let mut sink = PositionedSink::new(task.writer.clone(), offset, end).with_coordination(
+        claim.dynamic_end.clone(),
+        claim.accepted_cursor.clone(),
+        claim.committed_offset.clone(),
+    );
+    let recycle_flag = AtomicBool::new(false);
     let mut last_progress = Instant::now();
+    let mut since_progress_check = 0u64;
+    let mut seg_window_start = Instant::now();
+    let mut seg_window_bytes = 0u64;
     let mut written_at = offset;
-    let result = stream_body(
+    let mut marked_live = claim.proven_live.load(Ordering::Relaxed);
+
+    let result = stream_body_interruptible(
         response,
         &mut sink,
         &task.control,
+        Some(&recycle_flag),
         task.limiter.as_ref(),
         |n| {
             written_at = written_at.saturating_add(n);
+            seg_window_bytes = seg_window_bytes.saturating_add(n);
             record_window_bytes(&task.shared, n);
-            {
-                let mut map = lock_map(&task.shared.map);
-                if let Some(segment) = map.segments.get_mut(task.index as usize) {
-                    segment.written = written_at
-                        .saturating_sub(segment.start)
-                        .min(segment.length());
-                    if segment.written >= segment.length() {
-                        segment.state = SegmentState::Completed;
+            if n > 0 && !marked_live {
+                marked_live = true;
+                claim.proven_live.store(true, Ordering::Release);
+                task.shared.work_notify.notify_waiters();
+            }
+            if n > 0 && !*counted_healthy {
+                *counted_healthy = true;
+                task.shared.healthy_workers.fetch_add(1, Ordering::Relaxed);
+            }
+
+            since_progress_check = since_progress_check.saturating_add(n);
+            if n == 0 || since_progress_check >= 256 * 1024 {
+                since_progress_check = 0;
+                if last_progress.elapsed() >= PROGRESS_INTERVAL {
+                    emit_progress(task, true);
+                    last_progress = Instant::now();
+
+                    // Slow-outlier connection detection: if this single TCP stream is
+                    // crawling >20x slower than healthy sibling streams on an unlimited
+                    // connection, recycle it cleanly to escape a degraded path/edge.
+                    if can_soft_recycle
+                        && !task.limiter.is_limited()
+                        && seg_window_start.elapsed() >= SLOW_OUTLIER_WINDOW
+                    {
+                        let elapsed = seg_window_start.elapsed().as_secs_f64().max(0.001);
+                        let seg_bps = (seg_window_bytes as f64 / elapsed) as u64;
+                        let active = task.shared.active.load(Ordering::Relaxed) as u64;
+                        let current_end = claim.dynamic_end.load(Ordering::Acquire);
+                        let remaining = current_end.saturating_add(1).saturating_sub(written_at);
+                        if active > 1
+                            && remaining >= SLOW_OUTLIER_MIN_REMAINING
+                            && seg_bps < SLOW_OUTLIER_MAX_BPS
+                        {
+                            let peer_avg =
+                                last_smoothed(&task.shared).0.unwrap_or(0) / active.max(1);
+                            if peer_avg >= SLOW_OUTLIER_PEER_FLOOR_BPS
+                                && seg_bps.saturating_mul(20) < peer_avg
+                            {
+                                recycle_flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        seg_window_start = Instant::now();
+                        seg_window_bytes = 0;
                     }
                 }
-            }
-            if last_progress.elapsed() >= PROGRESS_INTERVAL {
-                emit_progress(task, true);
-                last_progress = Instant::now();
             }
         },
     )
     .await;
 
     match result {
-        Ok(StreamEnd::Control(outcome)) => {
-            if matches!(outcome, DownloadOutcome::Paused) {
-                sync_writer_or_clamp(&task.writer, &task.shared).await?;
-            }
+        Ok(StreamEnd::Control(_outcome)) => {
             emit_progress(task, false);
-            Ok(false)
+            Ok(StreamSegmentEnd::Control)
         }
-        Ok(StreamEnd::Exhausted { .. }) => Ok(true),
+        Ok(StreamEnd::Exhausted { .. }) => {
+            if recycle_flag.load(Ordering::Relaxed) {
+                Ok(StreamSegmentEnd::Recycled)
+            } else {
+                Ok(StreamSegmentEnd::Done)
+            }
+        }
         Err(error) => Err(error),
     }
 }
 
+fn multi_reconnect_delay(
+    attempt_1_based: u32,
+    worker_slot: usize,
+    retry_after: Option<Duration>,
+) -> Duration {
+    let base = reconnect_backoff(attempt_1_based);
+    // Deterministic per-slot spread (0%..+30%) avoids lockstep thundering herd.
+    let spread_pct = ((worker_slot as u64 * 7 + attempt_1_based as u64 * 13) % 31) as u64;
+    let base_ms = base.as_millis() as u64;
+    let jittered = Duration::from_millis(base_ms + (base_ms * spread_pct) / 100);
+    match retry_after {
+        Some(ra) => jittered.max(ra),
+        None => jittered,
+    }
+}
+
 async fn try_segment_reconnect(
-    task: &SegmentTask,
+    task: &WorkerTask,
     error: &DownloadError,
+    retry_after: Option<Duration>,
     short_reconnects: &mut u32,
 ) -> Result<bool, DownloadError> {
     if *short_reconnects >= RECONNECT_MAX
@@ -969,17 +1605,22 @@ async fn try_segment_reconnect(
     }
 
     let next = *short_reconnects + 1;
-    if sleep_interruptible(&task.control, reconnect_backoff(next))
-        .await
-        .is_some()
-    {
+    let delay = multi_reconnect_delay(next, task.worker_slot, retry_after);
+    if sleep_interruptible(&task.control, delay).await.is_some() {
         return Ok(false);
     }
 
     *short_reconnects = next;
     let total = task.shared.reconnects.fetch_add(1, Ordering::Relaxed) + 1;
-    emit_progress(task, false);
-    (task.on_progress)(TransferEvent::Tick(reconnect_progress_tick(total)));
+    if task.shared.active.load(Ordering::Relaxed) <= 1 {
+        emit_progress(task, false);
+        (task.on_progress)(TransferEvent::Tick(reconnect_progress_tick(total)));
+    } else {
+        (task.on_progress)(TransferEvent::Tick(ProgressTick {
+            reconnect_count: Some(total),
+            ..Default::default()
+        }));
+    }
     Ok(true)
 }
 
@@ -993,32 +1634,22 @@ fn reconnect_progress_tick(reconnect_count: u32) -> ProgressTick {
     }
 }
 
-fn mark_segment(shared: &SharedMulti, index: u32, f: impl FnOnce(&mut super::segment::Segment)) {
-    let mut map = lock_map(&shared.map);
-    if let Some(segment) = map.segments.get_mut(index as usize) {
-        f(segment);
-    }
-}
-
-fn emit_progress(task: &SegmentTask, sample_window: bool) {
+fn emit_progress(task: &WorkerTask, sample_window: bool) {
     let (downloaded, total, written) = {
-        let map = lock_map(&task.shared.map);
-        let downloaded = map.written_sum();
-        let total = map.total_bytes;
-        let written = map.segments.iter().map(|segment| segment.written).collect();
-        (downloaded, total, written)
+        let state = lock_state(&task.shared.state);
+        state.live_progress()
     };
     let remaining = total.saturating_sub(downloaded);
     let (speed, eta) = if sample_window {
-        take_due_sample(&task.shared, remaining)
-            .map(|(s, e)| {
-                if s == 0 {
-                    (Some(0), Some(0))
-                } else {
-                    (Some(s), Some(e))
-                }
-            })
-            .unwrap_or_else(|| last_smoothed(&task.shared))
+        let Some((s, e)) = take_due_sample(&task.shared, remaining) else {
+            // Another worker already published a sample within PROGRESS_INTERVAL.
+            return;
+        };
+        if s == 0 {
+            (Some(0), Some(0))
+        } else {
+            (Some(s), Some(e))
+        }
     } else {
         last_smoothed(&task.shared)
     };
@@ -2523,18 +3154,23 @@ Content-Length: {}\r\n\
             preallocated: false,
         };
         let shared = Arc::new(SharedMulti {
-            map: Mutex::new(map),
-            synced_written: Mutex::new(vec![0]),
+            state: Mutex::new(MultiState::from_map(&map, 1)),
             active: AtomicU32::new(0),
+            healthy_workers: AtomicU32::new(0),
             reconnects: AtomicU32::new(0),
+            window_bytes: AtomicU64::new(0),
+            dirty_bytes: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
             window: Mutex::new(SpeedWindow {
                 start: Instant::now(),
-                bytes: 0,
                 eta: EtaSmoother::new(),
             }),
+            work_notify: Notify::new(),
         });
-        let task = SegmentTask {
-            index: 0,
+        let task = WorkerTask {
+            worker_slot: 0,
+            initial_slot_id: Some(0),
+            is_helper: false,
             job_url: url.clone(),
             pinned_url: url,
             host: host_key_for_budget("http://127.0.0.1/file.bin"),
@@ -2550,8 +3186,8 @@ Content-Length: {}\r\n\
                 ..ContentValidators::default()
             },
         };
-        let client = download_client().expect("client");
-        let err = run_segment(client, task)
+        let client = crate::download::client::download_client().expect("client");
+        let err = run_worker(client, task)
             .await
             .expect_err("gzip 206 must fail before classify_segment_status");
         server.abort();
@@ -2564,7 +3200,7 @@ Content-Length: {}\r\n\
             "pre-check must win over classify_segment_status, which would report \
              Unexpected resume range (got 1-15, expected 0-15). Use Restart."
         );
-        let written = lock_map(&shared.map).segments[0].written;
+        let written = lock_state(&shared.state).snapshot_map().segments[0].written;
         assert_eq!(written, 0, "segment writer must not receive payload bytes");
         assert_eq!(
             std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
@@ -2677,6 +3313,325 @@ Content-Length: 15\r\n\r\n"
             std::fs::read(&temp).unwrap_or_default(),
             part,
             "the written prefix must stay byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn multi_reconnect_delay_spreads_workers_and_respects_retry_after() {
+        let d0 = multi_reconnect_delay(1, 0, None);
+        let d1 = multi_reconnect_delay(1, 1, None);
+        let d2 = multi_reconnect_delay(1, 2, None);
+        assert!(d0 >= Duration::from_millis(200));
+        assert_ne!(d0, d1, "adjacent workers should jitter apart");
+        assert_ne!(d1, d2, "adjacent workers should jitter apart");
+
+        let honored = multi_reconnect_delay(1, 0, Some(Duration::from_secs(5)));
+        assert_eq!(honored, Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn work_stealing_rescues_slow_segment_and_assembles_exact_file() {
+        let total = 8 * MIN_SEGMENT_SIZE as usize;
+        let body: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let expected_sha = sha256_hex(&body);
+        let range_gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let range_gets_srv = range_gets.clone();
+        let payload = Arc::new(body.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let payload = payload.clone();
+                let range_gets = range_gets_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut collected = Vec::new();
+                    loop {
+                        let n = match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        collected.extend_from_slice(&buf[..n]);
+                        if collected.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&collected);
+                    if req.starts_with("HEAD ") {
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+                    let Some((start, end_opt)) = parse_test_range(&req) else {
+                        return;
+                    };
+                    let start = start as usize;
+                    let end = end_opt.map(|e| e as usize).unwrap_or(payload.len() - 1);
+                    let is_probe = start == end && start <= 1;
+                    if !is_probe {
+                        range_gets.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let slice = &payload[start..=end];
+                    let reply = format!(
+                        "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
+                        payload.len(),
+                        slice.len()
+                    );
+                    if socket.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // Throttle ONLY the initial segment 0 request (start == 0 and length > 1).
+                    // Stolen sub-segments (start > 0) serve at full speed!
+                    if start == 0 && !is_probe {
+                        for chunk in slice.chunks(32 * 1024) {
+                            if socket.write_all(chunk).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(35)).await;
+                        }
+                    } else {
+                        let _ = socket.write_all(slice).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rusticdl-steal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TestDir(dir.clone());
+        let target = dir.join("out.bin");
+        let temp = PathBuf::from(format!("{}.part", target.display()));
+        let mut job = Job::new(
+            format!("http://{addr}/file.bin"),
+            "out.bin".into(),
+            target.clone(),
+            temp,
+        );
+        job.expected_sha256 = Some(expected_sha);
+
+        let ctx = test_ctx(job, Arc::new(|_| {}), None, 4);
+        let outcome = tokio::time::timeout(Duration::from_secs(15), run_transfer(ctx))
+            .await
+            .expect("work stealing must finish promptly")
+            .expect("transfer must succeed with valid sha256");
+        server.abort();
+
+        assert!(matches!(outcome, DownloadOutcome::Completed));
+        assert_eq!(std::fs::read(&target).unwrap(), body);
+        assert!(
+            range_gets.load(Ordering::Relaxed) > 4,
+            "expected dynamic work-stealing to split slow segment (>4 GETs), got {}",
+            range_gets.load(Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_concurrency_backoff_completes_under_host_429_cap() {
+        let total = 4 * MIN_SEGMENT_SIZE as usize;
+        let body: Vec<u8> = (0..total).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+        let payload = Arc::new(body.clone());
+        let in_flight_body = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rejected_429 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let in_flight_srv = in_flight_body.clone();
+        let rejected_srv = rejected_429.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let payload = payload.clone();
+                let in_flight = in_flight_srv.clone();
+                let rejected = rejected_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut collected = Vec::new();
+                    loop {
+                        let n = match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        collected.extend_from_slice(&buf[..n]);
+                        if collected.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&collected);
+                    if req.starts_with("HEAD ") {
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+                    let Some((start, end_opt)) = parse_test_range(&req) else {
+                        return;
+                    };
+                    let start = start as usize;
+                    let end = end_opt.map(|e| e as usize).unwrap_or(payload.len() - 1);
+                    let is_probe = start == end && start <= 1;
+                    if !is_probe {
+                        let prev = in_flight.fetch_add(1, Ordering::AcqRel);
+                        if prev >= 2 {
+                            in_flight.fetch_sub(1, Ordering::AcqRel);
+                            rejected.fetch_add(1, Ordering::Relaxed);
+                            let reply = "HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                            let _ = socket.write_all(reply.as_bytes()).await;
+                            let _ = socket.shutdown().await;
+                            return;
+                        }
+                    }
+                    let slice = &payload[start..=end];
+                    let reply = format!(
+                        "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
+                        payload.len(),
+                        slice.len()
+                    );
+                    if socket.write_all(reply.as_bytes()).await.is_ok() {
+                        if !is_probe {
+                            // Hold accepted body streams briefly so excess connections reliably hit the 2-conn cap.
+                            for chunk in slice.chunks(128 * 1024) {
+                                if socket.write_all(chunk).await.is_err() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                        } else {
+                            let _ = socket.write_all(slice).await;
+                        }
+                    }
+                    if !is_probe {
+                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rusticdl-429-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TestDir(dir.clone());
+        let target = dir.join("out.bin");
+        let temp = PathBuf::from(format!("{}.part", target.display()));
+        let job = Job::new(
+            format!("http://{addr}/file.bin"),
+            "out.bin".into(),
+            target.clone(),
+            temp,
+        );
+
+        // Request 4 segments against a host that strictly allows only 2 concurrent streams.
+        let ctx = test_ctx(job, Arc::new(|_| {}), None, 4);
+        let outcome = tokio::time::timeout(Duration::from_secs(15), run_transfer(ctx))
+            .await
+            .expect("adaptive backoff must finish without hanging")
+            .expect("transfer must succeed despite 429 cap on excess connections");
+        server.abort();
+
+        assert!(matches!(outcome, DownloadOutcome::Completed));
+        assert_eq!(std::fs::read(&target).unwrap(), body);
+        assert!(
+            rejected_429.load(Ordering::Relaxed) > 0,
+            "server should have rejected excess connections with 429"
+        );
+    }
+
+    #[tokio::test]
+    async fn high_throughput_multi_segment_transfer_integrity() {
+        let total = 32 * 1024 * 1024usize;
+        let body: Vec<u8> = (0..total).map(|i| ((i * 13 + 3) % 251) as u8).collect();
+        let expected_sha = sha256_hex(&body);
+        let payload = Arc::new(body);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = socket.set_nodelay(true);
+                let payload = payload.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut collected = Vec::new();
+                    loop {
+                        let n = match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        collected.extend_from_slice(&buf[..n]);
+                        if collected.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&collected);
+                    if req.starts_with("HEAD ") {
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+                    let Some((start, end_opt)) = parse_test_range(&req) else {
+                        return;
+                    };
+                    let start = start as usize;
+                    let end = end_opt.map(|e| e as usize).unwrap_or(payload.len() - 1);
+                    let slice = &payload[start..=end];
+                    let reply = format!(
+                        "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
+                        payload.len(),
+                        slice.len()
+                    );
+                    if socket.write_all(reply.as_bytes()).await.is_ok() {
+                        let _ = socket.write_all(slice).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rusticdl-thru-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TestDir(dir.clone());
+        let target = dir.join("out.bin");
+        let temp = PathBuf::from(format!("{}.part", target.display()));
+        let mut job = Job::new(
+            format!("http://{addr}/big.bin"),
+            "out.bin".into(),
+            target.clone(),
+            temp,
+        );
+        job.expected_sha256 = Some(expected_sha);
+
+        let started = Instant::now();
+        let ctx = test_ctx(job, Arc::new(|_| {}), None, 8);
+        let outcome = run_transfer(ctx).await.expect("32 MiB multi transfer");
+        let elapsed = started.elapsed();
+        server.abort();
+
+        assert!(matches!(outcome, DownloadOutcome::Completed));
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), total as u64);
+        eprintln!(
+            "32 MiB 8-segment loopback transfer + SHA-256 verify finished in {:?} ({:.1} MiB/s)",
+            elapsed,
+            (total as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64().max(0.0001)
         );
     }
 }

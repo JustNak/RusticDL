@@ -6,8 +6,9 @@ Everything below is for people who want to compile RusticDL themselves, hack on 
 
 | Tool | Notes |
 | --- | --- |
-| **Rust stable** | Install via [rustup](https://rustup.rs/) (rustc 1.89+ on Linux) |
+| **Rust stable** | Install via [rustup](https://rustup.rs/) (rustc 1.89+ on Linux/macOS) |
 | **Windows C++ build tools** | Visual Studio Build Tools with the “Desktop development with C++” workload (needed by GPUI / native graphics) |
+| **macOS Xcode CLI tools** | `xcode-select --install` (macOS 12+ / Apple Silicon) |
 | **Linux link libs** | `libstdc++`, `libxcb`, `libxkbcommon`, `libxkbcommon-x11` |
 | **Node.js 20+** | Only if you build the browser extension |
 | **npm** | Comes with Node |
@@ -110,6 +111,15 @@ powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
 Output: `dist-release/RusticDL-windows-x64-setup.exe` (plus the packager’s `rusticdl_*_x64-setup.exe` name) and `dist-release/SHA256SUMS.windows` (GNU sha256sum line for setup.exe). Release CI merges that line into `SHA256SUMS` after the Linux tarball hash so both coexist.
 
 Packager config lives in `[package.metadata.packager]` in `Cargo.toml`, with a custom NSIS template at `installer/nsis/installer.nsi` that registers/unregisters the native messaging host on install/uninstall.
+
+## Build the macOS app bundle
+
+```bash
+MACOSX_DEPLOYMENT_TARGET=12.0 cargo build --release -p rusticdl -p rusticdl-native-host -p rusticdl-updater
+bash scripts/package-macos.sh
+```
+
+Output: `dist-release/RusticDL-macos-arm64.tar.gz` (contains `RusticDL.app` + `install-macos.sh`) and `dist-release/SHA256SUMS.macos`.
 
 ## Build the Linux tarball
 

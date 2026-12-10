@@ -12,7 +12,7 @@ repository = "https://github.com/JustNak/RusticDL"
 homepage = "https://github.com/JustNak/RusticDL"
 readme = "README.md"
 authors = ["JustNak"]
-keywords = ["download-manager", "http", "gpui", "windows", "linux"]
+keywords = ["download-manager", "gpui", "windows", "linux", "macos"]
 categories = ["network-programming", "gui"]
 
 [package.metadata.winresource]
@@ -70,6 +70,7 @@ windows = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_SystemServices",

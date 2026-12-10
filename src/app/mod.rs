@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     canvas, div, point, prelude::FluentBuilder, px, size, AppContext, Bounds, Context, Corners,
     Entity, Focusable, InteractiveElement, IntoElement, KeyDownEvent, KeystrokeEvent, MouseButton,
-    MouseDownEvent, NavigationDirection, ParentElement, Render, Styled, Window, WindowHandle,
+    MouseDownEvent, NavigationDirection, ParentElement, Render, Styled, Subscription, Window,
+    WindowHandle,
 };
 use gpui_component::{
     h_flex,
@@ -43,7 +44,8 @@ use gpui_component::{
 };
 
 use crate::appearance::{
-    apply_appearance, film_grain_image, noise_enabled, vignette_edge_alpha, vignette_enabled,
+    apply_appearance, clear_film_grain_cache, film_grain_image_with_eviction, noise_enabled,
+    vignette_edge_alpha, vignette_enabled,
 };
 use crate::download::{EngineEvent, EngineHandle, FileTypeKind, Job};
 use crate::extension_settings::ExtensionIntegrationSettings;
@@ -54,97 +56,41 @@ use crate::settings::{
     AccentPreset, Settings, MAX_NOISE_INTENSITY, MAX_VIGNETTE_INTENSITY, MAX_WINDOW_TRANSPARENCY,
 };
 use crate::startup::launched_minimized;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use crate::tray::show_main_window;
 use crate::tray::{main_window_hwnd, SystemTray, TrayEvent};
 use crate::updater::UpdateInfo;
 use toast::Toast;
 use widgets::render_vignette_overlay;
 
-pub struct DownloadApp {
-    jobs: Arc<Vec<Job>>,
-    latest_jobs: Arc<Vec<Job>>,
-    settings: Settings,
-    paths: AppPaths,
-    engine: EngineHandle,
-    ipc: IpcBridge,
-    filter: FilterKind,
-    selected_ids: Vec<String>,
-    selection_anchor_id: Option<String>,
-    last_ui_update: Instant,
-    pending_jobs: Option<Arc<Vec<Job>>>,
-    pending_toast: Option<String>,
-    toasts: Vec<Toast>,
-    next_toast_id: u64,
-    search_input: Entity<InputState>,
-    dir_input: Entity<InputState>,
-    concurrent_input: Entity<InputState>,
-    retry_input: Entity<InputState>,
-    speed_input: Entity<InputState>,
-    multi_max_segments_input: Entity<InputState>,
-    multi_min_mib_input: Entity<InputState>,
-    max_total_connections_input: Entity<InputState>,
-    max_connections_per_host_input: Entity<InputState>,
-    draft_multi_connection_enabled: bool,
-    excluded_hosts_input: Entity<InputState>,
-    captured_extensions_input: Entity<InputState>,
-    category_folder_inputs: [Entity<InputState>; FileTypeKind::COUNT],
-    extension_settings_dirty: bool,
-    extension_committed: ExtensionIntegrationSettings,
-    extension_text_inputs_stale: bool,
-    noise_slider: Entity<SliderState>,
-    opacity_slider: Entity<SliderState>,
-    hue_slider: Entity<SliderState>,
-    sat_slider: Entity<SliderState>,
-    light_slider: Entity<SliderState>,
-    vignette_slider: Entity<SliderState>,
-    applied_window_transparency: Option<u8>,
-    window_layout_dirty: bool,
-    last_window_layout_save: Instant,
-    browser_watch_complete_ids: Vec<String>,
-    update_busy: bool,
-    update_check_gen: u64,
-    available_update: Option<UpdateInfo>,
-    update_toast_id: Option<u64>,
-    pending_whats_new: Option<PendingWhatsNew>,
-    pending_show_whats_new: bool,
-    system_tray: Option<SystemTray>,
-    force_quit: bool,
-    no_tray_hide_notified: bool,
-    window_hidden_to_tray: bool,
-    main_hwnd: isize,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    main_window: Option<gpui::AnyWindowHandle>,
-    tray_retry_after: Option<Instant>,
-    pending_tray_show: bool,
-    pending_balloon_click: Option<u64>,
-    os_notify_buffer: OsNotifyBuffer,
-    balloon_contexts: BalloonContextMap,
-    last_clipboard_urls_key: Option<u64>,
-    settings_category: SettingsCategory,
-    settings_return_filter: FilterKind,
-    /// Confirm / Progress / Complete HUD windows. Tray hide closes leftovers;
-    /// new Confirm / Progress may still open while the main window is SW_HIDE.
-    capture_windows: Vec<WindowHandle<Root>>,
+/// Lazily constructed Settings form entities + subscriptions.
+///
+/// Allocated on demand when entering Settings and dropped immediately on leave
+/// so ~60 GPUI entities (17 `InputState`s + child cursors/menus + 6 sliders)
+/// consume zero memory during queue viewing and tray-hidden idle.
+pub(crate) struct SettingsForm {
+    pub(crate) dir_input: Entity<InputState>,
+    pub(crate) concurrent_input: Entity<InputState>,
+    pub(crate) retry_input: Entity<InputState>,
+    pub(crate) speed_input: Entity<InputState>,
+    pub(crate) multi_max_segments_input: Entity<InputState>,
+    pub(crate) multi_min_mib_input: Entity<InputState>,
+    pub(crate) max_total_connections_input: Entity<InputState>,
+    pub(crate) max_connections_per_host_input: Entity<InputState>,
+    pub(crate) excluded_hosts_input: Entity<InputState>,
+    pub(crate) captured_extensions_input: Entity<InputState>,
+    pub(crate) category_folder_inputs: [Entity<InputState>; FileTypeKind::COUNT],
+    pub(crate) noise_slider: Entity<SliderState>,
+    pub(crate) opacity_slider: Entity<SliderState>,
+    pub(crate) hue_slider: Entity<SliderState>,
+    pub(crate) sat_slider: Entity<SliderState>,
+    pub(crate) light_slider: Entity<SliderState>,
+    pub(crate) vignette_slider: Entity<SliderState>,
+    _subscriptions: Vec<Subscription>,
 }
 
-impl DownloadApp {
-    pub fn new(
-        jobs: Vec<Job>,
-        settings: Settings,
-        paths: AppPaths,
-        engine: EngineHandle,
-        event_rx: async_channel::Receiver<EngineEvent>,
-        ipc: IpcBridge,
-        state_load_error: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search name, URL, or path…")
-                .clean_on_escape()
-        });
+impl SettingsForm {
+    fn new(settings: &Settings, window: &mut Window, cx: &mut Context<DownloadApp>) -> Self {
         let dir_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Download directory")
@@ -236,13 +182,7 @@ impl DownloadApp {
                 .default_value(settings.vignette_intensity as f32)
         });
 
-        cx.subscribe(&search_input, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                cx.notify();
-            }
-        })
-        .detach();
-
+        let mut subscriptions = Vec::with_capacity(16 + FileTypeKind::COUNT);
         for input in [
             &concurrent_input,
             &retry_input,
@@ -255,72 +195,191 @@ impl DownloadApp {
             &captured_extensions_input,
             &dir_input,
         ] {
-            cx.subscribe(input, |_, _, event: &InputEvent, cx| {
+            subscriptions.push(cx.subscribe(input, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
-            })
-            .detach();
+            }));
         }
         for input in &category_folder_inputs {
-            cx.subscribe(input, |_, _, event: &InputEvent, cx| {
+            subscriptions.push(cx.subscribe(input, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
-            })
-            .detach();
+            }));
         }
 
-        cx.subscribe(&noise_slider, |this, _, event: &SliderEvent, cx| {
-            let SliderEvent::Change(v) = event;
-            this.settings.noise_intensity = v.start().round().clamp(0.0, 100.0) as u8;
-            cx.notify();
-        })
-        .detach();
+        subscriptions.push(
+            cx.subscribe(&noise_slider, |this, _, event: &SliderEvent, cx| {
+                let SliderEvent::Change(v) = event;
+                this.settings.noise_intensity = v.start().round().clamp(0.0, 100.0) as u8;
+                cx.notify();
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&opacity_slider, |this, _, event: &SliderEvent, cx| {
+                let SliderEvent::Change(v) = event;
+                this.settings.window_transparency = v.start().round().clamp(0.0, 100.0) as u8;
+                // Window chrome (layered alpha) is applied on the next frame via
+                // sync_window_chrome; theme accents stay as-is.
+                cx.notify();
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&hue_slider, |this, _, event: &SliderEvent, cx| {
+                let SliderEvent::Change(v) = event;
+                this.settings.accent_hue = v.start().rem_euclid(360.0);
+                if this.settings.accent_preset == AccentPreset::Custom {
+                    apply_appearance(&this.settings, None, cx);
+                }
+                cx.notify();
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&sat_slider, |this, _, event: &SliderEvent, cx| {
+                let SliderEvent::Change(v) = event;
+                this.settings.accent_saturation = v.start().clamp(0.0, 100.0);
+                if this.settings.accent_preset == AccentPreset::Custom {
+                    apply_appearance(&this.settings, None, cx);
+                }
+                cx.notify();
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&light_slider, |this, _, event: &SliderEvent, cx| {
+                let SliderEvent::Change(v) = event;
+                this.settings.accent_lightness = v.start().clamp(0.0, 100.0);
+                if this.settings.accent_preset == AccentPreset::Custom {
+                    apply_appearance(&this.settings, None, cx);
+                }
+                cx.notify();
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&vignette_slider, |this, _, event: &SliderEvent, cx| {
+                let SliderEvent::Change(v) = event;
+                this.settings.vignette_intensity = v.start().round().clamp(0.0, 100.0) as u8;
+                cx.notify();
+            }),
+        );
 
-        cx.subscribe(&opacity_slider, |this, _, event: &SliderEvent, cx| {
-            let SliderEvent::Change(v) = event;
-            this.settings.window_transparency = v.start().round().clamp(0.0, 100.0) as u8;
-            // Window chrome (layered alpha) is applied on the next frame via
-            // sync_window_chrome; theme accents stay as-is.
-            cx.notify();
-        })
-        .detach();
+        Self {
+            dir_input,
+            concurrent_input,
+            retry_input,
+            speed_input,
+            multi_max_segments_input,
+            multi_min_mib_input,
+            max_total_connections_input,
+            max_connections_per_host_input,
+            excluded_hosts_input,
+            captured_extensions_input,
+            category_folder_inputs,
+            noise_slider,
+            opacity_slider,
+            hue_slider,
+            sat_slider,
+            light_slider,
+            vignette_slider,
+            _subscriptions: subscriptions,
+        }
+    }
 
-        cx.subscribe(&hue_slider, |this, _, event: &SliderEvent, cx| {
-            let SliderEvent::Change(v) = event;
-            this.settings.accent_hue = v.start().rem_euclid(360.0);
-            if this.settings.accent_preset == AccentPreset::Custom {
-                apply_appearance(&this.settings, None, cx);
+    pub(crate) fn any_input_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        [
+            &self.dir_input,
+            &self.concurrent_input,
+            &self.retry_input,
+            &self.speed_input,
+            &self.multi_max_segments_input,
+            &self.multi_min_mib_input,
+            &self.max_total_connections_input,
+            &self.max_connections_per_host_input,
+            &self.excluded_hosts_input,
+            &self.captured_extensions_input,
+        ]
+        .into_iter()
+        .any(|input| input.focus_handle(cx).is_focused(window))
+            || self
+                .category_folder_inputs
+                .iter()
+                .any(|input| input.focus_handle(cx).is_focused(window))
+    }
+}
+
+pub struct DownloadApp {
+    jobs: Arc<Vec<Job>>,
+    latest_jobs: Arc<Vec<Job>>,
+    settings: Settings,
+    paths: AppPaths,
+    engine: EngineHandle,
+    ipc: IpcBridge,
+    filter: FilterKind,
+    selected_ids: Vec<String>,
+    selection_anchor_id: Option<String>,
+    last_ui_update: Instant,
+    pending_jobs: Option<Arc<Vec<Job>>>,
+    pending_toast: Option<String>,
+    toasts: Vec<Toast>,
+    next_toast_id: u64,
+    search_input: Entity<InputState>,
+    settings_form: Option<SettingsForm>,
+    draft_multi_connection_enabled: bool,
+    extension_settings_dirty: bool,
+    extension_committed: ExtensionIntegrationSettings,
+    extension_text_inputs_stale: bool,
+    applied_window_transparency: Option<u8>,
+    window_layout_dirty: bool,
+    last_window_layout_save: Instant,
+    browser_watch_complete_ids: Vec<String>,
+    update_busy: bool,
+    update_check_gen: u64,
+    available_update: Option<UpdateInfo>,
+    update_toast_id: Option<u64>,
+    pending_whats_new: Option<PendingWhatsNew>,
+    pending_show_whats_new: bool,
+    system_tray: Option<SystemTray>,
+    force_quit: bool,
+    no_tray_hide_notified: bool,
+    window_hidden_to_tray: bool,
+    main_hwnd: isize,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    main_window: Option<gpui::AnyWindowHandle>,
+    tray_retry_after: Option<Instant>,
+    pending_tray_show: bool,
+    pending_balloon_click: Option<u64>,
+    os_notify_buffer: OsNotifyBuffer,
+    balloon_contexts: BalloonContextMap,
+    last_clipboard_urls_key: Option<u64>,
+    settings_category: SettingsCategory,
+    settings_return_filter: FilterKind,
+    /// Confirm / Progress / Complete HUD windows. Tray hide closes leftovers;
+    /// new Confirm / Progress may still open while the main window is SW_HIDE.
+    capture_windows: Vec<WindowHandle<Root>>,
+}
+
+impl DownloadApp {
+    pub fn new(
+        jobs: Vec<Job>,
+        settings: Settings,
+        paths: AppPaths,
+        engine: EngineHandle,
+        event_rx: async_channel::Receiver<EngineEvent>,
+        ipc: IpcBridge,
+        state_load_error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search name, URL, or path…")
+                .clean_on_escape()
+        });
+
+        cx.subscribe(&search_input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                cx.notify();
             }
-            cx.notify();
-        })
-        .detach();
-
-        cx.subscribe(&sat_slider, |this, _, event: &SliderEvent, cx| {
-            let SliderEvent::Change(v) = event;
-            this.settings.accent_saturation = v.start().clamp(0.0, 100.0);
-            if this.settings.accent_preset == AccentPreset::Custom {
-                apply_appearance(&this.settings, None, cx);
-            }
-            cx.notify();
-        })
-        .detach();
-
-        cx.subscribe(&light_slider, |this, _, event: &SliderEvent, cx| {
-            let SliderEvent::Change(v) = event;
-            this.settings.accent_lightness = v.start().clamp(0.0, 100.0);
-            if this.settings.accent_preset == AccentPreset::Custom {
-                apply_appearance(&this.settings, None, cx);
-            }
-            cx.notify();
-        })
-        .detach();
-
-        cx.subscribe(&vignette_slider, |this, _, event: &SliderEvent, cx| {
-            let SliderEvent::Change(v) = event;
-            this.settings.vignette_intensity = v.start().round().clamp(0.0, 100.0) as u8;
-            cx.notify();
         })
         .detach();
 
@@ -361,6 +420,12 @@ impl DownloadApp {
                 return;
             };
             let handled = entity.update(cx, |app, cx| {
+                if app
+                    .main_window
+                    .is_some_and(|main| main != window.window_handle())
+                {
+                    return false;
+                }
                 let event_hwnd = main_window_hwnd(window);
                 if app.main_hwnd != 0 && event_hwnd != 0 && event_hwnd != app.main_hwnd {
                     return false;
@@ -473,27 +538,11 @@ impl DownloadApp {
             toasts: Vec::new(),
             next_toast_id: 1,
             search_input,
-            dir_input,
-            concurrent_input,
-            retry_input,
-            speed_input,
-            multi_max_segments_input,
-            multi_min_mib_input,
-            max_total_connections_input,
-            max_connections_per_host_input,
+            settings_form: None,
             draft_multi_connection_enabled,
-            excluded_hosts_input,
-            captured_extensions_input,
-            category_folder_inputs,
             extension_settings_dirty: false,
             extension_committed,
             extension_text_inputs_stale: false,
-            noise_slider,
-            opacity_slider,
-            hue_slider,
-            sat_slider,
-            light_slider,
-            vignette_slider,
             applied_window_transparency: None,
             window_layout_dirty: false,
             last_window_layout_save: Instant::now()
@@ -525,6 +574,9 @@ impl DownloadApp {
 
         crate::resume_window::sync_tray_hidden(app.window_hidden_to_tray);
         crate::resume_window::install_wake_hook(app.main_hwnd);
+        if app.window_hidden_to_tray {
+            crate::tray::shrink_hidden_main_window_hwnd(app.main_hwnd);
+        }
 
         if let Some(pending) = load_pending_whats_new(&app.paths) {
             app.pending_whats_new = Some(pending);
@@ -556,78 +608,16 @@ impl DownloadApp {
     /// `extension_settings_dirty`; other draft fields (theme, limits, system, appearance,
     /// sort, …) can hit disk without an explicit Save. A full unsaved-settings snapshot
     /// is out of scope for the Reset-defaults PR — document only.
+    pub(crate) fn ensure_settings_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_form.is_none() {
+            self.settings_form = Some(SettingsForm::new(&self.settings, window, cx));
+        }
+    }
+
     pub(crate) fn reset_settings_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.reset_to_defaults_preserving_layout_and_dir();
 
-        let dir = self
-            .settings
-            .download_directory
-            .to_string_lossy()
-            .to_string();
-        let concurrent = self.settings.max_concurrent_downloads.to_string();
-        let retry = self.settings.auto_retry_attempts.to_string();
-        let speed = self.settings.speed_limit_kib_per_second.to_string();
-        let multi_segs = self.settings.multi_max_segments.to_string();
-        let multi_mib = (self.settings.multi_min_bytes / (1024 * 1024))
-            .max(1)
-            .to_string();
-        let max_total = self.settings.max_total_connections.to_string();
-        let max_host = self.settings.max_connections_per_host.to_string();
-        self.dir_input
-            .update(cx, |i, cx| i.set_value(dir, window, cx));
-        self.concurrent_input
-            .update(cx, |i, cx| i.set_value(concurrent, window, cx));
-        self.retry_input
-            .update(cx, |i, cx| i.set_value(retry, window, cx));
-        self.speed_input
-            .update(cx, |i, cx| i.set_value(speed, window, cx));
-        self.multi_max_segments_input
-            .update(cx, |i, cx| i.set_value(multi_segs, window, cx));
-        self.multi_min_mib_input
-            .update(cx, |i, cx| i.set_value(multi_mib, window, cx));
-        self.max_total_connections_input
-            .update(cx, |i, cx| i.set_value(max_total, window, cx));
-        self.max_connections_per_host_input
-            .update(cx, |i, cx| i.set_value(max_host, window, cx));
-        self.draft_multi_connection_enabled = self.settings.multi_connection_enabled;
-        self.refresh_extension_text_inputs(window, cx);
-        self.refresh_category_folder_inputs(window, cx);
-
-        let noise = self.settings.noise_intensity as f32;
-        let transparency = self.settings.window_transparency as f32;
-        let hue = self.settings.accent_hue;
-        let sat = self.settings.accent_saturation;
-        let light = self.settings.accent_lightness;
-        let vignette = self.settings.vignette_intensity as f32;
-        self.noise_slider
-            .update(cx, |s, cx| s.set_value(noise, window, cx));
-        self.opacity_slider
-            .update(cx, |s, cx| s.set_value(transparency, window, cx));
-        self.hue_slider
-            .update(cx, |s, cx| s.set_value(hue, window, cx));
-        self.sat_slider
-            .update(cx, |s, cx| s.set_value(sat, window, cx));
-        self.light_slider
-            .update(cx, |s, cx| s.set_value(light, window, cx));
-        self.vignette_slider
-            .update(cx, |s, cx| s.set_value(vignette, window, cx));
-
-        self.extension_settings_dirty = self.settings.extension != self.extension_committed;
-        if !self.settings.clipboard_watch_enabled {
-            self.last_clipboard_urls_key = None;
-        }
-        self.sync_tray_lifetime(cx);
-        apply_appearance(&self.settings, Some(window), cx);
-        cx.notify();
-    }
-
-    fn select_filter(&mut self, filter: FilterKind, window: &mut Window, cx: &mut Context<Self>) {
-        if filter == FilterKind::Settings && self.filter != FilterKind::Settings {
-            self.settings_return_filter = self.filter;
-        }
-        self.filter = filter;
-        if filter == FilterKind::Settings {
-            self.sync_extension_settings_from_bridge(true);
+        if let Some(form) = self.settings_form.as_ref() {
             let dir = self
                 .settings
                 .download_directory
@@ -642,25 +632,75 @@ impl DownloadApp {
                 .to_string();
             let max_total = self.settings.max_total_connections.to_string();
             let max_host = self.settings.max_connections_per_host.to_string();
-            self.dir_input
+            form.dir_input
                 .update(cx, |i, cx| i.set_value(dir, window, cx));
-            self.concurrent_input
+            form.concurrent_input
                 .update(cx, |i, cx| i.set_value(concurrent, window, cx));
-            self.retry_input
+            form.retry_input
                 .update(cx, |i, cx| i.set_value(retry, window, cx));
-            self.speed_input
+            form.speed_input
                 .update(cx, |i, cx| i.set_value(speed, window, cx));
-            self.multi_max_segments_input
+            form.multi_max_segments_input
                 .update(cx, |i, cx| i.set_value(multi_segs, window, cx));
-            self.multi_min_mib_input
+            form.multi_min_mib_input
                 .update(cx, |i, cx| i.set_value(multi_mib, window, cx));
-            self.max_total_connections_input
+            form.max_total_connections_input
                 .update(cx, |i, cx| i.set_value(max_total, window, cx));
-            self.max_connections_per_host_input
+            form.max_connections_per_host_input
                 .update(cx, |i, cx| i.set_value(max_host, window, cx));
+
+            let noise = self.settings.noise_intensity as f32;
+            let transparency = self.settings.window_transparency as f32;
+            let hue = self.settings.accent_hue;
+            let sat = self.settings.accent_saturation;
+            let light = self.settings.accent_lightness;
+            let vignette = self.settings.vignette_intensity as f32;
+            form.noise_slider
+                .update(cx, |s, cx| s.set_value(noise, window, cx));
+            form.opacity_slider
+                .update(cx, |s, cx| s.set_value(transparency, window, cx));
+            form.hue_slider
+                .update(cx, |s, cx| s.set_value(hue, window, cx));
+            form.sat_slider
+                .update(cx, |s, cx| s.set_value(sat, window, cx));
+            form.light_slider
+                .update(cx, |s, cx| s.set_value(light, window, cx));
+            form.vignette_slider
+                .update(cx, |s, cx| s.set_value(vignette, window, cx));
+        }
+
+        self.draft_multi_connection_enabled = self.settings.multi_connection_enabled;
+        self.refresh_extension_text_inputs(window, cx);
+        self.refresh_category_folder_inputs(window, cx);
+
+        self.extension_settings_dirty = self.settings.extension != self.extension_committed;
+        if !self.settings.clipboard_watch_enabled {
+            self.last_clipboard_urls_key = None;
+        }
+        self.sync_tray_lifetime(cx);
+        apply_appearance(&self.settings, Some(window), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn select_filter(
+        &mut self,
+        filter: FilterKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if filter == FilterKind::Settings && self.filter != FilterKind::Settings {
+            self.settings_return_filter = self.filter;
+        }
+        self.filter = filter;
+        if filter == FilterKind::Settings {
+            self.sync_extension_settings_from_bridge(true);
+            // Always construct fresh from current settings (replaces any old form).
+            self.settings_form = Some(SettingsForm::new(&self.settings, window, cx));
             self.draft_multi_connection_enabled = self.settings.multi_connection_enabled;
-            self.refresh_extension_text_inputs(window, cx);
-            self.refresh_category_folder_inputs(window, cx);
+            self.extension_text_inputs_stale = false;
+        } else if self.settings_form.take().is_some() {
+            // Reclaim all Settings InputState/SliderState entities on leave.
+            crate::tray::trim_process_heap();
         }
         if matches!(filter, FilterKind::FileType(_)) {
             self.settings.sidebar_library_expanded = true;
@@ -720,13 +760,18 @@ impl Render for DownloadApp {
         self.apply_pending_tray_actions(window, cx);
         self.apply_pending_whats_new(window, cx);
         if self.ipc.take_show_window_request() {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             self.restore_main_window_now(cx);
-            #[cfg(not(target_os = "linux"))]
-            if show_main_window(window) {
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            if show_main_window(window, cx) {
                 self.window_hidden_to_tray = false;
                 crate::resume_window::sync_tray_hidden(false);
             }
+        }
+        if self.window_hidden_to_tray {
+            // Skip laying out/shaping/painting the full UI tree while the
+            // window is hidden to the system tray.
+            return div().id("download-app-root").size_full();
         }
         if self.extension_text_inputs_stale && self.filter == FilterKind::Settings {
             self.refresh_extension_text_inputs(window, cx);
@@ -735,7 +780,19 @@ impl Render for DownloadApp {
         let theme = cx.theme().clone();
         let noise_on = noise_enabled(self.settings.noise_intensity);
         // Intensity is baked into texture alpha (canvas element opacity is ignored by GPUI).
-        let grain = noise_on.then(|| film_grain_image(self.settings.noise_intensity));
+        // Evict stale or disabled grain textures from GPUI's GPU sprite atlas immediately.
+        let grain = if noise_on {
+            let (image, evicted) = film_grain_image_with_eviction(self.settings.noise_intensity);
+            if let Some(old) = evicted {
+                let _ = window.drop_image(old);
+            }
+            Some(image)
+        } else {
+            if let Some(old) = clear_film_grain_cache() {
+                let _ = window.drop_image(old);
+            }
+            None
+        };
         let vignette_on = vignette_enabled(self.settings.vignette_intensity);
         let vignette_a = vignette_edge_alpha(self.settings.vignette_intensity);
         let is_dark = theme.is_dark();
@@ -780,9 +837,9 @@ impl Render for DownloadApp {
                     .size_full()
                     .when(layout::sidebar_on_right(), |el| el.flex_row_reverse())
                     .child(if self.filter == FilterKind::Settings {
-                        self.render_settings_sidebar(cx).into_any_element()
+                        self.render_settings_sidebar(window, cx).into_any_element()
                     } else {
-                        self.render_sidebar(cx).into_any_element()
+                        self.render_sidebar(window, cx).into_any_element()
                     })
                     .child(
                         v_flex()
@@ -796,7 +853,7 @@ impl Render for DownloadApp {
                                     .min_h_0()
                                     .w_full()
                                     .child(if self.filter == FilterKind::Settings {
-                                        self.render_settings(cx).into_any_element()
+                                        self.render_settings(window, cx).into_any_element()
                                     } else {
                                         self.render_queue(window, cx)
                                     })

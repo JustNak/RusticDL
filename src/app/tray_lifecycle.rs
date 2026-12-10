@@ -33,19 +33,21 @@ pub(crate) enum CloseAction {
 
 /// Pick the close behaviour. Pure so the platform matrix is unit-tested.
 ///
-/// With close-to-background on, the window may hide behind a tray, move to a
-/// Hyprland special workspace even when no tray exists (a relaunch or the
-/// extension brings it back), or minimize on other Linux desktops that honour
-/// minimize. The setting off, and Windows or macOS without a tray, quit.
+/// With close-to-background on, the window hides behind a tray, hides to the
+/// macOS Dock (reopened via Dock icon / menu / extension), moves to a Hyprland
+/// special workspace even when no tray exists, or minimizes on other Linux
+/// desktops that honour minimize. The setting off, and Windows without a tray,
+/// quit.
 pub(crate) fn decide_close_action(
     close_to_background: bool,
     tray_available: bool,
     linux: bool,
     hyprland: bool,
+    macos: bool,
 ) -> CloseAction {
     if !close_to_background {
         CloseAction::Quit
-    } else if tray_available {
+    } else if tray_available || macos {
         CloseAction::HideToTray
     } else if linux && hyprland {
         CloseAction::HideWithoutTray
@@ -65,30 +67,40 @@ pub(crate) fn should_attempt_tray_start(retry_after: Option<Instant>, now: Insta
     retry_after.is_none_or(|deadline| now >= deadline)
 }
 
-/// Ctrl+Q quits on Linux, the one place a hidden or tray-less app needs an
-/// in-app way out. Other platforms already have the tray menu / OS conventions.
+/// Quit chord: `Ctrl+Q` on Linux, `Cmd+Q` on macOS.
 pub(crate) fn is_quit_chord(keystroke: &gpui::Keystroke) -> bool {
+    is_quit_chord_for(
+        keystroke,
+        cfg!(target_os = "linux"),
+        cfg!(target_os = "macos"),
+    )
+}
+
+pub(crate) fn is_quit_chord_for(keystroke: &gpui::Keystroke, linux: bool, macos: bool) -> bool {
     let m = &keystroke.modifiers;
-    cfg!(target_os = "linux")
-        && keystroke.key == "q"
-        && m.control
-        && !m.alt
-        && !m.shift
-        && !m.platform
+    if keystroke.key != "q" || m.alt || m.shift {
+        return false;
+    }
+    if linux {
+        m.control && !m.platform
+    } else if macos {
+        m.platform && !m.control
+    } else {
+        false
+    }
 }
 
 /// Whether a tray icon should exist.
 ///
-/// Linux shows OS notifications through `notify-send`, so the notification
-/// mode alone must not put an icon in the user's panel.
+/// Linux (`notify-send`) and macOS (Notification Center) deliver OS
+/// notifications without a tray icon, so only Windows forces a tray icon for
+/// notification mode alone.
 pub(crate) fn tray_wanted(
     close_to_tray: bool,
     window_hidden: bool,
     os_notify_mode: OsNotifyMode,
 ) -> bool {
-    close_to_tray
-        || window_hidden
-        || (!cfg!(target_os = "linux") && os_notify_mode != OsNotifyMode::Off)
+    close_to_tray || window_hidden || (cfg!(windows) && os_notify_mode != OsNotifyMode::Off)
 }
 
 impl DownloadApp {
@@ -110,6 +122,7 @@ impl DownloadApp {
             self.tray_usable(),
             cfg!(target_os = "linux"),
             hyprland::is_hyprland(),
+            cfg!(target_os = "macos"),
         );
         if action == CloseAction::Quit {
             self.force_quit_app(cx);
@@ -121,13 +134,29 @@ impl DownloadApp {
         // A failed hide (stale compositor socket, no minimize support) leaves
         // the window on screen: do not record it as hidden or tell the user it
         // is gone.
-        if hide_main_window(window) {
+        if hide_main_window(window, cx) {
             self.window_hidden_to_tray = true;
+            // Reclaim Settings entities if the user hid straight from Settings.
+            self.settings_form = None;
             crate::resume_window::sync_tray_hidden(true);
             self.close_capture_huds(cx);
             if action == CloseAction::HideWithoutTray {
                 self.notify_hidden_without_tray();
             }
+            crate::tray::trim_process_memory_for_background();
+            // Follow-up trim once GPUI finishes processing the posted 1×1
+            // swapchain shrink and entity GC, if still hidden in tray.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let _ = this.update(cx, |app, _cx| {
+                    if app.window_hidden_to_tray {
+                        crate::tray::trim_process_memory_for_background();
+                    }
+                });
+            })
+            .detach();
         }
         cx.notify();
         false
@@ -208,6 +237,9 @@ impl DownloadApp {
     /// Must not wait on main-window `Render` — when hidden to tray the HWND
     /// often stops painting, so a deferred "pending exit" never runs.
     pub(crate) fn force_quit_app(&mut self, cx: &mut Context<Self>) {
+        if self.force_quit {
+            return;
+        }
         self.force_quit = true;
         self.flush_window_layout_now();
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -274,7 +306,22 @@ impl DownloadApp {
         if self.main_hwnd != 0 {
             show_main_window_hwnd(self.main_hwnd);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let shown = {
+            cx.activate(true);
+            if let Some(handle) = self.main_window {
+                cx.defer(move |cx| {
+                    cx.activate(true);
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                });
+                true
+            } else {
+                false
+            }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let shown = {
             let _ = cx;
             self.main_hwnd != 0
@@ -321,7 +368,7 @@ impl DownloadApp {
         }
         if self.pending_tray_show {
             self.pending_tray_show = false;
-            if show_main_window(window) {
+            if show_main_window(window, cx) {
                 self.window_hidden_to_tray = false;
             } else {
                 crate::resume_window::sync_tray_hidden(self.window_hidden_to_tray);
@@ -359,9 +406,14 @@ mod tests {
     #[test]
     fn close_to_background_off_always_quits() {
         for tray in [false, true] {
-            for (linux, hypr) in [(false, false), (true, false), (true, true)] {
+            for (linux, hypr, macos) in [
+                (false, false, false),
+                (false, false, true),
+                (true, false, false),
+                (true, true, false),
+            ] {
                 assert_eq!(
-                    decide_close_action(false, tray, linux, hypr),
+                    decide_close_action(false, tray, linux, hypr, macos),
                     CloseAction::Quit
                 );
             }
@@ -370,9 +422,14 @@ mod tests {
 
     #[test]
     fn tray_present_hides_everywhere() {
-        for (linux, hypr) in [(false, false), (true, false), (true, true)] {
+        for (linux, hypr, macos) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, true, false),
+        ] {
             assert_eq!(
-                decide_close_action(true, true, linux, hypr),
+                decide_close_action(true, true, linux, hypr, macos),
                 CloseAction::HideToTray
             );
         }
@@ -381,7 +438,7 @@ mod tests {
     #[test]
     fn linux_without_tray_minimizes_unless_hyprland() {
         assert_eq!(
-            decide_close_action(true, false, true, false),
+            decide_close_action(true, false, true, false, false),
             CloseAction::Minimize
         );
     }
@@ -389,19 +446,27 @@ mod tests {
     #[test]
     fn hyprland_without_tray_hides_instead_of_quitting() {
         assert_eq!(
-            decide_close_action(true, false, true, true),
+            decide_close_action(true, false, true, true, false),
             CloseAction::HideWithoutTray
         );
         assert_eq!(
-            decide_close_action(false, false, true, true),
+            decide_close_action(false, false, true, true, false),
             CloseAction::Quit
         );
     }
 
     #[test]
-    fn windows_and_macos_without_tray_still_quit() {
+    fn windows_without_tray_quits_and_macos_hides_to_dock() {
         assert_eq!(
-            decide_close_action(true, false, false, false),
+            decide_close_action(true, false, false, false, false),
+            CloseAction::Quit
+        );
+        assert_eq!(
+            decide_close_action(true, false, false, false, true),
+            CloseAction::HideToTray
+        );
+        assert_eq!(
+            decide_close_action(false, false, false, false, true),
             CloseAction::Quit
         );
     }
@@ -411,11 +476,11 @@ mod tests {
         // `tray_usable()` is false for a tray whose watcher disappeared, so
         // the decision must match the no-tray rows.
         assert_eq!(
-            decide_close_action(true, false, true, true),
+            decide_close_action(true, false, true, true, false),
             CloseAction::HideWithoutTray
         );
         assert_eq!(
-            decide_close_action(true, false, true, false),
+            decide_close_action(true, false, true, false, false),
             CloseAction::Minimize
         );
     }
@@ -434,11 +499,19 @@ mod tests {
     }
 
     #[test]
-    fn quit_chord_is_plain_ctrl_q_on_linux() {
+    fn quit_chord_matches_platform_convention() {
         let parse = |s: &str| gpui::Keystroke::parse(s).expect("keystroke");
+        assert!(is_quit_chord_for(&parse("ctrl-q"), true, false));
+        assert!(!is_quit_chord_for(&parse("cmd-q"), true, false));
+        assert!(is_quit_chord_for(&parse("cmd-q"), false, true));
+        assert!(!is_quit_chord_for(&parse("ctrl-q"), false, true));
+        assert!(!is_quit_chord_for(&parse("ctrl-q"), false, false));
+        assert!(!is_quit_chord_for(&parse("cmd-q"), false, false));
         assert_eq!(is_quit_chord(&parse("ctrl-q")), cfg!(target_os = "linux"));
+        assert_eq!(is_quit_chord(&parse("cmd-q")), cfg!(target_os = "macos"));
         assert!(!is_quit_chord(&parse("q")));
         assert!(!is_quit_chord(&parse("ctrl-shift-q")));
+        assert!(!is_quit_chord(&parse("cmd-shift-q")));
         assert!(!is_quit_chord(&parse("ctrl-w")));
     }
 
@@ -450,10 +523,10 @@ mod tests {
     }
 
     #[test]
-    fn notify_mode_only_forces_tray_off_linux() {
+    fn notify_mode_only_forces_tray_on_windows() {
         assert_eq!(
             tray_wanted(false, false, OsNotifyMode::Always),
-            !cfg!(target_os = "linux")
+            cfg!(windows)
         );
     }
 }

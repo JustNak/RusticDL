@@ -203,8 +203,13 @@ pub async fn run_http_download_with_ctx(
         })
         .await;
 
-        let (response, final_url, range_status) = match fetch_result {
-            Ok(outcome) => (outcome.response, outcome.final_url, outcome.status),
+        let (response, final_url, range_status, retry_after) = match fetch_result {
+            Ok(outcome) => (
+                outcome.response,
+                outcome.final_url,
+                outcome.status,
+                outcome.retry_after,
+            ),
             Err(error) => {
                 if let Some(outcome) = control_outcome(&control) {
                     return Ok(outcome);
@@ -212,6 +217,7 @@ pub async fn run_http_download_with_ctx(
                 match prepare_reconnect(
                     &error,
                     short_reconnects,
+                    None,
                     existing_bytes,
                     resume_supported,
                     transfer_format_version,
@@ -312,6 +318,7 @@ pub async fn run_http_download_with_ctx(
                 match prepare_reconnect(
                     &error,
                     short_reconnects,
+                    retry_after,
                     existing_bytes,
                     true,
                     transfer_format_version,
@@ -362,6 +369,7 @@ pub async fn run_http_download_with_ctx(
                     match prepare_reconnect(
                         &error,
                         short_reconnects,
+                        retry_after,
                         existing_bytes,
                         resume_supported,
                         transfer_format_version,
@@ -502,6 +510,7 @@ pub async fn run_http_download_with_ctx(
                                     match prepare_reconnect(
                                         &error,
                                         short_reconnects,
+                                        None,
                                         existing_bytes,
                                         true,
                                         transfer_format_version,
@@ -805,6 +814,7 @@ pub async fn run_http_download_with_ctx(
         let mut last_progress = Instant::now();
         let mut window_start = Instant::now();
         let mut window_bytes: u64 = 0;
+        let mut since_progress_check: u64 = 0;
         let mut eta_smoother = EtaSmoother::new();
 
         on_progress(TransferEvent::Tick(ProgressTick::downloading(
@@ -818,25 +828,29 @@ pub async fn run_http_download_with_ctx(
         let body_result = stream_body(response, &mut sink, &control, limiter.as_ref(), |n| {
             downloaded = downloaded.saturating_add(n);
             window_bytes = window_bytes.saturating_add(n);
-            if last_progress.elapsed() >= PROGRESS_INTERVAL {
-                let elapsed = window_start.elapsed().as_secs_f64().max(0.001);
-                let speed = (window_bytes as f64 / elapsed) as u64;
-                window_start = Instant::now();
-                window_bytes = 0;
-                let remaining = total_bytes.saturating_sub(downloaded);
-                let eta_secs = if speed == 0 {
-                    0
-                } else {
-                    eta_smoother.observe(speed, remaining).1
-                };
-                on_progress(TransferEvent::Tick(ProgressTick::downloading(
-                    downloaded,
-                    total_bytes,
-                    speed,
-                    eta_secs,
-                    progress_percent(downloaded, total_bytes),
-                )));
-                last_progress = Instant::now();
+            since_progress_check = since_progress_check.saturating_add(n);
+            if n == 0 || since_progress_check >= 256 * 1024 {
+                since_progress_check = 0;
+                if last_progress.elapsed() >= PROGRESS_INTERVAL {
+                    let elapsed = window_start.elapsed().as_secs_f64().max(0.001);
+                    let speed = (window_bytes as f64 / elapsed) as u64;
+                    window_start = Instant::now();
+                    window_bytes = 0;
+                    let remaining = total_bytes.saturating_sub(downloaded);
+                    let eta_secs = if speed == 0 {
+                        0
+                    } else {
+                        eta_smoother.observe(speed, remaining).1
+                    };
+                    on_progress(TransferEvent::Tick(ProgressTick::downloading(
+                        downloaded,
+                        total_bytes,
+                        speed,
+                        eta_secs,
+                        progress_percent(downloaded, total_bytes),
+                    )));
+                    last_progress = Instant::now();
+                }
             }
         })
         .await;
@@ -907,6 +921,7 @@ pub async fn run_http_download_with_ctx(
                     match prepare_reconnect(
                         &error,
                         short_reconnects,
+                        None,
                         existing_bytes,
                         resume_supported,
                         transfer_format_version,
@@ -953,6 +968,7 @@ pub async fn run_http_download_with_ctx(
                 match prepare_reconnect(
                     &error,
                     short_reconnects,
+                    None,
                     existing_bytes,
                     resume_supported,
                     transfer_format_version,
@@ -986,9 +1002,11 @@ enum ReconnectAction {
     GiveUp,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_reconnect(
     error: &DownloadError,
     short_reconnects: u32,
+    retry_after: Option<Duration>,
     existing_bytes: u64,
     resume_supported: bool,
     transfer_format_version: u32,
@@ -1014,7 +1032,7 @@ async fn prepare_reconnect(
         ..Default::default()
     }));
 
-    let delay = reconnect_backoff(next_short);
+    let delay = reconnect_backoff(next_short).max(retry_after.unwrap_or(Duration::ZERO));
     if let Some(outcome) = sleep_interruptible(control, delay).await {
         return ReconnectAction::Control(outcome);
     }
@@ -2311,6 +2329,7 @@ mod tests {
         let action = prepare_reconnect(
             &err,
             0,
+            None,
             64,
             true,
             0,

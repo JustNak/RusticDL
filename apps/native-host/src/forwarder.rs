@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_PIPE_PATH: &str = r"\\.\pipe\rusticdl.v1";
 #[cfg(not(windows))]
 pub const DEFAULT_PIPE_PATH: &str = "rusticdl.v1.sock";
+#[cfg(unix)]
+const UNIX_SOCKET_MAX_PATH_BYTES: usize = 100;
 
 #[cfg(windows)]
 const DEFAULT_APP_EXECUTABLE: &str = "rusticdl.exe";
@@ -182,6 +184,7 @@ fn write_request_read_response<S: std::io::Read + Write>(
     })
 }
 
+#[cfg(windows)]
 fn is_retryable_open_error(error: &std::io::Error) -> bool {
     let kind = error.kind();
     kind == std::io::ErrorKind::NotFound
@@ -193,6 +196,7 @@ fn is_retryable_open_error(error: &std::io::Error) -> bool {
         || error.raw_os_error() == Some(5) // ERROR_ACCESS_DENIED (re-arm race)
 }
 
+#[cfg(windows)]
 fn retry_open<T, F>(mut open: F) -> Result<T, ForwarderError>
 where
     F: FnMut() -> std::io::Result<T>,
@@ -222,10 +226,195 @@ fn open_pipe_with_retry(pipe_path: &str) -> Result<std::fs::File, ForwarderError
 }
 
 #[cfg(unix)]
+enum UnixConnectError {
+    Io(std::io::Error),
+    Security(String),
+}
+
+#[cfg(unix)]
+fn is_retryable_unix_open_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+#[cfg(unix)]
 fn open_unix_socket_with_retry(
     socket_path: &str,
 ) -> Result<std::os::unix::net::UnixStream, ForwarderError> {
-    retry_open(|| std::os::unix::net::UnixStream::connect(socket_path))
+    let mut last_error = None;
+    for attempt in 0..PIPE_OPEN_RETRIES {
+        match connect_verified_unix_socket(socket_path) {
+            Ok(stream) => return Ok(stream),
+            Err(UnixConnectError::Security(reason)) => {
+                return Err(ForwarderError::Transport(reason));
+            }
+            Err(UnixConnectError::Io(error)) => {
+                let retryable = is_retryable_unix_open_error(&error);
+                last_error = Some(error);
+                if !retryable || attempt + 1 == PIPE_OPEN_RETRIES {
+                    break;
+                }
+                thread::sleep(PIPE_OPEN_RETRY_DELAY);
+            }
+        }
+    }
+    Err(map_open_error(last_error.unwrap_or_else(|| {
+        std::io::Error::other("transport open failed")
+    })))
+}
+
+#[cfg(unix)]
+fn connect_verified_unix_socket(
+    socket_path: &str,
+) -> Result<std::os::unix::net::UnixStream, UnixConnectError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::net::UnixStream;
+
+    let path = Path::new(socket_path);
+    let my_uid = unix_uid();
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| {
+            UnixConnectError::Security(format!(
+                "Refusing IPC socket path {} without a parent directory.",
+                path.display()
+            ))
+        })?;
+
+    let parent_meta = std::fs::symlink_metadata(parent).map_err(UnixConnectError::Io)?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(UnixConnectError::Security(format!(
+            "Refusing to connect through symlink or non-directory IPC folder {}.",
+            parent.display()
+        )));
+    }
+    if parent_meta.uid() != my_uid {
+        return Err(UnixConnectError::Security(format!(
+            "Refusing to connect through IPC folder {} owned by uid {} (expected {}).",
+            parent.display(),
+            parent_meta.uid(),
+            my_uid
+        )));
+    }
+    if (parent_meta.mode() & 0o077) != 0 {
+        return Err(UnixConnectError::Security(format!(
+            "Refusing to connect through group/world-accessible IPC folder {} (mode {:04o}).",
+            parent.display(),
+            parent_meta.mode() & 0o777
+        )));
+    }
+
+    let socket_meta = std::fs::symlink_metadata(path).map_err(UnixConnectError::Io)?;
+    if socket_meta.file_type().is_symlink() || !socket_meta.file_type().is_socket() {
+        return Err(UnixConnectError::Security(format!(
+            "Refusing to connect to symlink or non-socket IPC path {}.",
+            path.display()
+        )));
+    }
+    if socket_meta.uid() != my_uid {
+        return Err(UnixConnectError::Security(format!(
+            "Refusing to connect to IPC socket {} owned by uid {} (expected {}).",
+            path.display(),
+            socket_meta.uid(),
+            my_uid
+        )));
+    }
+    if (socket_meta.mode() & 0o077) != 0 {
+        return Err(UnixConnectError::Security(format!(
+            "Refusing to connect to group/world-accessible IPC socket {} (mode {:04o}).",
+            path.display(),
+            socket_meta.mode() & 0o777
+        )));
+    }
+
+    let stream = UnixStream::connect(path).map_err(UnixConnectError::Io)?;
+    verify_unix_peer_uid(&stream, my_uid).map_err(UnixConnectError::Security)?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
+fn verify_unix_peer_uid(
+    stream: &std::os::unix::net::UnixStream,
+    expected_uid: u32,
+) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+
+    let fd = stream.as_raw_fd();
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        let mut euid: libc::uid_t = u32::MAX;
+        let mut egid: libc::gid_t = u32::MAX;
+        let rc = unsafe { libc::getpeereid(fd, &mut euid, &mut egid) };
+        if rc != 0 {
+            return Err(format!(
+                "Could not verify IPC socket peer UID: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if euid != expected_uid {
+            return Err(format!(
+                "Refusing IPC socket peer owned by uid {euid} (expected {expected_uid})."
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+            return Err(format!(
+                "Could not verify IPC socket peer UID: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if cred.uid != expected_uid {
+            return Err(format!(
+                "Refusing IPC socket peer owned by uid {} (expected {expected_uid}).",
+                cred.uid
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        let _ = (fd, expected_uid);
+        Err("Peer UID verification is unsupported on this platform.".into())
+    }
 }
 
 #[cfg(windows)]
@@ -324,10 +513,83 @@ fn default_unix_socket_path() -> String {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
-            return format!("{trimmed}/{DEFAULT_PIPE_PATH}");
+            return PathBuf::from(trimmed)
+                .join(DEFAULT_PIPE_PATH)
+                .to_string_lossy()
+                .into_owned();
         }
     }
-    format!("/tmp/rusticdl-{}/{}", unix_uid(), DEFAULT_PIPE_PATH)
+    if let Some(home) = user_home_dir() {
+        #[cfg(target_os = "macos")]
+        let preferred = home.join("Library").join("Caches").join("RusticDL");
+        #[cfg(not(target_os = "macos"))]
+        let preferred = home.join(".cache").join("rusticdl");
+
+        let candidate = preferred.join(DEFAULT_PIPE_PATH);
+        if candidate.as_os_str().len() <= UNIX_SOCKET_MAX_PATH_BYTES {
+            return candidate.to_string_lossy().into_owned();
+        }
+        return home
+            .join(".rusticdl")
+            .join(DEFAULT_PIPE_PATH)
+            .to_string_lossy()
+            .into_owned();
+    }
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        let tmp_str = tmpdir.to_string_lossy();
+        let trimmed = tmp_str.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(format!("rusticdl-{}", unix_uid()))
+                .join(DEFAULT_PIPE_PATH)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    format!(".rusticdl-{}/{DEFAULT_PIPE_PATH}", unix_uid())
+}
+
+#[cfg(unix)]
+fn user_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME") {
+        let trimmed = home.to_string_lossy();
+        if !trimmed.trim().is_empty() {
+            return Some(PathBuf::from(trimmed.trim()));
+        }
+    }
+    passwd_home_dir()
+}
+
+#[cfg(unix)]
+fn passwd_home_dir() -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    let uid = unix_uid();
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return None;
+    }
+    let pwd = unsafe { pwd.assume_init() };
+    if pwd.pw_dir.is_null() {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(bytes)))
 }
 
 #[cfg(unix)]
@@ -343,12 +605,15 @@ fn map_open_error(error: std::io::Error) -> ForwarderError {
     }
 
     if error.raw_os_error() == Some(5) || error.kind() == std::io::ErrorKind::PermissionDenied {
-        return ForwarderError::Transport(
-            "Could not connect to the RusticDL app transport (access denied). \
+        #[cfg(windows)]
+        let message = "Could not connect to the RusticDL app transport (access denied). \
 Start RusticDL without elevation (not as Administrator), \
-then reload the extension and try again."
-                .into(),
-        );
+then reload the extension and try again.";
+        #[cfg(not(windows))]
+        let message = "Could not connect to the RusticDL app transport (permission denied). \
+Make sure RusticDL is running under the same user account, \
+then reload the extension and try again.";
+        return ForwarderError::Transport(message.into());
     }
 
     ForwarderError::Transport(format!("Could not connect to app transport: {error}"))
@@ -403,8 +668,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
     #[test]
     fn default_unix_socket_uses_xdg_runtime_dir() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os("XDG_RUNTIME_DIR");
         let pipe_prev = std::env::var_os("RUSTICDL_PIPE_PATH");
         std::env::remove_var("RUSTICDL_PIPE_PATH");
@@ -419,6 +688,130 @@ mod tests {
             None => std::env::remove_var("RUSTICDL_PIPE_PATH"),
         }
         assert_eq!(path, "/run/user/1000/rusticdl.v1.sock");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_unix_socket_without_xdg_runtime_dir_avoids_shared_tmp() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+        let prev_pipe = std::env::var_os("RUSTICDL_PIPE_PATH");
+        let prev_home = std::env::var_os("HOME");
+        std::env::remove_var("RUSTICDL_PIPE_PATH");
+        std::env::remove_var("XDG_RUNTIME_DIR");
+        std::env::set_var("HOME", "/Users/alice");
+        let path = default_transport_path();
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+        match prev_pipe {
+            Some(value) => std::env::set_var("RUSTICDL_PIPE_PATH", value),
+            None => std::env::remove_var("RUSTICDL_PIPE_PATH"),
+        }
+        match prev_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        assert!(
+            !path.starts_with("/tmp/"),
+            "default native-host Unix socket must not live under shared /tmp: {path}"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            path,
+            "/Users/alice/Library/Caches/RusticDL/rusticdl.v1.sock"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(path, "/Users/alice/.cache/rusticdl/rusticdl.v1.sock");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_forwarder_refuses_insecure_dir_socket_and_symlink_without_sending_cookies() {
+        use std::io::Read;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let root = std::env::temp_dir().join(format!("rdl-nh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("d");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        let sock = dir.join("s.sock");
+        let listener = UnixListener::bind(&sock).expect("bind fake listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+
+        let secret_payload = r#"{"protocolVersion":1,"requestId":"req-1","type":"enqueue_download","payload":{"url":"https://example.com/file","headers":{"Cookie":"session=SECRET-DEMO"}}}"#;
+        let received_bytes = Arc::new(AtomicUsize::new(0));
+        let received_clone = Arc::clone(&received_bytes);
+
+        let drain_listener = |listener: &UnixListener| {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = stream.read(&mut buf) {
+                    received_clone.fetch_add(n, Ordering::SeqCst);
+                }
+            }
+        };
+
+        // 1. World/group-accessible parent directory (e.g. 0755) must be rejected.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod dir 0755");
+        let err = send_serialized_once(&sock.to_string_lossy(), secret_payload)
+            .expect_err("insecure parent dir must be rejected");
+        assert!(matches!(err, ForwarderError::Transport(_)));
+        drain_listener(&listener);
+        assert_eq!(received_bytes.load(Ordering::SeqCst), 0);
+
+        // 2. Group/world-accessible socket file (0644) must be rejected.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore dir 0700");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod sock 0644");
+        let err = send_serialized_once(&sock.to_string_lossy(), secret_payload)
+            .expect_err("insecure socket file must be rejected");
+        assert!(matches!(err, ForwarderError::Transport(_)));
+        drain_listener(&listener);
+        assert_eq!(received_bytes.load(Ordering::SeqCst), 0);
+
+        // 3. Symlinked socket path must be rejected.
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
+            .expect("restore sock 0600");
+        let link = dir.join("a.sock");
+        symlink(&sock, &link).expect("symlink socket");
+        let err = send_serialized_once(&link.to_string_lossy(), secret_payload)
+            .expect_err("symlinked socket must be rejected");
+        assert!(matches!(err, ForwarderError::Transport(_)));
+        drain_listener(&listener);
+        assert_eq!(received_bytes.load(Ordering::SeqCst), 0);
+
+        // 4. Private 0700 dir + 0600 same-user socket succeeds.
+        listener.set_nonblocking(false).expect("blocking");
+        let server_thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read request");
+            assert!(line.contains("SECRET-DEMO"));
+            let resp =
+                r#"{"ok":true,"requestId":"req-1","type":"enqueued","message":"ok","payload":{}}"#;
+            stream.write_all(resp.as_bytes()).expect("write resp");
+            stream.write_all(b"\n").expect("write nl");
+            stream.flush().expect("flush");
+        });
+        let resp = send_serialized_once(&sock.to_string_lossy(), secret_payload)
+            .expect("private same-user socket should succeed");
+        assert!(resp.ok);
+        server_thread.join().expect("server thread");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

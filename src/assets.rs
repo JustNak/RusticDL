@@ -12,12 +12,21 @@ static EMBEDDED_ICONS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/assets/icons"
 static EMBEDDED_LOGO_DARK: &[u8] = include_bytes!("../assets/brand/logo.png");
 static EMBEDDED_LOGO_LIGHT: &[u8] = include_bytes!("../assets/brand/logo-light.png");
 
+/// Embedded PNG bytes for the sidebar brand mark (dark / light theme).
+pub(crate) fn embedded_logo_bytes(is_dark: bool) -> &'static [u8] {
+    if is_dark {
+        EMBEDDED_LOGO_DARK
+    } else {
+        EMBEDDED_LOGO_LIGHT
+    }
+}
+
 /// Loads SVG/icons and other static files from the project `assets/` directory.
 ///
 /// Resolution order:
-/// 1. `<exe-dir>/assets/` — release installs (cargo-packager copies `assets`)
-/// 2. `CARGO_MANIFEST_DIR/assets` — local `cargo run` / `cargo build` from the repo
-/// 3. Compile-time embedded icons + title-bar logos — always available as a fallback
+/// 1. Compile-time embedded icons + title-bar logos — zero heap copy, zero disk I/O
+/// 2. `<exe-dir>/assets/` — release installs (cargo-packager copies `assets`)
+/// 3. `CARGO_MANIFEST_DIR/assets` — local `cargo run` / `cargo build` from the repo
 pub struct Assets {
     base: PathBuf,
 }
@@ -85,10 +94,16 @@ impl Assets {
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        // Serve embedded icons/brand assets directly from static rodata (zero
+        // heap allocation, zero filesystem syscall), falling back to disk only
+        // for any non-embedded asset.
+        if let Some(bytes) = Self::load_embedded(path) {
+            return Ok(Some(bytes));
+        }
         let full = self.base.join(path);
         match fs::read(&full) {
             Ok(bytes) => Ok(Some(Cow::Owned(bytes))),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::load_embedded(path)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
     }

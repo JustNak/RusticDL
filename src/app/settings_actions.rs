@@ -55,119 +55,125 @@ impl DownloadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let excluded = self.settings.extension.excluded_hosts.join("\n");
-        let captured = self.settings.extension.captured_file_extensions.join(", ");
-        self.excluded_hosts_input
-            .update(cx, |i, cx| i.set_value(excluded, window, cx));
-        self.captured_extensions_input
-            .update(cx, |i, cx| i.set_value(captured, window, cx));
+        if let Some(form) = self.settings_form.as_ref() {
+            let excluded = self.settings.extension.excluded_hosts.join("\n");
+            let captured = self.settings.extension.captured_file_extensions.join(", ");
+            form.excluded_hosts_input
+                .update(cx, |i, cx| i.set_value(excluded, window, cx));
+            form.captured_extensions_input
+                .update(cx, |i, cx| i.set_value(captured, window, cx));
+        }
         self.extension_text_inputs_stale = false;
     }
 
     pub(crate) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let download_directory = PathBuf::from(self.dir_input.read(cx).value().to_string());
-        let max_concurrent = self
-            .concurrent_input
-            .read(cx)
-            .value()
-            .parse::<u32>()
-            .unwrap_or(3)
-            .max(1);
-        let auto_retry = self
-            .retry_input
-            .read(cx)
-            .value()
-            .parse::<u32>()
-            .unwrap_or(6);
-        let speed_limit = self
-            .speed_input
-            .read(cx)
-            .value()
-            .parse::<u32>()
-            .unwrap_or(0);
-        let multi_max_segments = self
-            .multi_max_segments_input
-            .read(cx)
-            .value()
-            .parse::<u32>()
-            .unwrap_or(8);
-        let multi_min_mib = self
-            .multi_min_mib_input
-            .read(cx)
-            .value()
-            .parse::<u64>()
-            .unwrap_or(5)
-            .max(1);
-        let max_total_connections = self
-            .max_total_connections_input
-            .read(cx)
-            .value()
-            .parse::<u32>()
-            .unwrap_or(32);
-        let max_connections_per_host = self
-            .max_connections_per_host_input
-            .read(cx)
-            .value()
-            .parse::<u32>()
-            .unwrap_or(8);
+        if let Some(form) = self.settings_form.as_ref() {
+            let download_directory = PathBuf::from(form.dir_input.read(cx).value().to_string());
+            let max_concurrent = form
+                .concurrent_input
+                .read(cx)
+                .value()
+                .parse::<u32>()
+                .unwrap_or(3)
+                .max(1);
+            let auto_retry = form
+                .retry_input
+                .read(cx)
+                .value()
+                .parse::<u32>()
+                .unwrap_or(6);
+            let speed_limit = form
+                .speed_input
+                .read(cx)
+                .value()
+                .parse::<u32>()
+                .unwrap_or(0);
+            let multi_max_segments = form
+                .multi_max_segments_input
+                .read(cx)
+                .value()
+                .parse::<u32>()
+                .unwrap_or(8);
+            let multi_min_mib = form
+                .multi_min_mib_input
+                .read(cx)
+                .value()
+                .parse::<u64>()
+                .unwrap_or(5)
+                .max(1);
+            let max_total_connections = form
+                .max_total_connections_input
+                .read(cx)
+                .value()
+                .parse::<u32>()
+                .unwrap_or(32);
+            let max_connections_per_host = form
+                .max_connections_per_host_input
+                .read(cx)
+                .value()
+                .parse::<u32>()
+                .unwrap_or(8);
 
-        self.settings.download_directory = download_directory;
-        self.settings.max_concurrent_downloads = max_concurrent;
-        self.settings.auto_retry_attempts = auto_retry;
-        self.settings.speed_limit_kib_per_second = speed_limit;
-        self.settings.multi_max_segments = multi_max_segments;
-        self.settings.multi_min_bytes = multi_min_mib.saturating_mul(1024 * 1024);
-        self.settings.max_total_connections = max_total_connections;
-        self.settings.max_connections_per_host = max_connections_per_host;
-        self.settings.multi_connection_enabled = self.draft_multi_connection_enabled;
+            self.settings.download_directory = download_directory;
+            self.settings.max_concurrent_downloads = max_concurrent;
+            self.settings.auto_retry_attempts = auto_retry;
+            self.settings.speed_limit_kib_per_second = speed_limit;
+            self.settings.multi_max_segments = multi_max_segments;
+            self.settings.multi_min_bytes = multi_min_mib.saturating_mul(1024 * 1024);
+            self.settings.max_total_connections = max_total_connections;
+            self.settings.max_connections_per_host = max_connections_per_host;
+            self.settings.multi_connection_enabled = self.draft_multi_connection_enabled;
 
-        let excluded_hosts = self
-            .excluded_hosts_input
-            .read(cx)
-            .value()
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        let captured_extensions = self
-            .captured_extensions_input
-            .read(cx)
-            .value()
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        self.settings.extension.excluded_hosts = excluded_hosts;
-        self.settings.extension.captured_file_extensions = captured_extensions;
+            let excluded_hosts = form
+                .excluded_hosts_input
+                .read(cx)
+                .value()
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            let captured_extensions = form
+                .captured_extensions_input
+                .read(cx)
+                .value()
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            self.settings.extension.excluded_hosts = excluded_hosts;
+            self.settings.extension.captured_file_extensions = captured_extensions;
 
-        for (i, kind) in FileTypeKind::ALL.iter().enumerate() {
-            let raw = self.category_folder_inputs[i].read(cx).value().to_string();
-            self.settings.category_folders.get_mut(*kind).name = raw;
+            for (i, kind) in FileTypeKind::ALL.iter().enumerate() {
+                let raw = form.category_folder_inputs[i].read(cx).value().to_string();
+                self.settings.category_folders.get_mut(*kind).name = raw;
+            }
         }
 
         self.settings.sanitize_appearance();
-        let multi_segs = self.settings.multi_max_segments.to_string();
-        let multi_mib = (self.settings.multi_min_bytes / (1024 * 1024))
-            .max(1)
-            .to_string();
-        let max_total = self.settings.max_total_connections.to_string();
-        let max_host = self.settings.max_connections_per_host.to_string();
-        let concurrent = self.settings.max_concurrent_downloads.to_string();
-        let retry = self.settings.auto_retry_attempts.to_string();
-        self.concurrent_input
-            .update(cx, |i, cx| i.set_value(concurrent, window, cx));
-        self.retry_input
-            .update(cx, |i, cx| i.set_value(retry, window, cx));
-        self.multi_max_segments_input
-            .update(cx, |i, cx| i.set_value(multi_segs, window, cx));
-        self.multi_min_mib_input
-            .update(cx, |i, cx| i.set_value(multi_mib, window, cx));
-        self.max_total_connections_input
-            .update(cx, |i, cx| i.set_value(max_total, window, cx));
-        self.max_connections_per_host_input
-            .update(cx, |i, cx| i.set_value(max_host, window, cx));
+        if let Some(form) = self.settings_form.as_ref() {
+            let multi_segs = self.settings.multi_max_segments.to_string();
+            let multi_mib = (self.settings.multi_min_bytes / (1024 * 1024))
+                .max(1)
+                .to_string();
+            let max_total = self.settings.max_total_connections.to_string();
+            let max_host = self.settings.max_connections_per_host.to_string();
+            let concurrent = self.settings.max_concurrent_downloads.to_string();
+            let retry = self.settings.auto_retry_attempts.to_string();
+            form.concurrent_input
+                .update(cx, |i, cx| i.set_value(concurrent, window, cx));
+            form.retry_input
+                .update(cx, |i, cx| i.set_value(retry, window, cx));
+            form.multi_max_segments_input
+                .update(cx, |i, cx| i.set_value(multi_segs, window, cx));
+            form.multi_min_mib_input
+                .update(cx, |i, cx| i.set_value(multi_mib, window, cx));
+            form.max_total_connections_input
+                .update(cx, |i, cx| i.set_value(max_total, window, cx));
+            form.max_connections_per_host_input
+                .update(cx, |i, cx| i.set_value(max_host, window, cx));
+        }
 
         self.extension_settings_dirty = false;
         self.extension_committed = self.settings.extension.clone();
@@ -200,9 +206,12 @@ impl DownloadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(form) = self.settings_form.as_ref() else {
+            return;
+        };
         for (i, kind) in FileTypeKind::ALL.iter().enumerate() {
             let name = self.settings.category_folders.name(*kind).to_string();
-            self.category_folder_inputs[i].update(cx, |input, cx| {
+            form.category_folder_inputs[i].update(cx, |input, cx| {
                 input.set_value(name.clone(), window, cx);
             });
         }
@@ -430,8 +439,8 @@ impl DownloadApp {
     /// Safety: never enqueues without a confirm dialog. Skips when disabled,
     /// tray-hidden, a dialog is already open, or the same URL set was just offered.
     pub(crate) fn on_window_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Restored by the compositor, taskbar, or a revealed special workspace.
-        #[cfg(target_os = "linux")]
+        // Restored by the compositor, taskbar, Dock, or a revealed special workspace.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.window_hidden_to_tray = false;
         }
@@ -485,24 +494,26 @@ impl DownloadApp {
 
     pub(crate) fn reset_appearance_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.reset_appearance();
-        let noise = self.settings.noise_intensity as f32;
-        let transparency = self.settings.window_transparency as f32;
-        let hue = self.settings.accent_hue;
-        let sat = self.settings.accent_saturation;
-        let light = self.settings.accent_lightness;
-        let vignette = self.settings.vignette_intensity as f32;
-        self.noise_slider
-            .update(cx, |s, cx| s.set_value(noise, window, cx));
-        self.opacity_slider
-            .update(cx, |s, cx| s.set_value(transparency, window, cx));
-        self.hue_slider
-            .update(cx, |s, cx| s.set_value(hue, window, cx));
-        self.sat_slider
-            .update(cx, |s, cx| s.set_value(sat, window, cx));
-        self.light_slider
-            .update(cx, |s, cx| s.set_value(light, window, cx));
-        self.vignette_slider
-            .update(cx, |s, cx| s.set_value(vignette, window, cx));
+        if let Some(form) = self.settings_form.as_ref() {
+            let noise = self.settings.noise_intensity as f32;
+            let transparency = self.settings.window_transparency as f32;
+            let hue = self.settings.accent_hue;
+            let sat = self.settings.accent_saturation;
+            let light = self.settings.accent_lightness;
+            let vignette = self.settings.vignette_intensity as f32;
+            form.noise_slider
+                .update(cx, |s, cx| s.set_value(noise, window, cx));
+            form.opacity_slider
+                .update(cx, |s, cx| s.set_value(transparency, window, cx));
+            form.hue_slider
+                .update(cx, |s, cx| s.set_value(hue, window, cx));
+            form.sat_slider
+                .update(cx, |s, cx| s.set_value(sat, window, cx));
+            form.light_slider
+                .update(cx, |s, cx| s.set_value(light, window, cx));
+            form.vignette_slider
+                .update(cx, |s, cx| s.set_value(vignette, window, cx));
+        }
         apply_appearance(&self.settings, Some(window), cx);
         cx.notify();
     }
