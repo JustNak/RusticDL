@@ -792,6 +792,25 @@ fn build_film_grain_texture(size: u32, strength: f32) -> RenderImage {
     RenderImage::new(frames)
 }
 
+/// The theme `apply_appearance` starts from: gpui-component's stock light or
+/// dark colors (what `Theme::change` installs). `Theme::default()` is all
+/// zeros, so a test built on it can't see a color the preset forgot to set.
+#[cfg(test)]
+pub(crate) fn stock_theme(dark: bool) -> Theme {
+    let colors = if dark {
+        gpui_component::ThemeColor::dark()
+    } else {
+        gpui_component::ThemeColor::light()
+    };
+    let mut theme = Theme::from(colors.as_ref());
+    theme.mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    theme
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,7 +847,7 @@ mod tests {
             false,
             [
                 "#FBFBFB", "#F2F2F3", "#FFFFFF", "#E0E2E5", "#17181A", "#55595F", "#BF790A",
-                "#BF790A", "#EFEFEF", "#EFEFEF", "#17181A", "#FBFBFB",
+                "#B57209", "#EFEFEF", "#EFEFEF", "#17181A", "#FBFBFB",
             ],
         ),
         (
@@ -937,7 +956,7 @@ mod tests {
                 continue;
             }
             let tokens = applied_preset_tokens(preset, dark).expect("preset applies tokens");
-            let mut theme = Theme::default();
+            let mut theme = stock_theme(dark);
             apply_preset(&mut theme, tokens);
             let got = [
                 theme.background,
@@ -967,7 +986,7 @@ mod tests {
             }
             let tokens = applied_preset_tokens(preset, dark).expect("preset applies tokens");
             let chrome = PresetChrome::from_tokens(tokens);
-            let mut theme = Theme::default();
+            let mut theme = stock_theme(dark);
             apply_preset(&mut theme, tokens);
             // PRESETS_MD columns: 1 = side, 3 = border, 7 = progress.
             assert_eq!(
@@ -992,12 +1011,15 @@ mod tests {
                 // status bar keeps the stock secondary wash, exactly as master.
                 let chrome = applied_preset_tokens(preset, dark).map(PresetChrome::from_tokens);
                 assert_eq!(chrome, None, "{preset:?} dark={dark}");
-                let theme = Theme::default();
+                // The stock secondary (#171717 dark / #F5F5F5 light) at 40%.
+                let theme = stock_theme(dark);
+                let bar = status_bar_bg(&theme, chrome);
                 assert_eq!(
-                    status_bar_bg(&theme, chrome),
-                    theme.secondary.opacity(0.4),
+                    hsla_to_hex(Hsla { a: 1.0, ..bar }).to_uppercase(),
+                    if dark { "#171717" } else { "#F5F5F5" },
                     "{preset:?} dark={dark}"
                 );
+                assert!((bar.a - 0.4).abs() < 1e-6, "{preset:?} dark={dark}");
             }
         }
     }
@@ -1133,7 +1155,7 @@ mod tests {
 
     fn row_theme(preset: ThemePreset, dark: bool) -> (Theme, PresetChrome, &'static PresetTokens) {
         let tokens = applied_preset_tokens(preset, dark).expect("named preset");
-        let mut theme = Theme::default();
+        let mut theme = stock_theme(dark);
         apply_preset(&mut theme, tokens);
         (theme, PresetChrome::from_tokens(tokens), tokens)
     }
@@ -1298,17 +1320,9 @@ mod tests {
                     ));
                 }
             }
-            // Progress fill against its track (non-text, 3:1). PRESETS.md's
-            // Graphite Amber light pair is 2.72 and is a design-token issue;
-            // the exception is pinned so it can't change silently.
+            // Progress fill against its track (non-text, 3:1), no exceptions.
             let ratio = contrast_ratio(tok.progress, tok.border);
-            let known = preset == ThemePreset::GraphiteAmber && !dark;
-            if known {
-                assert!(
-                    (2.7..2.75).contains(&ratio),
-                    "known exception moved: {ratio:.3}"
-                );
-            } else if ratio < 3.0 {
+            if ratio < 3.0 {
                 failures.push(format!(
                     "{preset:?} dark={dark} progress/track = {ratio:.2}"
                 ));
@@ -1362,7 +1376,7 @@ mod tests {
 
     #[test]
     fn accent_roles_use_the_preset_accent_only_on_named_presets() {
-        let stock = Theme::default();
+        let stock = stock_theme(false);
         assert_eq!(accent_fill(&stock, None), stock.primary);
         assert_eq!(accent_text(&stock, None), stock.primary);
         for (preset, dark, [accent_text_hex, ..], _) in EXTRA_TOKENS {
@@ -1386,11 +1400,8 @@ mod tests {
 
     #[test]
     fn default_through_the_apply_pipeline_is_the_stock_theme() {
-        let stock = Theme::default();
-        let mut painted = Theme::default();
         let settings = Settings::default();
         assert_eq!(settings.active_preset(), ThemePreset::Default);
-        paint_theme(&mut painted, &settings, None);
         let fields = |t: &Theme| {
             [
                 t.background,
@@ -1436,19 +1447,28 @@ mod tests {
                 t.caret,
             ]
         };
-        assert_eq!(fields(&painted), fields(&stock));
-        // Customize with a named accent is the old accent path, not a preset.
-        let mut custom = Settings::default();
-        custom.theme_preset = None;
-        custom.accent_preset = AccentPreset::Rose;
-        assert_eq!(custom.active_preset(), ThemePreset::Custom);
-        let mut themed = Theme::default();
-        paint_theme(
-            &mut themed,
-            &custom,
-            applied_preset_tokens(custom.active_preset(), false),
-        );
-        assert_ne!(themed.primary, stock.primary);
+        for dark in [true, false] {
+            let stock = stock_theme(dark);
+            // The base must be the real stock colors, not the all-zero default.
+            assert_ne!(fields(&stock), fields(&Theme::default()), "dark={dark}");
+            let mut painted = stock_theme(dark);
+            paint_theme(&mut painted, &settings, None);
+            assert_eq!(fields(&painted), fields(&stock), "dark={dark}");
+            // Customize with a named accent is the old accent path, not a preset.
+            let custom = Settings {
+                theme_preset: None,
+                accent_preset: AccentPreset::Rose,
+                ..Settings::default()
+            };
+            assert_eq!(custom.active_preset(), ThemePreset::Custom);
+            let mut themed = stock_theme(dark);
+            paint_theme(
+                &mut themed,
+                &custom,
+                applied_preset_tokens(custom.active_preset(), dark),
+            );
+            assert_ne!(themed.primary, stock.primary, "dark={dark}");
+        }
     }
 
     #[test]
@@ -1460,9 +1480,12 @@ mod tests {
             (AccentPreset::Violet, ColorName::Violet),
         ] {
             for dark in [true, false] {
-                let mut s = Settings::default(); // legacy file: no themePreset
-                s.theme_preset = None;
-                s.accent_preset = accent;
+                // legacy file: no themePreset
+                let mut s = Settings {
+                    theme_preset: None,
+                    accent_preset: accent,
+                    ..Settings::default()
+                };
                 assert_eq!(s.active_preset(), ThemePreset::Custom);
                 let painted = resolve_accent_color(&s, dark).unwrap();
                 assert_eq!(painted, name.scale(if dark { 400 } else { 600 }));
@@ -1531,8 +1554,10 @@ mod tests {
 
     #[test]
     fn accent_applies_only_under_customize() {
-        let mut s = Settings::default();
-        s.accent_preset = AccentPreset::Rose;
+        let mut s = Settings {
+            accent_preset: AccentPreset::Rose,
+            ..Settings::default()
+        };
         for preset in ThemePreset::ALL {
             s.theme_preset = Some(preset);
             assert_eq!(
@@ -1551,24 +1576,28 @@ mod tests {
 
     #[test]
     fn custom_accent_uses_hue() {
-        let mut s = Settings::default();
-        s.theme_preset = Some(ThemePreset::Custom);
-        s.accent_preset = AccentPreset::Custom;
-        s.accent_hue = 120.0;
-        s.accent_saturation = 70.0;
-        s.accent_lightness = 48.0;
+        let s = Settings {
+            theme_preset: Some(ThemePreset::Custom),
+            accent_preset: AccentPreset::Custom,
+            accent_hue: 120.0,
+            accent_saturation: 70.0,
+            accent_lightness: 48.0,
+            ..Settings::default()
+        };
         let c = resolve_accent_color(&s, false).unwrap();
         assert!((c.h - 120.0 / 360.0).abs() < 0.02);
     }
 
     #[test]
     fn custom_accent_respects_lightness() {
-        let mut s = Settings::default();
-        s.theme_preset = Some(ThemePreset::Custom);
-        s.accent_preset = AccentPreset::Custom;
-        s.accent_hue = 200.0;
-        s.accent_saturation = 80.0;
-        s.accent_lightness = 30.0;
+        let mut s = Settings {
+            theme_preset: Some(ThemePreset::Custom),
+            accent_preset: AccentPreset::Custom,
+            accent_hue: 200.0,
+            accent_saturation: 80.0,
+            accent_lightness: 30.0,
+            ..Settings::default()
+        };
         let dark = resolve_accent_color(&s, true).unwrap();
         s.accent_lightness = 70.0;
         let light = resolve_accent_color(&s, true).unwrap();

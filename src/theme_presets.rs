@@ -149,7 +149,9 @@ const GRAPHITE_AMBER_LIGHT: PresetTokens = PresetTokens {
     muted: 0x55595F,
     accent: 0xBF790A,
     accent_text: 0x8A5A00,
-    progress: 0xBF790A,
+    // Darker than the accent at the same hue (L 39.4% -> 37.3%) so the fill
+    // keeps 3:1 against its track (`border`): 2.72 with #BF790A, 3.01 now.
+    progress: 0xB57209,
     ink: 0x17181A,
     ok: 0x1B7F46,
     warn: 0x3F5F9E,

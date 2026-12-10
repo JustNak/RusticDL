@@ -894,7 +894,8 @@ fn preset_thumbnail(t: &PresetTokens, is_dark: bool) -> impl IntoElement {
         .child(div().w(px(34.)).h(px(8.)).rounded(px(3.)).bg(c(t.btnbg)));
 
     // (state dot, name width, progress: (fill width, fill color), selected)
-    let rows: [(u32, f32, Option<(f32, u32)>, bool); 6] = [
+    type ThumbRow = (u32, f32, Option<(f32, u32)>, bool);
+    let rows: [ThumbRow; 6] = [
         (t.accent, 0.80, Some((0.62, t.progress)), false),
         (t.accent, 0.66, Some((0.18, t.progress)), t.bold),
         (t.warn, 0.72, Some((0.34, t.warn)), false),
@@ -1000,7 +1001,7 @@ pub(crate) fn accent_hsl_slider_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::appearance::{hsla_to_hex, PresetChrome};
+    use crate::appearance::{hsla_to_hex, stock_theme, PresetChrome};
 
     fn hex(c: Hsla) -> String {
         hsla_to_hex(c).to_uppercase()
@@ -1044,7 +1045,6 @@ mod tests {
     /// made the selected segment invisible.
     #[test]
     fn segmented_control_default_and_customize_use_default_chrome_tokens() {
-        let theme = Theme::default();
         for (dark, container, selected, muted, accent) in [
             (true, "#161616", "#262626", "#A3A3A3", "#E5E5E5"),
             (false, "#FAFAFA", "#EAEAEA", "#525252", "#171717"),
@@ -1055,12 +1055,17 @@ mod tests {
                 muted,
                 "table drifted dark={dark}"
             );
+            // The painted base is the stock theme, where accent == secondary
+            // (the cause of the invisible selected segment).
+            let theme = stock_theme(dark);
+            assert_eq!(theme.accent, theme.secondary, "dark={dark}");
             let c = segmented_colors(&theme, None, dark);
             assert_eq!(hex(c.container), container, "dark={dark}");
             assert_eq!(hex(c.selected), selected, "dark={dark}");
             assert_eq!(hex(c.muted), muted, "dark={dark}");
             assert_eq!(hex(c.accent), accent, "dark={dark}");
-            assert_ne!(c.selected, theme.accent);
+            assert_ne!(c.selected, theme.accent, "dark={dark}");
+            assert_ne!(c.selected, theme.secondary, "dark={dark}");
         }
     }
 
@@ -1070,12 +1075,11 @@ mod tests {
     /// also requires the selected icon and text to reach 3:1 / 4.5:1.
     #[test]
     fn selected_segment_is_visible_in_all_14_variants() {
-        let theme = Theme::default();
         let h = |c: Hsla| u32::from_str_radix(hex(c).trim_start_matches('#'), 16).unwrap();
         let mut rows: Vec<(String, SegmentedColors)> = Vec::new();
         for dark in [true, false] {
             // Stock foreground for the mode (Default's text token is the stock one).
-            let mut stock = Theme::default();
+            let mut stock = stock_theme(dark);
             stock.foreground = rgb(preset_tokens(ThemePreset::Default, dark).unwrap().text).into();
             rows.push((
                 format!("Default/Customize dark={dark}"),
@@ -1084,7 +1088,7 @@ mod tests {
             for preset in named() {
                 let t = preset_tokens(preset, dark).unwrap();
                 // Container as painted: `theme.secondary` after apply_preset = surface.
-                let mut themed = Theme::default();
+                let mut themed = stock_theme(dark);
                 themed.secondary = rgb(t.surface).into();
                 themed.foreground = rgb(t.text).into();
                 themed.muted_foreground = rgb(t.muted).into();
