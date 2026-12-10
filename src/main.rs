@@ -20,6 +20,7 @@ mod resume_window;
 mod settings;
 mod single_instance;
 mod startup;
+mod theme_presets;
 mod tray;
 mod updater;
 mod wake_diag;

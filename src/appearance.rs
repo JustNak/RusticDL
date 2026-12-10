@@ -3,7 +3,8 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
-    hsla, px, App, Hsla, RenderImage, Window, WindowAppearance, WindowBackgroundAppearance,
+    hsla, px, rgb, App, Global, Hsla, RenderImage, Window, WindowAppearance,
+    WindowBackgroundAppearance,
 };
 use gpui_component::{ColorName, Colorize, Theme, ThemeMode};
 use image::{imageops::FilterType, Frame, ImageFormat, Rgba, RgbaImage};
@@ -12,24 +13,28 @@ use smallvec::SmallVec;
 #[cfg(not(windows))]
 use crate::hyprland;
 use crate::settings::{
-    AccentPreset, AppTheme, Settings, MAX_NOISE_INTENSITY, MAX_VIGNETTE_INTENSITY,
+    AccentPreset, AppTheme, Settings, ThemePreset, MAX_NOISE_INTENSITY, MAX_VIGNETTE_INTENSITY,
     MAX_WINDOW_TRANSPARENCY, MIN_WINDOW_OPACITY,
 };
+use crate::theme_presets::{preset_tokens, PresetTokens};
 
 /// Map a user theme choice to a concrete light/dark mode.
 pub fn resolve_theme_mode(theme: AppTheme, window: Option<&Window>, cx: &App) -> ThemeMode {
+    let os = window
+        .map(|w| w.appearance())
+        .unwrap_or_else(|| cx.window_appearance());
+    theme_mode_for(theme, os)
+}
+
+/// Theme choice + OS appearance → light/dark. `System` follows the OS.
+pub fn theme_mode_for(theme: AppTheme, os: WindowAppearance) -> ThemeMode {
     match theme {
         AppTheme::Light => ThemeMode::Light,
         AppTheme::Dark => ThemeMode::Dark,
-        AppTheme::System => {
-            let appearance = window
-                .map(|w| w.appearance())
-                .unwrap_or_else(|| cx.window_appearance());
-            match appearance {
-                WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
-                WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
-            }
-        }
+        AppTheme::System => match os {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+            WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
+        },
     }
 }
 
@@ -44,8 +49,12 @@ pub fn effective_window_opacity_alpha(transparency_pct: u8) -> f32 {
     1.0 - t * (1.0 - floor)
 }
 
-/// Accent Hsla for a preset (or custom HSL). `None` = keep stock theme primary.
+/// Accent Hsla for the Customize preset (named accent or custom HSL).
+/// `None` = keep stock theme primary (any other preset, or Default accent).
 pub fn resolve_accent_color(settings: &Settings, is_dark: bool) -> Option<Hsla> {
+    if settings.active_preset() != ThemePreset::Custom {
+        return None;
+    }
     let scale = if is_dark { 400 } else { 600 };
     let color = match settings.accent_preset {
         AccentPreset::Default => return None,
@@ -73,29 +82,6 @@ pub fn custom_accent_hsla(hue: f32, saturation: f32, lightness: f32) -> Hsla {
     let s = saturation.clamp(0.0, 100.0);
     let l = lightness.clamp(0.0, 100.0);
     gpui_component::hsl(h, s, l)
-}
-
-/// Swatch color for the settings accent picker (always vivid enough to read).
-///
-/// `stock_primary` is the live theme primary — used for **Default**, which does
-/// not override accents (`resolve_accent_color` → `None`). On dark themes that
-/// is often near-white (same as the Primary button), not the Blue preset.
-pub fn accent_swatch_color(
-    preset: AccentPreset,
-    custom_hue: f32,
-    custom_sat: f32,
-    custom_light: f32,
-    stock_primary: Hsla,
-) -> Hsla {
-    match preset {
-        AccentPreset::Default => stock_primary,
-        AccentPreset::Custom => custom_accent_hsla(custom_hue, custom_sat, custom_light),
-        other => {
-            let mut probe = Settings::default();
-            probe.accent_preset = other;
-            resolve_accent_color(&probe, true).unwrap_or(stock_primary)
-        }
-    }
 }
 
 fn readable_on(primary: Hsla) -> Hsla {
@@ -162,6 +148,114 @@ fn apply_accent(theme: &mut Theme, settings: &Settings) {
     } else {
         primary.darken(0.3)
     };
+}
+
+fn token(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+/// Paint a preset's tokens over the stock theme (every preset but Default
+/// and Customize).
+fn apply_preset(theme: &mut Theme, t: &PresetTokens) {
+    let bg = token(t.bg);
+    let surface = token(t.surface);
+    let border = token(t.border);
+    let text = token(t.text);
+    let muted = token(t.muted);
+    let accent = token(t.accent);
+    let hover = token(t.hover);
+    let btnbg = token(t.btnbg);
+
+    theme.background = bg;
+    theme.foreground = text;
+    theme.caret = text;
+    theme.border = border;
+    theme.input = border;
+    theme.ring = accent;
+    theme.selection = with_alpha(accent, 0.28);
+    theme.muted = surface;
+    theme.muted_foreground = muted;
+    theme.secondary = surface;
+    theme.secondary_foreground = text;
+    theme.secondary_hover = hover;
+    theme.secondary_active = hover;
+    theme.accent = hover;
+    theme.accent_foreground = text;
+    theme.group_box = surface;
+    theme.group_box_foreground = text;
+    theme.popover = bg;
+    theme.popover_foreground = text;
+    theme.title_bar = bg;
+    theme.title_bar_border = border;
+
+    theme.primary = btnbg;
+    theme.primary_foreground = token(t.btnfg);
+    theme.primary_hover = btnbg.opacity(0.9);
+    theme.primary_active = btnbg.opacity(0.8);
+    theme.progress_bar = token(t.progress);
+    theme.link = token(t.accent_text);
+    theme.link_hover = token(t.accent_text);
+    theme.link_active = token(t.accent_text);
+    theme.slider_bar = accent;
+    theme.drag_border = accent;
+    theme.drop_target = with_alpha(accent, 0.2);
+    theme.success = token(t.ok);
+    theme.warning = token(t.warn);
+    theme.danger = token(t.err);
+
+    theme.list = bg;
+    theme.list_even = bg;
+    theme.list_head = bg;
+    theme.list_hover = hover;
+    theme.list_active = token(t.rowsel);
+    theme.list_active_border = accent;
+    theme.table = bg;
+    theme.table_even = bg;
+    theme.table_head = bg;
+    theme.table_head_foreground = muted;
+    theme.table_hover = hover;
+    theme.table_active = token(t.rowsel);
+    theme.table_active_border = accent;
+    theme.table_row_border = border;
+
+    theme.sidebar = token(t.side);
+    theme.sidebar_border = border;
+    theme.sidebar_foreground = text;
+    theme.sidebar_accent = token(t.navsel);
+    theme.sidebar_accent_foreground = text;
+    theme.sidebar_primary = text;
+    theme.sidebar_primary_foreground = bg;
+}
+
+/// Preset colors the app paints itself (not stock theme fields): the active
+/// nav item. `None` while Default or Customize is active, so those keep
+/// today's look.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PresetChrome {
+    /// Active nav item background.
+    pub nav_active: Hsla,
+    /// Active nav marker and selected picker card.
+    pub accent: Hsla,
+    /// Check mark on the selected picker card.
+    pub ink: Hsla,
+}
+
+#[derive(Default)]
+struct ActivePresetChrome(Option<PresetChrome>);
+
+impl Global for ActivePresetChrome {}
+
+pub fn preset_chrome(cx: &App) -> Option<PresetChrome> {
+    cx.try_global::<ActivePresetChrome>().and_then(|g| g.0)
+}
+
+/// Theme tokens for the active preset and variant, or `None` for Default and
+/// Customize (stock theme, optional custom accent).
+fn applied_preset_tokens(preset: ThemePreset, is_dark: bool) -> Option<&'static PresetTokens> {
+    match preset {
+        ThemePreset::Default | ThemePreset::Custom => None,
+        other => preset_tokens(other, is_dark),
+    }
 }
 
 /// Soften large surface tokens for per-pixel translucency (non-Windows / composition path).
@@ -283,10 +377,19 @@ pub fn apply_appearance(settings: &Settings, window: Option<&mut Window>, cx: &m
 
     let mode = resolve_theme_mode(settings.theme, window.as_deref(), cx);
     Theme::change(mode, None, cx);
+    let tokens = applied_preset_tokens(settings.active_preset(), mode.is_dark());
+    cx.set_global(ActivePresetChrome(tokens.map(|t| PresetChrome {
+        nav_active: token(t.navsel),
+        accent: token(t.accent),
+        ink: token(t.ink),
+    })));
 
     {
         let theme = Theme::global_mut(cx);
-        apply_accent(theme, &settings);
+        match tokens {
+            Some(t) => apply_preset(theme, t),
+            None => apply_accent(theme, &settings),
+        }
         apply_shape_and_density(theme, &settings);
         // On Windows, layered alpha handles translucency — keep surfaces solid.
         // Elsewhere, fade theme surfaces for per-pixel glass.
@@ -503,6 +606,210 @@ fn build_film_grain_texture(size: u32, strength: f32) -> RenderImage {
 mod tests {
     use super::*;
 
+    // Copied from PRESETS.md "Tokens" table: preset, dark, then
+    // bg, side, surface, border, text, muted, accent, progress, rowsel, navsel, btnbg, btnfg.
+    const PRESETS_MD: [(ThemePreset, bool, [&str; 12]); 14] = [
+        (
+            ThemePreset::Default,
+            true,
+            [
+                "#0A0A0A", "#0A0A0A", "#161616", "#262626", "#F5F5F5", "#A3A3A3", "#E5E5E5",
+                "#E5E5E5", "#262626", "#262626", "#F5F5F5", "#0A0A0A",
+            ],
+        ),
+        (
+            ThemePreset::Default,
+            false,
+            [
+                "#FFFFFF", "#FAFAFA", "#FAFAFA", "#E5E5E5", "#171717", "#525252", "#171717",
+                "#171717", "#EAEAEA", "#EAEAEA", "#171717", "#FFFFFF",
+            ],
+        ),
+        (
+            ThemePreset::GraphiteAmber,
+            true,
+            [
+                "#17181A", "#121315", "#1E2022", "#2B2E32", "#ECEDEE", "#A9AEB4", "#E5A63B",
+                "#E5A63B", "#2C2E30", "#2C2E30", "#ECEDEE", "#17181A",
+            ],
+        ),
+        (
+            ThemePreset::GraphiteAmber,
+            false,
+            [
+                "#FBFBFB", "#F2F2F3", "#FFFFFF", "#E0E2E5", "#17181A", "#55595F", "#BF790A",
+                "#BF790A", "#EFEFEF", "#EFEFEF", "#17181A", "#FBFBFB",
+            ],
+        ),
+        (
+            ThemePreset::Harbor,
+            true,
+            [
+                "#0F1720", "#0B121A", "#152130", "#243447", "#E6EDF3", "#9FB1C2", "#3FC1BA",
+                "#3FC1BA", "#242F3E", "#242F3E", "#E6EDF3", "#0F1720",
+            ],
+        ),
+        (
+            ThemePreset::Harbor,
+            false,
+            [
+                "#FFFFFF", "#F1F4F7", "#F8FAFC", "#D9E0E7", "#15212C", "#455768", "#0B7F7A",
+                "#0B7F7A", "#E8EBED", "#E8EBED", "#15212C", "#FFFFFF",
+            ],
+        ),
+        (
+            ThemePreset::Paper,
+            true,
+            [
+                "#1C1B1A", "#171615", "#262524", "#373533", "#F5F5F4", "#B8B3AD", "#8FA8FF",
+                "#8FA8FF", "#343433", "#343433", "#F5F5F4", "#1C1B1A",
+            ],
+        ),
+        (
+            ThemePreset::Paper,
+            false,
+            [
+                "#FAFAF9", "#F3F2F0", "#FFFFFF", "#E7E5E4", "#1C1917", "#57534E", "#2F54D6",
+                "#2F54D6", "#EFEFEF", "#EFEFEF", "#1C1917", "#FAFAF9",
+            ],
+        ),
+        (
+            ThemePreset::Linen,
+            true,
+            [
+                "#1F1C19", "#191714", "#28241F", "#3A352E", "#F3EEE4", "#BDB5A6", "#D3A1D6",
+                "#D3A1D6", "#36322D", "#36322D", "#F3EEE4", "#1F1C19",
+            ],
+        ),
+        (
+            ThemePreset::Linen,
+            false,
+            [
+                "#FBFAF7", "#F2F0EB", "#FFFFFF", "#E3DFD6", "#26231E", "#5A554B", "#7B3F7E",
+                "#7B3F7E", "#F0F0EF", "#F0F0EF", "#26231E", "#FBFAF7",
+            ],
+        ),
+        (
+            ThemePreset::Moss,
+            true,
+            [
+                "#11170F", "#1A2A15", "#182216", "#2C3E27", "#EAF0E6", "#AEBCA6", "#6AC059",
+                "#6AC059", "#243B1E", "#243B1E", "#6AC059", "#0E1A0A",
+            ],
+        ),
+        (
+            ThemePreset::Moss,
+            false,
+            [
+                "#F8FAF6", "#E3EDDD", "#FFFFFF", "#D3E0CC", "#17200F", "#4C5A45", "#296E1C",
+                "#296E1C", "#DCEBD4", "#D2E5C8", "#296E1C", "#FFFFFF",
+            ],
+        ),
+        (
+            ThemePreset::Copper,
+            true,
+            [
+                "#1A1410", "#2E211A", "#241B15", "#43332A", "#F3EAE3", "#C4AFA1", "#E08A4F",
+                "#E08A4F", "#4A3226", "#4A3226", "#E08A4F", "#22120A",
+            ],
+        ),
+        (
+            ThemePreset::Copper,
+            false,
+            [
+                "#FDFAF8", "#F5E7DD", "#FFFFFF", "#EAD8CB", "#241811", "#644E41", "#A8501C",
+                "#A8501C", "#F4DFD1", "#F0D6C5", "#A8501C", "#FFFFFF",
+            ],
+        ),
+    ];
+
+    fn hex(c: u32) -> String {
+        format!("#{c:06X}")
+    }
+
+    #[test]
+    fn preset_token_table_matches_presets_md() {
+        for (preset, dark, want) in PRESETS_MD {
+            let t = preset_tokens(preset, dark).expect("preset has tokens");
+            let got = [
+                t.bg, t.side, t.surface, t.border, t.text, t.muted, t.accent, t.progress, t.rowsel,
+                t.navsel, t.btnbg, t.btnfg,
+            ]
+            .map(hex);
+            assert_eq!(got, want, "{preset:?} dark={dark}");
+        }
+    }
+
+    #[test]
+    fn every_preset_variant_paints_exact_theme_fields() {
+        for (preset, dark, want) in PRESETS_MD {
+            if preset == ThemePreset::Default {
+                continue;
+            }
+            let tokens = applied_preset_tokens(preset, dark).expect("preset applies tokens");
+            let mut theme = Theme::default();
+            apply_preset(&mut theme, tokens);
+            let got = [
+                theme.background,
+                theme.sidebar,
+                theme.secondary,
+                theme.border,
+                theme.foreground,
+                theme.muted_foreground,
+                theme.ring,
+                theme.progress_bar,
+                theme.list_active,
+                theme.sidebar_accent,
+                theme.primary,
+                theme.primary_foreground,
+            ]
+            .map(|c| c.to_hex());
+            assert_eq!(got, want, "{preset:?} dark={dark}");
+        }
+    }
+
+    #[test]
+    fn default_and_customize_keep_the_stock_theme() {
+        for dark in [true, false] {
+            assert!(applied_preset_tokens(ThemePreset::Default, dark).is_none());
+            assert!(applied_preset_tokens(ThemePreset::Custom, dark).is_none());
+            assert!(preset_tokens(ThemePreset::Custom, dark).is_none());
+        }
+    }
+
+    #[test]
+    fn system_theme_follows_os_appearance() {
+        use WindowAppearance::*;
+        assert_eq!(theme_mode_for(AppTheme::System, Dark), ThemeMode::Dark);
+        assert_eq!(
+            theme_mode_for(AppTheme::System, VibrantDark),
+            ThemeMode::Dark
+        );
+        assert_eq!(theme_mode_for(AppTheme::System, Light), ThemeMode::Light);
+        assert_eq!(
+            theme_mode_for(AppTheme::System, VibrantLight),
+            ThemeMode::Light
+        );
+        for os in [Dark, Light] {
+            assert_eq!(theme_mode_for(AppTheme::Dark, os), ThemeMode::Dark);
+            assert_eq!(theme_mode_for(AppTheme::Light, os), ThemeMode::Light);
+        }
+    }
+
+    #[test]
+    fn accent_applies_only_under_customize() {
+        let mut s = Settings::default();
+        s.accent_preset = AccentPreset::Rose;
+        for preset in ThemePreset::ALL {
+            s.theme_preset = Some(preset);
+            assert_eq!(
+                resolve_accent_color(&s, true).is_some(),
+                preset == ThemePreset::Custom,
+                "{preset:?}"
+            );
+        }
+    }
+
     #[test]
     fn default_accent_is_none() {
         let s = Settings::default();
@@ -512,6 +819,7 @@ mod tests {
     #[test]
     fn custom_accent_uses_hue() {
         let mut s = Settings::default();
+        s.theme_preset = Some(ThemePreset::Custom);
         s.accent_preset = AccentPreset::Custom;
         s.accent_hue = 120.0;
         s.accent_saturation = 70.0;
@@ -523,6 +831,7 @@ mod tests {
     #[test]
     fn custom_accent_respects_lightness() {
         let mut s = Settings::default();
+        s.theme_preset = Some(ThemePreset::Custom);
         s.accent_preset = AccentPreset::Custom;
         s.accent_hue = 200.0;
         s.accent_saturation = 80.0;
