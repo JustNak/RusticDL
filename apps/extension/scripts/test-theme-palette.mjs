@@ -62,7 +62,7 @@ try {
         const want = { ...f.popup, ...f.options };
         const got = Object.fromEntries(palette.paletteCssVariables(f.palette));
         assert.deepEqual(got, want, `${p} ${mode}`);
-        assert.equal(Object.keys(got).length, 41, `${p} ${mode}: 17 popup + 24 options variables`);
+        assert.equal(Object.keys(got).length, 42, `${p} ${mode}: 17 popup + 25 options variables (24 THEMES.md rows + --color-focus-ring)`);
       }
     }
     assert.deepEqual([...palette.PALETTE_CSS_VARIABLES].sort(), Object.keys({ ...fixture.themes.cerise.dark.popup, ...fixture.themes.cerise.dark.options }).sort());
@@ -141,24 +141,76 @@ try {
     assert.deepEqual(withExtra, good);
   });
 
-  test('normalizeAppearanceSettings keeps both palettes; appearanceForConnection drops them only while offline', () => {
+  test('normalizeAppearanceSettings keeps both palettes, whatever the connection (there is no offline stripping)', () => {
     const dto = { theme: 'system', accentColorLight: '#41079d', accentColorDark: '#9b8bfc', paletteLight: fixture.themes.indigo.light.palette, paletteDark: fixture.themes.indigo.dark.palette };
     assert.deepEqual(appearance.normalizeAppearanceSettings(dto), dto);
-    for (const c of ['connected', 'checking', 'error', undefined]) {
-      assert.deepEqual(appearance.appearanceForConnection(dto, c), dto, String(c));
-    }
-    for (const c of ['host_missing', 'app_missing', 'app_unreachable']) {
-      assert.deepEqual(appearance.appearanceForConnection(dto, c), { theme: 'system', accentColorLight: '#41079d', accentColorDark: '#9b8bfc' }, c);
-    }
+    assert.equal(appearance.appearanceForConnection, undefined, 'the offline palette drop is gone (M1)');
     assert.equal(appearance.paletteForMode(dto, true), dto.paletteDark);
     assert.equal(appearance.paletteForMode(dto, false), dto.paletteLight);
+  });
+
+  test('M2: the Options focus ring is the full-strength accent_text whenever a palette is painted', () => {
+    for (const p of PRESETS) {
+      for (const mode of ['light', 'dark']) {
+        const f = fixture.themes[p][mode];
+        const vars = Object.fromEntries(palette.paletteCssVariables(f.palette));
+        assert.equal(vars['--color-focus-ring'], f.palette.accentText, `${p} ${mode}`);
+        assert.equal(f.options['--color-focus-ring'], f.palette.accentText, `${p} ${mode} fixture`);
+        assert.equal(vars['--color-focus-ring'], vars['--color-ring'], `${p} ${mode} ring and focus ring`);
+      }
+    }
+    const css = readFileSync(join(root, 'src/shared/theme.css'), 'utf8');
+    assert.match(css, /outline: 2px solid var\(--color-focus-ring, color-mix\(in srgb, var\(--color-ring\) 70%, transparent\)\);/);
+  });
+
+  test('W226-2: hostile palette values are rejected (the whole palette is dropped)', () => {
+    const good = fixture.themes.indigo.dark.palette;
+    const hostile = {
+      semicolon: '#112233;background:url(//evil/x)',
+      semicolonOnly: '#112233;',
+      closingBrace: '#112233}body{x:y',
+      urlFunction: 'url(https://evil/x)',
+      urlAfterHex: '#112233 url(x)',
+      newlineTrailing: '#112233\n#445566',
+      newlineInside: '#11223\n3',
+      carriageReturn: '#112233\r\n#445566',
+      nul: '#11223\u0000',
+      oversized: '#' + 'a'.repeat(1_000_000),
+      oversizedValid: '#112233' + ' '.repeat(100_000) + '44',
+      importRule: '@import "x"',
+      expression: 'expression(1)',
+      customProperty: 'var(--x)',
+      shortHex: '#fff',
+      alphaHex: '#11223344',
+      nonString: { toString: () => '#112233' },
+      array: ['#112233'],
+      number: 1122867,
+    };
+    for (const key of palette.PALETTE_KEYS) {
+      for (const [name, value] of Object.entries(hostile)) {
+        assert.equal(palette.normalizePalette({ ...good, [key]: value }), undefined, `${key} ${name}`);
+        assert.equal(appearance.normalizeAppearanceSettings({ theme: 'dark', paletteDark: { ...good, [key]: value } }).paletteDark, undefined, `${key} ${name} via appearance`);
+      }
+    }
+    const r = fakeRoot();
+    assert.equal(palette.paintPalette(r, palette.normalizePalette({ ...good, bg: hostile.semicolon })), false);
+    assert.equal(r.vars.size, 0);
+    const proto = JSON.parse('{"__proto__":{"polluted":"#112233","bg":"#000000"},' + Object.entries(good).map(([k, v]) => `"${k}":"${v}"`).join(',') + '}');
+    const kept = palette.normalizePalette(proto);
+    assert.deepEqual(kept, good);
+    assert.equal(Object.hasOwn(kept, '__proto__'), false);
+    assert.equal(({}).polluted, undefined);
+    assert.equal(({}).bg, undefined);
+    const protoOnly = JSON.parse('{"__proto__":' + JSON.stringify(good) + '}');
+    assert.equal(palette.normalizePalette(protoOnly), undefined, 'palette values supplied only through a __proto__ key are not read');
+    assert.deepEqual(palette.normalizePalette({ ...good, bg: '  #AABBCC\t' }), { ...good, bg: '#aabbcc' });
   });
 
   test('paint and clear: a safe palette sets every variable; clearPalette removes exactly those', () => {
     const r = fakeRoot();
     r.style.setProperty('--popup-disabled-opacity', '0.45');
     assert.equal(palette.paintPalette(r, fixture.themes.moss.light.palette), true);
-    assert.equal(r.vars.size, 42);
+    assert.equal(r.vars.size, 43);
     assert.equal(r.vars.get('--color-background'), '#f8faf6');
     palette.clearPalette(r);
     assert.deepEqual([...r.vars.keys()], ['--popup-disabled-opacity']);
@@ -193,6 +245,32 @@ try {
     test('background stores a palette-only change (same theme and accents)', () => {
       assert.equal(stored.paletteDark.hover, '#4d2236');
       assert.equal(store['appearance-settings'].paletteDark.hover, '#4d2236');
+    });
+    // M1: an offline answer keeps the last known palette in the store and in the state the pages paint.
+    const withPalette = { ...base, paletteDark: fixture.themes.cerise.dark.palette, paletteLight: fixture.themes.cerise.light.palette };
+    const pong = (appearanceSettings) => ({ ok: true, requestId: 'r', type: 'pong', payload: { connectionState: 'connected', appearanceSettings } });
+    const offline = (code) => ({ ok: false, requestId: 'r', type: 'rejected', code, message: 'offline' });
+    await state.setLastResult('connected', pong(withPalette));
+    for (const [connection, code] of [['host_missing', 'HOST_NOT_FOUND'], ['app_missing', 'APP_NOT_INSTALLED'], ['app_unreachable', 'APP_UNREACHABLE']]) {
+      const after = await state.setLastResult(connection, offline(code));
+      test(`offline ${connection}: the state keeps the last known palettes and the store is untouched`, () => {
+        assert.equal(after.connection, connection);
+        assert.deepEqual(after.appearanceSettings.paletteDark, fixture.themes.cerise.dark.palette);
+        assert.deepEqual(after.appearanceSettings.paletteLight, fixture.themes.cerise.light.palette);
+        assert.deepEqual(store['appearance-settings'].paletteDark, fixture.themes.cerise.dark.palette);
+      });
+    }
+    // A pong with no appearance at all (older app) keeps it too; only an explicit appearance without a palette clears it.
+    const noAppearance = await state.setLastResult('connected', { ok: true, requestId: 'r', type: 'pong', payload: { connectionState: 'connected' } });
+    test('a connected pong without appearanceSettings keeps the palette', () => {
+      assert.deepEqual(noAppearance.appearanceSettings.paletteDark, fixture.themes.cerise.dark.palette);
+    });
+    const customize = await state.setLastResult('connected', pong(base));
+    test('a connected pong with appearance and no palette (Customize) clears it from state and store', () => {
+      assert.equal(customize.appearanceSettings.paletteDark, undefined);
+      assert.equal(customize.appearanceSettings.paletteLight, undefined);
+      assert.equal(store['appearance-settings'].paletteDark, undefined);
+      assert.equal(store['appearance-settings'].paletteLight, undefined);
     });
     await state.setAppearanceSettings(base);
     test('background stores the palette removal (Customize after a preset)', () => {

@@ -64,7 +64,8 @@
      "--color-warning": "#a16207",
      "--color-ring": "#171717",
      "--color-title-bar": "#fafafa",
-     "--color-title-bar-border": "#e5e5e5"
+     "--color-title-bar-border": "#e5e5e5",
+     "--color-focus-ring": "#171717"
     }
    },
    "dark": {
@@ -129,7 +130,8 @@
      "--color-warning": "#fbbf24",
      "--color-ring": "#e5e5e5",
      "--color-title-bar": "#0a0a0a",
-     "--color-title-bar-border": "#262626"
+     "--color-title-bar-border": "#262626",
+     "--color-focus-ring": "#e5e5e5"
     }
    }
   },
@@ -196,7 +198,8 @@
      "--color-warning": "#3f5f9e",
      "--color-ring": "#8a5a00",
      "--color-title-bar": "#f2f2f3",
-     "--color-title-bar-border": "#e0e2e5"
+     "--color-title-bar-border": "#e0e2e5",
+     "--color-focus-ring": "#8a5a00"
     }
    },
    "dark": {
@@ -261,7 +264,8 @@
      "--color-warning": "#8fa6cf",
      "--color-ring": "#e5a63b",
      "--color-title-bar": "#121315",
-     "--color-title-bar-border": "#2b2e32"
+     "--color-title-bar-border": "#2b2e32",
+     "--color-focus-ring": "#e5a63b"
     }
    }
   },
@@ -328,7 +332,8 @@
      "--color-warning": "#9a5b00",
      "--color-ring": "#0a6c68",
      "--color-title-bar": "#f1f4f7",
-     "--color-title-bar-border": "#d9e0e7"
+     "--color-title-bar-border": "#d9e0e7",
+     "--color-focus-ring": "#0a6c68"
     }
    },
    "dark": {
@@ -393,7 +398,8 @@
      "--color-warning": "#e0b04c",
      "--color-ring": "#3fc1ba",
      "--color-title-bar": "#0b121a",
-     "--color-title-bar-border": "#243447"
+     "--color-title-bar-border": "#243447",
+     "--color-focus-ring": "#3fc1ba"
     }
    }
   },
@@ -460,7 +466,8 @@
      "--color-warning": "#a16207",
      "--color-ring": "#2f54d6",
      "--color-title-bar": "#f3f2f0",
-     "--color-title-bar-border": "#e7e5e4"
+     "--color-title-bar-border": "#e7e5e4",
+     "--color-focus-ring": "#2f54d6"
     }
    },
    "dark": {
@@ -525,7 +532,8 @@
      "--color-warning": "#e0b04c",
      "--color-ring": "#8fa8ff",
      "--color-title-bar": "#171615",
-     "--color-title-bar-border": "#373533"
+     "--color-title-bar-border": "#373533",
+     "--color-focus-ring": "#8fa8ff"
     }
    }
   },
@@ -592,7 +600,8 @@
      "--color-warning": "#94600b",
      "--color-ring": "#7b3f7e",
      "--color-title-bar": "#f2f0eb",
-     "--color-title-bar-border": "#e3dfd6"
+     "--color-title-bar-border": "#e3dfd6",
+     "--color-focus-ring": "#7b3f7e"
     }
    },
    "dark": {
@@ -657,7 +666,8 @@
      "--color-warning": "#e0b04c",
      "--color-ring": "#d3a1d6",
      "--color-title-bar": "#191714",
-     "--color-title-bar-border": "#3a352e"
+     "--color-title-bar-border": "#3a352e",
+     "--color-focus-ring": "#d3a1d6"
     }
    }
   },
@@ -724,7 +734,8 @@
      "--color-warning": "#94600b",
      "--color-ring": "#296e1c",
      "--color-title-bar": "#e3eddd",
-     "--color-title-bar-border": "#d3e0cc"
+     "--color-title-bar-border": "#d3e0cc",
+     "--color-focus-ring": "#296e1c"
     }
    },
    "dark": {
@@ -789,7 +800,8 @@
      "--color-warning": "#e0b04c",
      "--color-ring": "#6ac059",
      "--color-title-bar": "#1a2a15",
-     "--color-title-bar-border": "#2c3e27"
+     "--color-title-bar-border": "#2c3e27",
+     "--color-focus-ring": "#6ac059"
     }
    }
   },
@@ -856,7 +868,8 @@
      "--color-warning": "#94600b",
      "--color-ring": "#a44c17",
      "--color-title-bar": "#f5e7dd",
-     "--color-title-bar-border": "#ead8cb"
+     "--color-title-bar-border": "#ead8cb",
+     "--color-focus-ring": "#a44c17"
     }
    },
    "dark": {
@@ -921,7 +934,8 @@
      "--color-warning": "#e0b04c",
      "--color-ring": "#e18b50",
      "--color-title-bar": "#2e211a",
-     "--color-title-bar-border": "#43332a"
+     "--color-title-bar-border": "#43332a",
+     "--color-focus-ring": "#e18b50"
     }
    }
   },
@@ -988,7 +1002,8 @@
      "--color-warning": "#94600b",
      "--color-ring": "#b1086b",
      "--color-title-bar": "#ffc7dc",
-     "--color-title-bar-border": "#efacc6"
+     "--color-title-bar-border": "#efacc6",
+     "--color-focus-ring": "#b1086b"
     }
    },
    "dark": {
@@ -1053,7 +1068,8 @@
      "--color-warning": "#e0b04c",
      "--color-ring": "#ff77b4",
      "--color-title-bar": "#4e092e",
-     "--color-title-bar-border": "#6c2e4a"
+     "--color-title-bar-border": "#6c2e4a",
+     "--color-focus-ring": "#ff77b4"
     }
    }
   },
@@ -1120,7 +1136,8 @@
      "--color-warning": "#94600b",
      "--color-ring": "#41079d",
      "--color-title-bar": "#a497fc",
-     "--color-title-bar-border": "#9280f5"
+     "--color-title-bar-border": "#9280f5",
+     "--color-focus-ring": "#41079d"
     }
    },
    "dark": {
@@ -1185,7 +1202,8 @@
      "--color-warning": "#e0b04c",
      "--color-ring": "#9b8bfc",
      "--color-title-bar": "#250460",
-     "--color-title-bar-border": "#4b1aad"
+     "--color-title-bar-border": "#4b1aad",
+     "--color-focus-ring": "#9b8bfc"
     }
    }
   }
