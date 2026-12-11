@@ -8,7 +8,9 @@ name = os.path.basename(app)
 
 files = [app]
 symlinks = {"Applications": "/Applications"}
-hide_extensions = [name]
+# No hide_extensions: dmgbuild would SetFile -a E the app, which writes a
+# FinderInfo xattr that makes `codesign --verify --strict` fail. Finder hides
+# the .app suffix on bundles anyway.
 icon = os.path.join(app, "Contents", "Resources", "AppIcon.icns")
 background = defines["background"]  # noqa: F821  (background@2x.png beside it)
 
