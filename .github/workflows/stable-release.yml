@@ -378,7 +378,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: stable-assets-macos
-          path: dist-release/RusticDL-macos-arm64.tar.gz
+          path: |
+            dist-release/RusticDL-macos-arm64.tar.gz
+            dist-release/RusticDL-macos-arm64.dmg
           if-no-files-found: error
 
   release-linux:
@@ -677,8 +679,9 @@ jobs:
             | **RusticDL-windows-x64.zip** | Portable desktop app only |
             | **RusticDL-full-windows-x64.zip** | Portable app + native host + scripts + extensions |
             | **RusticDL-macos-arm64.tar.gz** | macOS (Apple Silicon) `RusticDL.app` + native host + updater + install-macos.sh |
+            | **RusticDL-macos-arm64.dmg** | macOS (Apple Silicon) drag-to-install disk image with `RusticDL.app` |
             | **RusticDL-linux-x64.tar.gz** | Linux app + native host + updater + install.sh |
-            | **SHA256SUMS** | GNU sha256sum listing (Linux tarball + Windows setup.exe + macOS tarball) |
+            | **SHA256SUMS** | GNU sha256sum listing (Linux tarball + Windows setup.exe + macOS tarball and DMG) |
             | **extension-chromium.zip** | Chromium / Edge / Brave extension |
             | **extension-firefox.zip** | Firefox extension |
 

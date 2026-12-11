@@ -153,6 +153,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.89
@@ -188,6 +190,7 @@ jobs:
           name: nightly-assets-macos
           path: |
             dist-release/RusticDL-macos-arm64.tar.gz
+            dist-release/RusticDL-macos-arm64.dmg
             dist-release/SHA256SUMS.macos
           if-no-files-found: error
 
@@ -331,7 +334,8 @@ jobs:
             | **RusticDL-full-windows-x64.zip** | Portable app + native host + scripts + extensions |
             | **RusticDL-linux-x64.tar.gz** | Linux app + native host + updater + install.sh |
             | **RusticDL-macos-arm64.tar.gz** | macOS (Apple Silicon) `RusticDL.app` + native host + updater + install-macos.sh |
-            | **SHA256SUMS** | GNU sha256sum listing (Linux tarball + Windows setup.exe + macOS tarball) |
+            | **RusticDL-macos-arm64.dmg** | macOS (Apple Silicon) drag-to-install disk image with `RusticDL.app` |
+            | **SHA256SUMS** | GNU sha256sum listing (Linux tarball + Windows setup.exe + macOS tarball and DMG) |
             | **extension-chromium.zip** | Chromium / Edge / Brave extension |
             | **extension-firefox.zip** | Firefox extension |
 
