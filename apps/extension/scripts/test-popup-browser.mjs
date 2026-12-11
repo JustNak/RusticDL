@@ -335,6 +335,8 @@ try {
     ...accents.filter((a) => ['paper', 'linen', 'moss'].includes(a.preset)).map((a) => [a.preset[0].toUpperCase() + a.preset.slice(1), { accentColorLight: a.light, accentColorDark: a.dark }, undefined]),
     ['Mixer #788cc8 (label 3.29:1)', { accentColorDark: '#788cc8' }, undefined],
     ['Mixer #9f6fcc (label 3.737:1)', { accentColorDark: '#9f6fcc' }, undefined],
+    // M-220: kept light accent with the lowest label ratio (4.946:1); the label does not start with "Mixer", so the loop asserts it is kept.
+    ['Kept #b235c9 (label 4.946:1)', { accentColorLight: '#b235c9' }, undefined],
     ...CUSTOMIZE_SWATCHES.map((sw) => [`Customize ${sw.name}`, { accentColorLight: sw.light, accentColorDark: sw.dark }, sw.name]),
   ];
   const optionsRows = [];
