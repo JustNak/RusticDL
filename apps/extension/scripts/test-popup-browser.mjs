@@ -10,7 +10,9 @@
  *
  * Run: node ./scripts/test-popup-browser.mjs   (CHROME_BIN=... to pick a browser)
  */
-import { buildExtension, CUSTOMIZE_SWATCHES, loadBackground, openBrowser, presetAccents, STATE_NAMES } from './popup-harness.mjs';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { buildExtension, CUSTOMIZE_SWATCHES, extRoot, loadBackground, openBrowser, presetAccents, STATE_NAMES } from './popup-harness.mjs';
 
 const failures = [];
 let checks = 0;
@@ -329,6 +331,8 @@ try {
     ['Graphite Amber', { accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' }, undefined],
     ['Harbor', { accentColorLight: '#0a6c68', accentColorDark: '#3fc1ba' }, undefined],
     ['Copper', { accentColorLight: '#a8501c', accentColorDark: '#e08a4f' }, undefined],
+    // L20: the other three named presets, read from theme_presets.rs like the popup cases.
+    ...accents.filter((a) => ['paper', 'linen', 'moss'].includes(a.preset)).map((a) => [a.preset[0].toUpperCase() + a.preset.slice(1), { accentColorLight: a.light, accentColorDark: a.dark }, undefined]),
     ['Mixer #788cc8 (label 3.29:1)', { accentColorDark: '#788cc8' }, undefined],
     ...CUSTOMIZE_SWATCHES.map((sw) => [`Customize ${sw.name}`, { accentColorLight: sw.light, accentColorDark: sw.dark }, sw.name]),
   ];
@@ -464,6 +468,26 @@ try {
         ok(u.length === 1 && u[0][row.key] === row.flipped && changes === 1, `L-r3a held ${name} on ${row.name}: ${u.length} updates, ${changes} change events (want exactly 1)`);
       }
     }
+    // L18: Escape on a focused toggle does not toggle it; Enter and Space still do, a held Enter still sends one.
+    for (const row of ROWS) {
+      await page.load({ state: await bg.state('connected-active', undefined) });
+      await withChangeCounter();
+      await page.tab(ROWS.indexOf(row) + 1);
+      ok((await page.evaluate('document.activeElement && document.activeElement.id')) === row.toggle, `L18 ${row.name}: the switch has focus before Escape`);
+      const before = await page.evaluate(`document.querySelector('#${row.toggle}').checked`);
+      await page.key('Escape', 'Escape', 27);
+      await page.holdKey('Escape', 'Escape', 27, 3);
+      const u = await updates();
+      const changes = await page.evaluate('window.__changes');
+      const checked = await page.evaluate(`document.querySelector('#${row.toggle}').checked`);
+      ok(u.length === 0 && changes === 0 && checked === before, `L18 Escape on ${row.name}: ${u.length} updates, ${changes} change events, checked ${checked} (want 0, 0, unchanged)`);
+      await page.key('Enter', 'Enter', 13);
+      let u2 = await updates();
+      ok(u2.length === 1 && u2[0][row.key] === row.flipped, `L18 Enter still toggles ${row.name} after Escape: ${u2.length} updates`);
+      await page.key(' ', 'Space', 32);
+      u2 = await updates();
+      ok(u2.length === 2, `L18 Space still toggles ${row.name} after Escape: ${u2.length} updates (want 2)`);
+    }
     // Disabled rows stay inert: capture off disables Silent download; "updating" disables both.
     await page.load({ state: await bg.state('capture-off', undefined) });
     await withChangeCounter();
@@ -489,6 +513,43 @@ try {
   }
 } finally {
   await page.close();
+}
+
+// L15: the Firefox build ships the bundled preload, and it runs the shared guard (popup.js / options.js blocked,
+// so only appearance-preload.js paints). Unsafe accents fall back exactly as in the Chromium build.
+{
+  const ffDist = join(extRoot, 'dist/firefox');
+  for (const f of ['appearance-preload.js', 'popup.html', 'options.html']) {
+    ok(existsSync(join(ffDist, f)), `L15 dist/firefox/${f} exists`);
+  }
+  const src = existsSync(join(ffDist, 'appearance-preload.js')) ? readFileSync(join(ffDist, 'appearance-preload.js'), 'utf8') : '';
+  ok(src.length > 0 && !/^\s*(import|export)\b/m.test(src) && !/\bfrom\s*['"]\.\/accentGuard['"]/.test(src), 'L15 dist/firefox/appearance-preload.js is a bundled classic script (no import/export)');
+  ok(/appearance-preload\.js/.test(readFileSync(join(ffDist, 'popup.html'), 'utf8')) && /appearance-preload\.js/.test(readFileSync(join(ffDist, 'options.html'), 'utf8')), 'L15 Firefox popup.html and options.html load appearance-preload.js');
+  if (existsSync(join(ffDist, 'appearance-preload.js'))) {
+    const fp = await openBrowser(ffDist);
+    try {
+      const cases = [
+        ['Customize Amber', { accentColorLight: '#d97706', accentColorDark: '#fbbf24' }, { light: undefined, dark: '#fbbf24' }, { light: '#60a5fa', dark: '#fbbf24' }],
+        ['Customize Rose', { accentColorLight: '#e11d48', accentColorDark: '#fb7185' }, { light: undefined, dark: undefined }, { light: '#60a5fa', dark: '#60a5fa' }],
+        ['Graphite Amber', { accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' }, { light: '#8a5a00', dark: '#e5a63b' }, { light: '#8a5a00', dark: '#e5a63b' }],
+      ];
+      for (const [label, acc, popupWant, optionsWant] of cases) {
+        for (const mode of ['light', 'dark']) {
+          await fp.media(mode);
+          const appearance = { theme: mode, ...acc };
+          await fp.load({ blockUrls: ['*popup.js'], appearance, state: {} });
+          const t = (await fp.probe()).tokens;
+          const want = popupWant[mode] ?? DEFAULT_TOKENS[mode].accent;
+          ok(t['--popup-accent'].toLowerCase() === want.toLowerCase(), `L15 firefox popup preload ${label} ${mode}: --popup-accent ${t['--popup-accent']} want ${want}`);
+          await fp.load({ page: 'options.html', blockUrls: ['*options.js'], appearance, state: {} });
+          const primary = await fp.evaluate("document.documentElement.style.getPropertyValue('--color-primary')");
+          ok(primary === optionsWant[mode], `L15 firefox options preload ${label} ${mode}: --color-primary ${primary} want ${optionsWant[mode]}`);
+        }
+      }
+    } finally {
+      await fp.close();
+    }
+  }
 }
 
 console.log(`popup browser (${page.chrome}): ${checks} checks, ${failures.length} failures`);

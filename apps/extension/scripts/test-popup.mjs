@@ -228,6 +228,48 @@ try {
     assert.equal(appearance.guardedPopupAccent('#788cc8', true), '#788cc8'); // thumb 3.29:1 >= 3
   });
 
+  const guard = await load('src/shared/accentGuard.ts');
+
+  test('L14 guard boundary: TEXT_CONTRAST_MIN is 4.5 and the text check is inclusive at 4.5:1, just below fails', () => {
+    // Light popup row hover fill --popup hover #eaeaea (POPUP_ACCENT_BACKDROPS.light[1]).
+    assert.equal(guard.POPUP_ACCENT_BACKDROPS.light[1], '#eaeaea');
+    const above = guard.contrastRatio('#98518a', '#eaeaea');
+    const below = guard.contrastRatio('#b11bca', '#eaeaea');
+    assert.ok(above >= 4.5 && above < 4.500001, `#98518a on #eaeaea is ${above}, want 4.5 (just at/above)`);
+    assert.ok(below < 4.5 && below > 4.4999, `#b11bca on #eaeaea is ${below}, want just below 4.5`);
+    assert.equal(guard.accentIsSafe('#98518a', guard.POPUP_ACCENT_BACKDROPS.light, guard.THUMB_CONTRAST_MIN), true, 'accentIsSafe #98518a (4.5000004:1 on #eaeaea)');
+    assert.equal(guard.accentIsSafe('#b11bca', guard.POPUP_ACCENT_BACKDROPS.light, guard.THUMB_CONTRAST_MIN), false, 'accentIsSafe #b11bca (4.4999985:1 on #eaeaea)');
+    assert.equal(guard.guardedPopupAccent('#98518a', false), '#98518a', 'guardedPopupAccent #98518a light kept');
+    assert.equal(guard.guardedPopupAccent('#b11bca', false), undefined, 'guardedPopupAccent #b11bca light falls back');
+    // Dark popup row hover fill #262626 (POPUP_ACCENT_BACKDROPS.dark[1]).
+    assert.equal(guard.POPUP_ACCENT_BACKDROPS.dark[1], '#262626');
+    assert.ok(guard.contrastRatio('#e85f62', '#262626') >= 4.5 && guard.contrastRatio('#f404fa', '#262626') < 4.5);
+    assert.equal(guard.guardedPopupAccent('#e85f62', true), '#e85f62', 'guardedPopupAccent #e85f62 dark kept');
+    assert.equal(guard.guardedPopupAccent('#f404fa', true), undefined, 'guardedPopupAccent #f404fa dark falls back');
+    // The Lens pair, further from the boundary: #696969 kept, #6a6a6a falls back (light).
+    assert.equal(guard.guardedPopupAccent('#696969', false), '#696969');
+    assert.equal(guard.guardedPopupAccent('#6a6a6a', false), undefined);
+    assert.equal(guard.TEXT_CONTRAST_MIN, 4.5, 'TEXT_CONTRAST_MIN');
+  });
+
+  test('L14 guard boundary: THUMB_CONTRAST_MIN is 3 and the non-text check is inclusive at 3:1, just below fails', () => {
+    // Both accents clear 4.5:1 on the dark popup surface #0a0a0a and hover #262626; only the thumb differs.
+    const above = guard.contrastRatio('#ffffff', '#e969a1');
+    const below = guard.contrastRatio('#ffffff', '#989a30');
+    assert.equal(guard.readableForegroundForHex('#e969a1'), '#ffffff');
+    assert.equal(guard.readableForegroundForHex('#989a30'), '#ffffff');
+    assert.ok(above >= 3 && above < 3.000001, `thumb #ffffff on #e969a1 is ${above}, want 3 (just at/above)`);
+    assert.ok(below < 3 && below > 2.9999, `thumb #ffffff on #989a30 is ${below}, want just below 3`);
+    for (const h of ['#e969a1', '#989a30']) {
+      assert.ok(guard.contrastRatio(h, '#0a0a0a') >= 4.5 && guard.contrastRatio(h, '#262626') >= 4.5, `${h} clears the dark popup text check`);
+    }
+    assert.equal(guard.accentIsSafe('#e969a1', guard.POPUP_ACCENT_BACKDROPS.dark, guard.THUMB_CONTRAST_MIN), true, 'accentIsSafe #e969a1 (thumb 3.0000002:1)');
+    assert.equal(guard.accentIsSafe('#989a30', guard.POPUP_ACCENT_BACKDROPS.dark, guard.THUMB_CONTRAST_MIN), false, 'accentIsSafe #989a30 (thumb 2.9999998:1)');
+    assert.equal(guard.guardedPopupAccent('#e969a1', true), '#e969a1', 'guardedPopupAccent #e969a1 dark kept');
+    assert.equal(guard.guardedPopupAccent('#989a30', true), undefined, 'guardedPopupAccent #989a30 dark falls back');
+    assert.equal(guard.THUMB_CONTRAST_MIN, 3, 'THUMB_CONTRAST_MIN');
+  });
+
   test('one shared guard: the preload, appearance.ts and the pages do not carry a copy of the contrast maths', () => {
     const guard = read('src/shared/accentGuard.ts');
     assert.equal((guard.match(/0\.04045/g) ?? []).length, 1, 'relative luminance exists once, in accentGuard.ts');
