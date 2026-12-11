@@ -239,7 +239,7 @@ try {
     }
   });
 
-  test('Options guard: an accent whose Save settings label is under 4.5:1 falls back (label is text), the popup thumb rule stays 3:1', () => {
+  test('Options guard: an accent whose Save label is under 4.5:1 falls back (label is text), the popup thumb rule stays 3:1', () => {
     // Dark #788cc8: 5.9:1 on the Options surface, white label only 3.29:1 on it.
     assert.ok(appearance.contrastRatio('#ffffff', '#788cc8') < 4.5 && appearance.contrastRatio('#ffffff', '#788cc8') >= 3);
     assert.equal(appearance.readableForegroundForHex('#788cc8'), '#ffffff');

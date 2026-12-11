@@ -4,7 +4,7 @@ The RusticDL browser extension ships the following third-party material.
 
 ## Lucide icons
 
-The popup uses Lucide icons (https://lucide.dev): `zap`, `arrow-down-to-line`, `external-link`, `rotate-cw` and `settings`. The `zap` and `arrow-down-to-line` sources are in `src/icons/`. All are drawn inline at stroke width 1.6. License text, verbatim from https://github.com/lucide-icons/lucide/blob/main/LICENSE:
+The popup and the Options page use Lucide icons (https://lucide.dev): `zap`, `arrow-down-to-line`, `external-link`, `rotate-cw`, `settings`, `search`, `plus` and `rotate-ccw`. The `zap` and `arrow-down-to-line` sources are in `src/icons/`. All are drawn inline: the popup row icons (`zap`, `arrow-down-to-line`, `external-link` and `rotate-cw`) at stroke width 1.6, and the popup header `settings` gear and the Options page `search`, `plus` and `rotate-ccw` at stroke width 2. License text, verbatim from https://github.com/lucide-icons/lucide/blob/main/LICENSE:
 
 ```text
 ISC License

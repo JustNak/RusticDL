@@ -334,7 +334,7 @@ try {
   })()`);
   // The Options page's own surface, panel and row-hover colours, measured on the real page, equal the guard's constants.
   const OPTIONS_BACKDROPS = { light: ['#f4f4f5', '#ffffff', '#f4f4f5'], dark: ['#0d0d0f', '#0f0f12', '#1d1d20'] };
-  // Options: accent >= 4.5 on every Options backdrop, and the "Save settings" label (text) >= 4.5 on the accent.
+  // Options: accent >= 4.5 on every Options backdrop, and the "Save" label (text) >= 4.5 on the accent.
   const optionsSafe = (hex, mode) => OPTIONS_BACKDROPS[mode].every((b) => ratio(rgb(hex), rgb(b)) >= 4.5) && ratio(rgb(readable(hex)), rgb(hex)) >= 4.5;
   for (const mode of ['light', 'dark']) {
     await page.media(mode);
@@ -367,7 +367,7 @@ try {
       const safe = sent ? optionsSafe(sent, mode) : false;
       if (swatch) ok(!safe === OPTIONS_FALLS_BACK[mode].includes(swatch), `options ${label}/${mode} ${sent}: computed safe=${safe}, table says falls back=${OPTIONS_FALLS_BACK[mode].includes(swatch)}`);
       else if (sent && !label.startsWith('Mixer')) ok(safe, `options ${label}/${mode} ${sent} is a named-preset accent and must be kept`);
-      else if (sent) ok(!safe, `options ${label}/${mode} ${sent}: the Save settings label is under 4.5:1, so the accent must fall back`);
+      else if (sent) ok(!safe, `options ${label}/${mode} ${sent}: the Save label is under 4.5:1, so the accent must fall back`);
       const want = safe ? sent : OPTIONS_DEFAULT;
       await page.load({ page: 'options.html', state: await bg.state('connected-idle', appearance) });
       const o = await optionsProbe();
@@ -376,9 +376,9 @@ try {
       ok(o.foreground === readable(want), `options ${label}/${mode} foreground ${o.foreground}`);
       ok(o.dark === (mode === 'dark') && o.light === (mode === 'light'), `options ${label}/${mode} mode classes`);
       ok(o.primary !== '#3b82f6', `options ${label}/${mode} must not be #3b82f6`);
-      // M-r3: the "Save settings" label is text, it must be at least 4.5:1 on its own button, whatever is sent.
+      // M-r3: the "Save" label is text, it must be at least 4.5:1 on its own button, whatever is sent.
       const saveRatio = ratio(o.saveColor, o.saveBg);
-      ok(saveRatio >= 4.5, `M-r3 Options "Save settings" text ${label}/${mode} ${saveRatio.toFixed(2)}:1 (${o.saveColor} on ${o.saveBg}) must be >= 4.5`);
+      ok(saveRatio >= 4.5, `M-r3 Options "Save" text ${label}/${mode} ${saveRatio.toFixed(2)}:1 (${o.saveColor} on ${o.saveBg}) must be >= 4.5`);
       saveRatios[`${label}/${mode}`] = saveRatio;
       // First paint: cache + appearance-preload.js alone (options.js blocked) applies the same guard.
       await page.load({ page: 'options.html', blockUrls: ['*options.js'], appearance, state: {} });
@@ -387,11 +387,11 @@ try {
       if (sent) optionsRows.push({ label, mode, sent, kept: safe, shown: o.primary, onBackdrops: OPTIONS_BACKDROPS[mode].map((b) => ratio(rgb(sent), rgb(b)).toFixed(2)), thumb: ratio(rgb(readable(sent)), rgb(sent)).toFixed(2) });
     }
   }
-  // M-r3, by name: the swatches that failed at 2f5b8cc now show a readable "Save settings" label.
+  // M-r3, by name: the swatches that failed at 2f5b8cc now show a readable "Save" label.
   for (const key of ['Customize Cyan/light', 'Customize Emerald/light', 'Customize Amber/light', 'Customize Orange/light', 'Customize Rose/dark']) {
-    ok(saveRatios[key] >= 4.5, `M-r3 Options "Save settings" text ${key} ${saveRatios[key]?.toFixed(2)}:1 >= 4.5`);
+    ok(saveRatios[key] >= 4.5, `M-r3 Options "Save" text ${key} ${saveRatios[key]?.toFixed(2)}:1 >= 4.5`);
   }
-  console.log('options "Save settings" text contrast (label on button):');
+  console.log('options "Save" text contrast (label on button):');
   for (const [k, v] of Object.entries(saveRatios)) console.log(`  ${k.padEnd(34)} ${v.toFixed(2)}`);
   console.log('options guard results (case mode sent -> shown | ratio on surface, panel, hover | thumb):');
   for (const r of optionsRows) console.log(`  ${r.label.padEnd(20)} ${r.mode.padEnd(5)} ${r.sent} -> ${r.shown} ${r.kept ? 'kept' : 'FALLS BACK'} | ${r.onBackdrops.join(' ')} | ${r.thumb}`);

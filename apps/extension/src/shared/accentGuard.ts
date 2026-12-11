@@ -7,7 +7,7 @@
  * must be at least 4.5:1 against every backdrop it sits on (the page surface,
  * and the row hover fill). The foreground drawn on the accent must also clear a
  * minimum: 3:1 for the popup's switch thumb (non-text), 4.5:1 for the Options
- * page, where the same foreground is the "Save settings" label (text).
+ * page, where the same foreground is the "Save" label (text).
  * The colour is never adjusted: a failing accent is dropped and the page uses
  * its own fallback for that mode.
  */
