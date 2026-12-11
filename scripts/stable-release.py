@@ -41,7 +41,6 @@ LINUX_ARTIFACTS = (
     "RusticDL-linux-x64.tar.gz",
 )
 MACOS_ARTIFACTS = (
-    "RusticDL-macos-arm64.dmg",
     "RusticDL-macos-arm64.tar.gz",
 )
 OS_ARTIFACTS = {
