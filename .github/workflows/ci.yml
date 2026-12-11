@@ -267,7 +267,7 @@ jobs:
       - name: Stable release script tests
         run: |
           set -euo pipefail
-          python3 -m unittest -v scripts/test_stable_release.py 2>&1 | tee "$RUNNER_TEMP/unittest.txt"
+          python3 -m unittest -v scripts/test_stable_release.py scripts/test_stable_gate.py 2>&1 | tee "$RUNNER_TEMP/unittest.txt"
           # At least 5 tests must have run, and all of them must be OK.
           grep -E -x 'Ran ([5-9]|[1-9][0-9]+) tests? in .*' "$RUNNER_TEMP/unittest.txt"
           grep -F -x 'OK' "$RUNNER_TEMP/unittest.txt"
