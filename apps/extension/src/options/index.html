@@ -11,11 +11,7 @@
     <div class="options-shell">
       <header class="options-topbar">
         <div class="title-block">
-          <div class="eyebrow">Extension</div>
           <h1>Capture settings</h1>
-          <p class="subtitle">
-            Capture rules sync to RusticDL when connected. Theme and accent follow the desktop app.
-          </p>
           <div id="connection-pill" class="connection-pill checking" aria-live="polite">
             <span class="dot" aria-hidden="true"></span>
             <span id="connection-label">Checking connection…</span>
@@ -23,7 +19,7 @@
           <div id="status" class="save-state" role="status" aria-live="polite"></div>
         </div>
         <div class="header-actions">
-          <button id="save" class="button primary" type="button">Save settings</button>
+          <button id="save" class="button primary" type="button">Save</button>
         </div>
       </header>
 
@@ -37,7 +33,6 @@
               <label class="setting-row switch-row" for="enabled">
                 <span>
                   <span class="label">Enable browser capture</span>
-                  <span class="hint">Hand browser downloads off to RusticDL</span>
                 </span>
                 <span class="switch">
                   <input id="enabled" type="checkbox" />
@@ -48,7 +43,6 @@
               <label class="setting-row switch-row" for="context-menu">
                 <span>
                   <span class="label">Context menu on links</span>
-                  <span class="hint">Show “Download with RusticDL” on right-click</span>
                 </span>
                 <span class="switch">
                   <input id="context-menu" type="checkbox" />
@@ -59,7 +53,6 @@
               <label class="setting-row switch-row" for="badge">
                 <span>
                   <span class="label">Show toolbar badge</span>
-                  <span class="hint">Active downloads and connection warnings</span>
                 </span>
                 <span class="switch">
                   <input id="badge" type="checkbox" />
@@ -69,8 +62,7 @@
               </label>
               <label class="setting-row switch-row" for="silent">
                 <span>
-                  <span class="label">Silent (auto) handoff</span>
-                  <span class="hint">Skip the desktop confirm prompt</span>
+                  <span class="label">Silent handoff</span>
                 </span>
                 <span class="switch">
                   <input id="silent" type="checkbox" />
@@ -84,14 +76,14 @@
           <section class="panel" aria-labelledby="hosts-heading">
             <div class="panel-header">
               <h2 id="hosts-heading">Excluded hosts</h2>
-              <span id="hosts-count" class="panel-note" aria-live="polite">0 hosts</span>
+              <span id="hosts-count" class="panel-note" aria-live="polite" hidden>0 hosts</span>
             </div>
             <div class="tag-editor">
-              <p class="hint" id="hosts-hint">
+              <p class="hint" id="hosts-hint" hidden>
                 Downloads from these hosts stay in the browser. Use exact hosts or wildcards like
                 <code>*.cdn.example.com</code>.
               </p>
-              <div class="tag-editor-toolbar">
+              <div class="tag-editor-toolbar" id="hosts-toolbar" hidden>
                 <input
                   id="hosts-filter"
                   type="search"
@@ -104,16 +96,17 @@
                 <input
                   id="hosts-input"
                   type="text"
-                  placeholder="Add host — e.g. example.com"
+                  placeholder="Add host, e.g. *.cdn.example.com"
                   autocomplete="off"
                   spellcheck="false"
                   aria-label="Add excluded host"
                   aria-describedby="hosts-hint hosts-feedback"
                 />
-                <button id="hosts-add" class="button secondary" type="button">Add</button>
+                <button id="hosts-add" class="button secondary btn-ic" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>Add</button>
               </div>
               <ul
                 id="hosts-list"
+                hidden
                 class="tag-list"
                 role="list"
                 aria-label="Excluded hosts"
@@ -127,34 +120,37 @@
           <section class="panel" aria-labelledby="exts-heading">
             <div class="panel-header">
               <h2 id="exts-heading">Captured file extensions</h2>
-              <span id="exts-count" class="panel-note" aria-live="polite">0 extensions</span>
+              <span id="exts-count" class="panel-note" aria-live="polite" hidden>0 extensions</span>
             </div>
             <div class="tag-editor">
-              <p class="hint" id="exts-hint">
+              <p class="hint" id="exts-hint" hidden>
                 Strong signal for automatic capture. Paste many at once (comma or space separated).
               </p>
               <div class="tag-editor-toolbar">
-                <input
-                  id="exts-filter"
-                  type="search"
-                  placeholder="Filter extensions…"
-                  autocomplete="off"
-                  aria-label="Filter captured file extensions"
-                />
+                <span class="search-wrap">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+                  <input
+                    id="exts-filter"
+                    type="search"
+                    placeholder="Filter"
+                    autocomplete="off"
+                    aria-label="Filter captured file extensions"
+                  />
+                </span>
               </div>
               <div class="tag-editor-add with-secondary">
                 <input
                   id="exts-input"
                   type="text"
-                  placeholder="Add extension — e.g. zip"
+                  placeholder="Add extension, e.g. zip"
                   autocomplete="off"
                   spellcheck="false"
                   aria-label="Add captured file extension"
                   aria-describedby="exts-hint exts-feedback"
                 />
-                <button id="exts-add" class="button secondary" type="button">Add</button>
-                <button id="exts-reset" class="button secondary" type="button" title="Restore the default extension list">
-                  Defaults
+                <button id="exts-add" class="button secondary btn-ic" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>Add</button>
+                <button id="exts-reset" class="button secondary ic-only" type="button" title="Restore default extensions" aria-label="Restore default extensions">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
                 </button>
               </div>
               <ul

@@ -31,6 +31,21 @@ export function headerWord(connection: Connection, hasError: boolean): string {
   }
 }
 
+/**
+ * Header word as drawn (THEMES.md polish P1): a healthy `Connected` shows the
+ * dot alone, which carries `Connected` as its tooltip; Offline, Unreachable and
+ * Error keep their word, so a failure is never colour-only.
+ */
+export function visibleHeaderWord(connection: Connection, hasError: boolean): string {
+  const word = headerWord(connection, hasError);
+  return word === 'Connected' ? '' : word;
+}
+
+/** Tooltip on the header dot: `Connected` when the word is not drawn, else none. */
+export function headerDotTitle(connection: Connection, hasError: boolean): string {
+  return headerWord(connection, hasError) === 'Connected' ? 'Connected' : '';
+}
+
 /** Header dot role: success, danger, or muted (`checking`). Follows the header word. */
 export function headerDot(connection: Connection, hasError: boolean): 'success' | 'danger' | 'muted' {
   if (connection === 'checking') return 'muted';
@@ -44,12 +59,10 @@ export function showsOpenApp(connection: Connection): boolean {
 }
 
 export interface StatusSlot {
-  /** Whole text when the slot is not the active/total counts. */
+  /** Whole text when the slot is not the active count. */
   text?: string;
-  /** `<n> active` part, drawn in the accent text colour. */
+  /** `<n> active`, drawn in the accent text colour (THEMES.md polish P2: no total). */
   active?: string;
-  /** ` / <n> total` or `<n> total` part. */
-  total?: string;
   /** Tooltip: the full `lastError.message`. */
   title?: string;
 }
@@ -70,7 +83,5 @@ export function statusLineParts(
     return { text: full ?? 'Connection error', title: full };
   }
   const summary = state.queueSummary;
-  if (!summary) return {};
-  const total = `${summary.total} total`;
-  return summary.active > 0 ? { active: `${summary.active} active`, total: ` / ${total}` } : { total };
+  return summary && summary.active > 0 ? { active: `${summary.active} active` } : {};
 }

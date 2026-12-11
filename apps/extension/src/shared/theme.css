@@ -218,18 +218,15 @@ p {
   font-weight: 600;
 }
 
-.subtitle,
 .save-state,
 .panel-note,
 .description,
-.hint,
-.eyebrow {
+.hint {
   color: var(--color-muted-foreground);
 }
 
 .save-state,
-.panel-note,
-.eyebrow {
+.panel-note {
   font-size: 11px;
   line-height: 15px;
 }
@@ -534,22 +531,9 @@ select:disabled {
   min-width: 0;
 }
 
-.eyebrow {
-  margin-bottom: 1px;
-  font-weight: 600;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-}
-
 .title-block h1 {
   font-size: 17px;
   line-height: 22px;
-}
-
-.subtitle {
-  margin-top: 3px;
-  font-size: 12px;
-  line-height: 17px;
 }
 
 .save-state {
@@ -807,6 +791,51 @@ input[type="search"]:focus {
   grid-template-columns: minmax(0, 1fr) auto auto;
 }
 
+/* THEMES.md polish P8-P11: removed captions stay in the DOM (IDs kept), hidden. */
+.options-page [hidden] {
+  display: none;
+}
+
+.search-wrap {
+  position: relative;
+  display: block;
+}
+
+.search-wrap svg {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  width: 16px;
+  height: 16px;
+  transform: translateY(-50%);
+  color: var(--color-muted-foreground);
+  pointer-events: none;
+}
+
+.search-wrap input[type="search"] {
+  padding-left: 32px;
+}
+
+.btn-ic {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.btn-ic svg,
+.ic-only svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.button.ic-only {
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  padding: 0;
+}
+
 .tag-list {
   list-style: none;
   margin: 0;
@@ -998,6 +1027,44 @@ input[type="search"]:focus {
   background: var(--popup-danger);
 }
 
+/* Icon-only header control (Options gear, THEMES.md polish P3). */
+.pop .ic-btn {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  min-height: 0;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--popup-icon);
+  cursor: pointer;
+}
+
+.pop .ic-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+.pop .ic-btn:hover {
+  background: var(--popup-hover);
+}
+
+.pop .ic-btn:active {
+  background: var(--popup-pressed);
+}
+
+.pop .ic-btn:disabled {
+  cursor: default;
+  opacity: var(--popup-disabled-opacity);
+}
+
+.pop .ic-btn:disabled:hover {
+  background: transparent;
+}
+
 .pop .li {
   display: flex;
   align-items: center;
@@ -1156,6 +1223,7 @@ input[type="search"]:focus {
 }
 
 .pop .li:focus-visible,
+.pop .ic-btn:focus-visible,
 .pop .switch input:focus-visible {
   outline: 2px solid var(--popup-focus-ring);
   outline-offset: 2px;
