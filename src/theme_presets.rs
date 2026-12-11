@@ -4,6 +4,7 @@
 //! (`PRESETS.md`), one light and one dark set per preset. `Default` is only
 //! used to draw its picker card: applying Default keeps the stock theme.
 
+use crate::download::FileTypeKind;
 use crate::settings::ThemePreset;
 
 /// One preset variant. Colors are `0xRRGGBB`.
@@ -66,14 +67,36 @@ pub fn preset_tokens(preset: ThemePreset, is_dark: bool) -> Option<&'static Pres
     Some(if is_dark { dark } else { light })
 }
 
+/// Icon colour of a file-type group in the download list, as `0xRRGGBB`.
+///
+/// One dark and one light value per group, the same in every preset (approved
+/// mockup `design/file-type-colours/COLOURS.md`). `Other` has no colour of its
+/// own: it keeps the preset's `muted_foreground`, so it returns `None`.
+pub fn file_type_color(kind: FileTypeKind, is_dark: bool) -> Option<u32> {
+    let (dark, light) = match kind {
+        FileTypeKind::Video => (0xE37C3A, 0x873E03),
+        FileTypeKind::Audio => (0xABAAFD, 0x5C50B9),
+        FileTypeKind::Compressed => (0xBB7FD8, 0x71388B),
+        FileTypeKind::Images => (0x3ABDBE, 0x006A6B),
+        FileTypeKind::Documents => (0x91D9FE, 0x0D77A0),
+        FileTypeKind::Programs => (0xFFB4D9, 0xA64D7E),
+        FileTypeKind::Other => return None,
+    };
+    Some(if is_dark { dark } else { light })
+}
+
 /// File-type colors for the picker card thumbnails, in sidebar order:
-/// Video, Audio, Compressed, Images, Documents.
+/// Video, Audio, Compressed, Images, Documents. Reads `file_type_color`, so the
+/// picker and the download list agree.
 pub fn file_type_colors(is_dark: bool) -> [u32; 5] {
-    if is_dark {
-        [0xE8906E, 0x7FB2F0, 0xB79CF0, 0x6CCB9B, 0xD9BE6A]
-    } else {
-        [0xB0480F, 0x1F63B5, 0x6B46C1, 0x0F7B53, 0x8A6100]
-    }
+    [
+        FileTypeKind::Video,
+        FileTypeKind::Audio,
+        FileTypeKind::Compressed,
+        FileTypeKind::Images,
+        FileTypeKind::Documents,
+    ]
+    .map(|kind| file_type_color(kind, is_dark).expect("picker kinds have a colour"))
 }
 
 const DEFAULT_DARK: PresetTokens = PresetTokens {
@@ -372,3 +395,119 @@ const COPPER_LIGHT: PresetTokens = PresetTokens {
     btnfg: 0xFFFFFF,
     hover: 0xF0EFEE,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{file_type_color, file_type_colors};
+    use crate::download::FileTypeKind;
+
+    /// `(kind, dark, light)` exactly as in design/file-type-colours/COLOURS.md "Tokens".
+    const TABLE: [(FileTypeKind, u32, u32); 6] = [
+        (FileTypeKind::Video, 0xE37C3A, 0x873E03),
+        (FileTypeKind::Audio, 0xABAAFD, 0x5C50B9),
+        (FileTypeKind::Compressed, 0xBB7FD8, 0x71388B),
+        (FileTypeKind::Images, 0x3ABDBE, 0x006A6B),
+        (FileTypeKind::Documents, 0x91D9FE, 0x0D77A0),
+        (FileTypeKind::Programs, 0xFFB4D9, 0xA64D7E),
+    ];
+
+    #[test]
+    fn video_colour_per_mode() {
+        assert_eq!(file_type_color(FileTypeKind::Video, true), Some(0xE37C3A));
+        assert_eq!(file_type_color(FileTypeKind::Video, false), Some(0x873E03));
+    }
+
+    #[test]
+    fn audio_colour_per_mode() {
+        assert_eq!(file_type_color(FileTypeKind::Audio, true), Some(0xABAAFD));
+        assert_eq!(file_type_color(FileTypeKind::Audio, false), Some(0x5C50B9));
+    }
+
+    #[test]
+    fn compressed_colour_per_mode() {
+        assert_eq!(
+            file_type_color(FileTypeKind::Compressed, true),
+            Some(0xBB7FD8)
+        );
+        assert_eq!(
+            file_type_color(FileTypeKind::Compressed, false),
+            Some(0x71388B)
+        );
+    }
+
+    #[test]
+    fn images_colour_per_mode() {
+        assert_eq!(file_type_color(FileTypeKind::Images, true), Some(0x3ABDBE));
+        assert_eq!(file_type_color(FileTypeKind::Images, false), Some(0x006A6B));
+    }
+
+    #[test]
+    fn documents_colour_per_mode() {
+        assert_eq!(
+            file_type_color(FileTypeKind::Documents, true),
+            Some(0x91D9FE)
+        );
+        assert_eq!(
+            file_type_color(FileTypeKind::Documents, false),
+            Some(0x0D77A0)
+        );
+    }
+
+    #[test]
+    fn programs_colour_per_mode() {
+        assert_eq!(
+            file_type_color(FileTypeKind::Programs, true),
+            Some(0xFFB4D9)
+        );
+        assert_eq!(
+            file_type_color(FileTypeKind::Programs, false),
+            Some(0xA64D7E)
+        );
+    }
+
+    #[test]
+    fn other_has_no_colour_of_its_own() {
+        assert_eq!(file_type_color(FileTypeKind::Other, true), None);
+        assert_eq!(file_type_color(FileTypeKind::Other, false), None);
+    }
+
+    #[test]
+    fn every_kind_is_covered_by_the_table() {
+        for kind in FileTypeKind::ALL {
+            let in_table = TABLE.iter().any(|(k, _, _)| *k == kind);
+            assert_eq!(in_table, kind != FileTypeKind::Other, "{kind:?}");
+            for dark in [true, false] {
+                assert_eq!(file_type_color(kind, dark).is_some(), in_table, "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn colours_are_distinct_within_a_mode() {
+        for dark in [true, false] {
+            let mut seen: Vec<u32> = Vec::new();
+            for (kind, _, _) in TABLE {
+                let c = file_type_color(kind, dark).unwrap();
+                assert!(!seen.contains(&c), "{kind:?} dark={dark} repeats {c:06X}");
+                seen.push(c);
+            }
+        }
+    }
+
+    #[test]
+    fn picker_thumbnails_read_the_same_table() {
+        // Sidebar order: Video, Audio, Compressed, Images, Documents.
+        assert_eq!(
+            file_type_colors(true),
+            [0xE37C3A, 0xABAAFD, 0xBB7FD8, 0x3ABDBE, 0x91D9FE]
+        );
+        assert_eq!(
+            file_type_colors(false),
+            [0x873E03, 0x5C50B9, 0x71388B, 0x006A6B, 0x0D77A0]
+        );
+        for (i, (kind, dark, light)) in TABLE.iter().take(5).enumerate() {
+            assert_eq!(file_type_colors(true)[i], *dark, "{kind:?} dark");
+            assert_eq!(file_type_colors(false)[i], *light, "{kind:?} light");
+        }
+    }
+}

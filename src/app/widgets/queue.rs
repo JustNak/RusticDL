@@ -1,6 +1,6 @@
 use gpui::{
-    div, prelude::FluentBuilder, px, Context, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled,
+    div, prelude::FluentBuilder, px, rgb, Context, Hsla, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 use gpui_component::{
     h_flex, tag::Tag, tooltip::Tooltip, Icon, IconName, Sizable, StyledExt, Theme,
@@ -15,6 +15,7 @@ use super::chrome::soft_tooltip;
 use crate::appearance::{accent_fill, preset_chrome};
 use crate::download::FileTypeKind;
 use crate::settings::{SortColumn, SortDirection};
+use crate::theme_presets::file_type_color;
 
 pub(crate) fn status_chip(text: String, color: Hsla) -> impl IntoElement {
     div().text_xs().font_medium().text_color(color).child(text)
@@ -148,6 +149,12 @@ pub(crate) fn file_extension_label(filename: &str) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
+/// Icon colour for a file-type group: its own colour for the mode, or the
+/// preset's `muted_foreground` for `Other`.
+pub(crate) fn file_type_icon_color(kind: FileTypeKind, is_dark: bool, muted: Hsla) -> Hsla {
+    file_type_color(kind, is_dark).map_or(muted, |hex| Hsla::from(rgb(hex)))
+}
+
 pub(crate) fn file_type_status_tile(
     job_id: &str,
     filename: &str,
@@ -160,7 +167,7 @@ pub(crate) fn file_type_status_tile(
     let tip_color = theme.muted_foreground;
     let tile = px(FILE_ICON_W);
     let badge = px(STATUS_BADGE);
-    let icon_color = theme.muted_foreground;
+    let icon_color = file_type_icon_color(kind, theme.is_dark(), theme.muted_foreground);
     let fill = theme.secondary.opacity(0.55);
     let ring = theme.border.opacity(0.5);
 
@@ -233,10 +240,12 @@ pub(crate) fn ellipsize_name(name: &str, max_chars: usize) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::{
-        detail_name_char_budget, ellipsize_name, file_extension_label, name_char_budget,
-        QueueColumns,
+        detail_name_char_budget, ellipsize_name, file_extension_label, file_type_icon_color,
+        name_char_budget, QueueColumns,
     };
+    use crate::appearance::hsla_to_hex;
     use crate::download::FileTypeKind;
+    use gpui::{rgb, Hsla};
 
     #[test]
     fn ellipsize_keeps_short_names() {
@@ -287,5 +296,71 @@ mod tests {
             "Compressed"
         );
         assert_eq!(FileTypeKind::from_filename("notes").label(), "Other");
+    }
+
+    /// `(file name, kind, dark hex, light hex)` from design/file-type-colours/COLOURS.md.
+    const ICON_HEX: [(&str, FileTypeKind, &str, &str); 6] = [
+        ("clip.mkv", FileTypeKind::Video, "#E37C3A", "#873E03"),
+        ("song.flac", FileTypeKind::Audio, "#ABAAFD", "#5C50B9"),
+        ("pack.zip", FileTypeKind::Compressed, "#BB7FD8", "#71388B"),
+        ("photo.jpg", FileTypeKind::Images, "#3ABDBE", "#006A6B"),
+        ("report.pdf", FileTypeKind::Documents, "#91D9FE", "#0D77A0"),
+        ("setup.exe", FileTypeKind::Programs, "#FFB4D9", "#A64D7E"),
+    ];
+
+    #[test]
+    fn row_filenames_map_to_the_expected_kind() {
+        for (name, kind, _, _) in ICON_HEX {
+            assert_eq!(FileTypeKind::from_filename(name), kind, "{name}");
+        }
+        assert_eq!(
+            FileTypeKind::from_filename("notes.dat"),
+            FileTypeKind::Other
+        );
+    }
+
+    #[test]
+    fn icon_colour_is_the_exact_hex_per_kind_and_mode() {
+        let muted: Hsla = rgb(0x737373).into();
+        for (name, kind, dark, light) in ICON_HEX {
+            let kind_of_name = FileTypeKind::from_filename(name);
+            assert_eq!(kind_of_name, kind, "{name}");
+            assert_eq!(
+                hsla_to_hex(file_type_icon_color(kind_of_name, true, muted)).to_uppercase(),
+                dark,
+                "{kind:?} dark"
+            );
+            assert_eq!(
+                hsla_to_hex(file_type_icon_color(kind_of_name, false, muted)).to_uppercase(),
+                light,
+                "{kind:?} light"
+            );
+        }
+    }
+
+    #[test]
+    fn icon_colour_ignores_the_preset_muted_colour_except_for_other() {
+        // Default, Graphite Amber and Moss muted_foreground, dark and light.
+        let mutes = [
+            0x737373, 0xA9AEB4, 0x55595F, 0xAEBCA6, 0x4C5A45, 0xA3A3A3, 0x525252,
+        ];
+        for m in mutes {
+            let muted: Hsla = rgb(m).into();
+            for dark in [true, false] {
+                for (_, kind, d, l) in ICON_HEX {
+                    let got = hsla_to_hex(file_type_icon_color(kind, dark, muted)).to_uppercase();
+                    assert_eq!(
+                        got,
+                        if dark { d } else { l },
+                        "{kind:?} dark={dark} muted={m:06X}"
+                    );
+                }
+                assert_eq!(
+                    hsla_to_hex(file_type_icon_color(FileTypeKind::Other, dark, muted)),
+                    hsla_to_hex(muted),
+                    "Other dark={dark} keeps muted_foreground {m:06X}"
+                );
+            }
+        }
     }
 }
