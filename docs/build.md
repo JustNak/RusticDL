@@ -119,7 +119,7 @@ MACOSX_DEPLOYMENT_TARGET=12.0 cargo build --release -p rusticdl -p rusticdl-nati
 bash scripts/package-macos.sh
 ```
 
-Output: `dist-release/RusticDL-macos-arm64.tar.gz` (contains `RusticDL.app` + `install-macos.sh`) and `dist-release/SHA256SUMS.macos`.
+Output: `dist-release/RusticDL-macos-arm64.tar.gz` (contains `RusticDL.app` + `install-macos.sh`), `dist-release/RusticDL-macos-arm64.dmg` (drag-to-install window, built with dmgbuild from the hash-pinned `scripts/dmg/requirements.txt` in a throwaway venv; needs Python 3.11+ and macOS 14+; `RUSTICDL_DMG=0` skips it) and `dist-release/SHA256SUMS.macos` (both files). `RUSTICDL_VERIFY_DMG=1` runs `scripts/verify-dmg.sh` on the result (on by default in GitHub Actions).
 
 ## Build the Linux tarball
 

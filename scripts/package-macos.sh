@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Stage RusticDL.app, pack RusticDL-macos-arm64.tar.gz, and write SHA256SUMS.macos.
+# Stage RusticDL.app, pack RusticDL-macos-arm64.tar.gz (and, on macOS,
+# RusticDL-macos-arm64.dmg via package-macos-dmg.sh), and write SHA256SUMS.macos.
 # Expects release binaries in target/release/.
 set -euo pipefail
 
@@ -127,5 +128,11 @@ COPYFILE_DISABLE=1 tar -czf "$dist/RusticDL-macos-arm64.tar.gz" -C "$stage" \
 )
 
 echo "Wrote $dist/RusticDL-macos-arm64.tar.gz"
+
+# Drag-to-install DMG next to the tarball (macOS only; RUSTICDL_DMG=0 skips it).
+if [ "$(uname -s)" = "Darwin" ] && [ "${RUSTICDL_DMG:-1}" != "0" ]; then
+  RUSTICDL_ROOT="$root" bash "$root/scripts/package-macos-dmg.sh" "$app"
+fi
+
 echo "Wrote $dist/SHA256SUMS.macos"
 cat "$dist/SHA256SUMS.macos"
