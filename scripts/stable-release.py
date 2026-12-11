@@ -41,6 +41,7 @@ LINUX_ARTIFACTS = (
     "RusticDL-linux-x64.tar.gz",
 )
 MACOS_ARTIFACTS = (
+    "RusticDL-macos-arm64.dmg",
     "RusticDL-macos-arm64.tar.gz",
 )
 OS_ARTIFACTS = {
@@ -329,6 +330,22 @@ def require_on_master(sha: str) -> None:
         fail(f"reason=sha_not_on_master sha={token_sha}")
 
 
+def require_macos_assets(release: dict[str, Any], tag: str) -> None:
+    """Refuse a nightly whose release lacks a macOS asset the stable build needs.
+
+    Stable rebuilds the nightly commit, and the macOS manifest requires every
+    name in MACOS_ARTIFACTS. A nightly older than the DMG would fail that job
+    while the other OS jobs still publish, so refuse it here.
+    """
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        assets = []
+    names = {item.get("name") for item in assets if isinstance(item, dict)}
+    for name in MACOS_ARTIFACTS:
+        if name not in names:
+            fail(f"reason=nightly_missing_asset tag={tag} asset={name}")
+
+
 def emit_ok(mode: str, sha: str, version: str, nightly_tag: str) -> None:
     require_on_master(sha)
     release_tag = f"v{version}"
@@ -370,6 +387,7 @@ def resolve_dispatch(nightly_tag: str, version: str) -> None:
         fail(
             f"reason=version_mismatch tag={nightly_tag} cargo_version={cargo_version} input_version={version}"
         )
+    require_macos_assets(release, nightly_tag)
     emit_ok("dispatch", commit, cargo_version, nightly_tag)
 
 
@@ -387,7 +405,7 @@ def resolve_tag(tag_name: str, tag_sha: str) -> None:
         fail(
             f"reason=tag_sha_mismatch tag={tag_name} sha={supplied} commit={commit}"
         )
-    matches: list[tuple[str, str, str]] = []
+    matches: list[tuple[str, str, str, dict[str, Any]]] = []
     for release in iter_releases():
         if not is_published_nightly(release):
             continue
@@ -405,11 +423,11 @@ def resolve_tag(tag_name: str, tag_sha: str) -> None:
             continue
         if nightly_commit == commit:
             published = str(release.get("published_at") or "")
-            matches.append((published, tag, nightly_commit))
+            matches.append((published, tag, nightly_commit, release))
     if not matches:
         fail(f"reason=sha_has_no_nightly tag={tag_name} sha={commit}")
-    matches.sort()
-    _published, nightly_tag, _commit = matches[-1]
+    matches.sort(key=lambda match: match[:3])
+    _published, nightly_tag, _commit, nightly_release = matches[-1]
     cargo_version = cargo_version_at(commit)
     if tag_name != f"v{cargo_version}":
         fail(
@@ -419,6 +437,7 @@ def resolve_tag(tag_name: str, tag_sha: str) -> None:
         fail(
             f"reason=nightly_tag_version_mismatch tag={nightly_tag} cargo_version={cargo_version}"
         )
+    require_macos_assets(nightly_release, nightly_tag)
     emit_ok("tag", commit, cargo_version, nightly_tag)
 
 
@@ -447,6 +466,7 @@ def resolve_latest() -> None:
         fail(
             f"reason=nightly_tag_version_mismatch tag={nightly_tag} cargo_version={cargo_version}"
         )
+    require_macos_assets(release, nightly_tag)
     print(
         f"LATEST_NIGHTLY tag={nightly_tag} version={cargo_version} sha={commit}",
         flush=True,

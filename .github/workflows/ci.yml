@@ -264,15 +264,38 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve known nightly
+      - name: Stable release script tests
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v scripts/test_stable_release.py 2>&1 | tee "$RUNNER_TEMP/unittest.txt"
+          # At least 5 tests must have run, and all of them must be OK.
+          grep -E -x 'Ran ([5-9]|[1-9][0-9]+) tests? in .*' "$RUNNER_TEMP/unittest.txt"
+          grep -F -x 'OK' "$RUNNER_TEMP/unittest.txt"
+          echo "STABLE_RELEASE_UNITTEST_OK $(grep -E -x 'Ran [0-9]+ tests? in .*' "$RUNNER_TEMP/unittest.txt")"
+
+      - name: Resolve known old nightly (no DMG)
+        id: old_nightly
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
+          set +e
           python3 scripts/stable-release.py resolve dispatch \
             --nightly-tag v0.3.6-nightly.20261009073656 \
-            --version 0.3.6 | tee "$RUNNER_TEMP/known.txt"
-          grep -F -x "RESOLVE_OK sha=dc8f3cdbfcbf3eef06a0207a60be6f5f53affc16 version=0.3.6 nightly_tag=v0.3.6-nightly.20261009073656 release_tag=v0.3.6" "$RUNNER_TEMP/known.txt"
+            --version 0.3.6 > "$RUNNER_TEMP/negative-old-nightly.txt" 2>&1
+          code=$?
+          cat "$RUNNER_TEMP/negative-old-nightly.txt"
+          exit "$code"
+
+      - name: Assert an old nightly without the DMG is refused
+        env:
+          OLD_NIGHTLY_OUTCOME: ${{ steps.old_nightly.outcome }}
+        run: |
+          set -euo pipefail
+          test "$OLD_NIGHTLY_OUTCOME" = "failure"
+          printf '%s\n' "RESOLVE_FAIL reason=nightly_missing_asset tag=v0.3.6-nightly.20261009073656 asset=RusticDL-macos-arm64.dmg" > "$RUNNER_TEMP/negative-old-nightly-expected.txt"
+          cmp -s "$RUNNER_TEMP/negative-old-nightly.txt" "$RUNNER_TEMP/negative-old-nightly-expected.txt"
+          echo "NEGATIVE_OLD_NIGHTLY_WITHOUT_DMG outcome=failure"
 
       - name: Resolve latest published nightly
         id: latest
