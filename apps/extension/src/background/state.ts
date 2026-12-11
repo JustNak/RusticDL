@@ -49,11 +49,9 @@ export async function setAppearanceSettings(
 ): Promise<AppearanceSettings> {
   const normalized = normalizeAppearanceSettings(settings);
   const current = await getAppearanceSettings();
-  if (
-    current.theme === normalized.theme
-    && current.accentColorLight === normalized.accentColorLight
-    && current.accentColorDark === normalized.accentColorDark
-  ) {
+  // Both sides come out of normalizeAppearanceSettings, so key order matches and
+  // this also catches a palette change with the same accents.
+  if (JSON.stringify(current) === JSON.stringify(normalized)) {
     return current;
   }
   await browser.storage.local.set({ [APPEARANCE_STORAGE_KEY]: normalized });

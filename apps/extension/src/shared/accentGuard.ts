@@ -98,3 +98,32 @@ export function guardedOptionsAccent(accent: string | undefined, dark: boolean):
     ? valid
     : OPTIONS_FALLBACK_ACCENT;
 }
+
+/** The palette fields the full-theme guard reads (a subset of `ExtensionPalette`). */
+export interface PaletteAccentInputs {
+  accentText: string;
+  bg: string;
+  surface: string;
+  hover: string;
+  rowsel: string;
+  btnfg: string;
+}
+
+/**
+ * Full theme (THEMES.md "Extension: full theme"): the accent is drawn as text on
+ * the theme's own backdrops, not the fixed neutrals above, so it must clear
+ * 4.5:1 on the page (`bg`), the raised surface and card (`surface`), the hover
+ * fill (`hover`) and the pressed row (`rowsel`). The popup switch thumb
+ * (`btnfg`) needs 3:1 on it and the Options label (readable foreground) 4.5:1.
+ */
+export function paletteAccentIsSafe(palette: PaletteAccentInputs): boolean {
+  const accent = desktopAccentColor(palette.accentText);
+  if (!accent) return false;
+  return (
+    [palette.bg, palette.surface, palette.hover, palette.rowsel].every(
+      (backdrop) => contrastRatio(accent, backdrop) >= TEXT_CONTRAST_MIN,
+    )
+    && contrastRatio(palette.btnfg, accent) >= THUMB_CONTRAST_MIN
+    && contrastRatio(readableForegroundForHex(accent), accent) >= LABEL_CONTRAST_MIN
+  );
+}

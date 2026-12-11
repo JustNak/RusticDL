@@ -8,9 +8,9 @@ import type { PopupRequest, PopupStateResponse } from '../shared/messages';
 import { createDefaultExtensionSettings } from '../shared/defaultExtensionSettings';
 import {
   APPEARANCE_STORAGE_KEY,
+  appearanceForConnection,
   applyExtensionAppearance,
   DEFAULT_APPEARANCE_SETTINGS,
-  normalizeAppearanceSettings,
   watchColorScheme,
   readCachedAppearance,
 } from '../shared/appearance';
@@ -126,8 +126,12 @@ function readCaptureForm(base: ExtensionIntegrationSettings): ExtensionIntegrati
   };
 }
 
+/** Last known connection, so a live appearance change paints the same way as the state did. */
+let lastConnection: PopupStateResponse['connection'] | undefined;
+
 function applyAppearanceFromState(state: PopupStateResponse) {
-  applyExtensionAppearance(state.appearanceSettings ?? DEFAULT_APPEARANCE_SETTINGS);
+  lastConnection = state.connection;
+  applyExtensionAppearance(appearanceForConnection(state.appearanceSettings ?? DEFAULT_APPEARANCE_SETTINGS, state.connection));
 }
 
 extsReset?.addEventListener('click', () => {
@@ -178,7 +182,7 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   const appearanceChange = changes[APPEARANCE_STORAGE_KEY];
   if (appearanceChange?.newValue) {
-    applyExtensionAppearance(normalizeAppearanceSettings(appearanceChange.newValue));
+    applyExtensionAppearance(appearanceForConnection(appearanceChange.newValue, lastConnection));
   }
 });
 

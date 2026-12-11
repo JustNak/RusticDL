@@ -360,7 +360,9 @@ const COPPER_DARK: PresetTokens = PresetTokens {
     text: 0xF3EAE3,
     muted: 0xC4AFA1,
     accent: 0xE08A4F,
-    accent_text: 0xE08A4F,
+    // OKLCH L 0.7122 -> 0.7153 (lightness only) so the extension's accent
+    // text clears 4.5:1 on the pressed row (rowsel): 4.46 -> 4.51.
+    accent_text: 0xE18B50,
     progress: 0xE08A4F,
     ink: 0x22120A,
     ok: 0x6FC79A,
@@ -381,7 +383,9 @@ const COPPER_LIGHT: PresetTokens = PresetTokens {
     text: 0x241811,
     muted: 0x644E41,
     accent: 0xA8501C,
-    accent_text: 0xA8501C,
+    // OKLCH L 0.5334 -> 0.5207 (lightness only) so the extension's accent
+    // text clears 4.5:1 on the pressed row (rowsel): 4.26 -> 4.50.
+    accent_text: 0xA44C17,
     progress: 0xA8501C,
     ink: 0xFFFFFF,
     ok: 0x1B7F46,

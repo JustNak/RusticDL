@@ -5,9 +5,9 @@ import { createDefaultExtensionSettings } from '../shared/defaultExtensionSettin
 import { headerDot, headerWord, showsOpenApp, statusLineParts } from './view';
 import {
   APPEARANCE_STORAGE_KEY,
+  appearanceForConnection,
   applyExtensionAppearance,
   DEFAULT_APPEARANCE_SETTINGS,
-  normalizeAppearanceSettings,
   watchColorScheme,
   readCachedAppearance,
 } from '../shared/appearance';
@@ -72,7 +72,7 @@ function renderState(state: PopupStateResponse) {
   const settings = state.extensionSettings ?? createDefaultExtensionSettings();
 
   // Appearance comes from the desktop app (cached when offline).
-  applyExtensionAppearance(state.appearanceSettings ?? DEFAULT_APPEARANCE_SETTINGS);
+  applyExtensionAppearance(appearanceForConnection(state.appearanceSettings ?? DEFAULT_APPEARANCE_SETTINGS, state.connection));
 
   const hasError = Boolean(state.lastError);
   if (connectionStatusDot) {
@@ -183,7 +183,7 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   const appearanceChange = changes[APPEARANCE_STORAGE_KEY];
   if (appearanceChange?.newValue) {
-    applyExtensionAppearance(normalizeAppearanceSettings(appearanceChange.newValue));
+    applyExtensionAppearance(appearanceForConnection(appearanceChange.newValue, currentState?.connection));
   }
 });
 

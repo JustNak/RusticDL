@@ -330,7 +330,7 @@ try {
     ['Default + old accentColor', { accentColor: '#3b82f6' }, undefined],
     ['Graphite Amber', { accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' }, undefined],
     ['Harbor', { accentColorLight: '#0a6c68', accentColorDark: '#3fc1ba' }, undefined],
-    ['Copper', { accentColorLight: '#a8501c', accentColorDark: '#e08a4f' }, undefined],
+    ['Copper', { accentColorLight: '#a44c17', accentColorDark: '#e18b50' }, undefined],
     // L20: the other named presets (incl. the bold themes), read from theme_presets.rs like the popup cases.
     ...accents.filter((a) => ['paper', 'linen', 'moss', 'cerise', 'indigo'].includes(a.preset)).map((a) => [a.preset[0].toUpperCase() + a.preset.slice(1), { accentColorLight: a.light, accentColorDark: a.dark }, undefined]),
     ['Mixer #788cc8 (label 3.29:1)', { accentColorDark: '#788cc8' }, undefined],
@@ -513,6 +513,88 @@ try {
     await page.key(' ', 'Space', 32);
     await page.key('Enter', 'Enter', 13);
     ok((await updates()).length === 0, 'keyboard does nothing while the rows are disabled');
+  }
+
+  // ---- Full theme (design/bold-themes/THEMES.md "Extension: full theme"): the real pages paint the desktop palette.
+  {
+    const fixture = JSON.parse(readFileSync(join(extRoot, 'scripts/fixtures/theme-palettes.json'), 'utf8'));
+    const inlineVars = (names) => `(() => { const st = document.documentElement.style; return Object.fromEntries(${JSON.stringify(names)}.map((n) => [n, st.getPropertyValue(n).trim().toLowerCase()])); })()`;
+    const dtoFor = (preset) => {
+      const a = accents.find((x) => x.preset === preset);
+      const m = fixture.themes[preset];
+      return { ...(a.light ? { accentColorLight: a.light } : {}), ...(a.dark ? { accentColorDark: a.dark } : {}), paletteLight: m.light.palette, paletteDark: m.dark.palette };
+    };
+    ok(Object.keys(fixture.themes).length === 9 && fixture.themes.cerise && fixture.themes.indigo, 'full theme fixture has the 9 presets');
+    for (const preset of Object.keys(fixture.themes)) {
+      for (const mode of ['light', 'dark']) {
+        const want = fixture.themes[preset][mode];
+        await page.media(mode);
+        const appearance = { theme: mode, ...dtoFor(preset) };
+        await page.load({ state: await bg.state('connected-active', appearance) });
+        const pv = await page.evaluate(inlineVars(Object.keys(want.popup)));
+        ok(JSON.stringify(pv) === JSON.stringify(want.popup), `full theme popup ${preset}/${mode} vars ${JSON.stringify(pv)} want ${JSON.stringify(want.popup)}`);
+        const popBg = await page.evaluate("getComputedStyle(document.querySelector('.pop')).backgroundColor");
+        ok(popBg === rgb(want.palette.bg), `full theme popup ${preset}/${mode} .pop background ${popBg} want ${want.palette.bg}`);
+        const act = await page.evaluate("(() => { const e = document.querySelector('#status-line .act'); return e ? getComputedStyle(e).color : null; })()");
+        ok(act === rgb(want.palette.accentText), `full theme popup ${preset}/${mode} #status-line .act color ${act} want ${want.palette.accentText}`);
+        await page.load({ page: 'options.html', state: await bg.state('connected-idle', appearance) });
+        await new Promise((r) => setTimeout(r, 150));
+        const ov = await page.evaluate(inlineVars(Object.keys(want.options)));
+        ok(JSON.stringify(ov) === JSON.stringify(want.options), `full theme options ${preset}/${mode} vars ${JSON.stringify(ov)} want ${JSON.stringify(want.options)}`);
+        const bodyBg = await page.evaluate('getComputedStyle(document.body).backgroundColor');
+        ok(bodyBg === rgb(want.palette.bg), `full theme options ${preset}/${mode} body background ${bodyBg} want ${want.palette.bg}`);
+        const save = await page.evaluate("getComputedStyle(document.querySelector('#save')).backgroundColor");
+        ok(save === rgb(want.palette.accentText), `full theme options ${preset}/${mode} #save background ${save} want ${want.palette.accentText}`);
+      }
+    }
+
+    // Fallbacks: no palette, offline, an invalid palette, or an accent that fails on its own backdrops -> today's look.
+    const PALETTE_VARS = Object.keys({ ...fixture.themes.cerise.dark.popup, ...fixture.themes.cerise.dark.options });
+    const noPaletteVars = async () => Object.values(await page.evaluate(inlineVars(PALETTE_VARS.filter((n) => !['--popup-accent', '--popup-accent-text', '--popup-focus-ring', '--popup-accent-contrast', '--color-primary', '--color-ring', '--color-primary-foreground', '--color-primary-soft', '--color-accent', '--color-accent-foreground', '--color-selected'].includes(n))))).every((v) => v === '');
+    const cerise = dtoFor('cerise');
+    const badPalette = { ...cerise.paletteDark, rowsel: 'not-a-colour' };
+    const oldCopper = { ...fixture.themes.copper.dark.palette, accentText: '#e08a4f' };
+    const fallbackCases = [
+      ['accent only (Customize / older desktop)', 'connected-active', { accentColorLight: cerise.accentColorLight, accentColorDark: cerise.accentColorDark }],
+      ['offline app_unreachable', 'app_unreachable', cerise],
+      ['offline app_missing', 'app_missing', cerise],
+      ['offline host_missing', 'host_missing', cerise],
+      ['invalid palette value', 'connected-active', { ...cerise, paletteDark: badPalette, paletteLight: { ...cerise.paletteLight, bg: '#fff' } }],
+      ['accent fails its own pressed row (Copper before the fix)', 'connected-active', { accentColorDark: '#e08a4f', accentColorLight: '#a8501c', paletteDark: oldCopper, paletteLight: { ...fixture.themes.copper.light.palette, accentText: '#a8501c' } }],
+    ];
+    for (const [label, stateName, extra] of fallbackCases) {
+      for (const mode of ['light', 'dark']) {
+        await page.media(mode);
+        const appearance = { theme: mode, ...extra };
+        // The FOUC cache still holds the Cerise palette, so the preload paints it first and the page must clear it.
+        const cached = { theme: mode, ...cerise };
+        await page.load({ state: await bg.state(stateName, appearance), appearance: cached });
+        ok(await noPaletteVars(), `fallback popup ${label} ${mode}: no palette variables inline`);
+        const popBg = await page.evaluate("getComputedStyle(document.querySelector('.pop')).backgroundColor");
+        ok(popBg === rgb(DEFAULT_TOKENS[mode].surface), `fallback popup ${label} ${mode}: .pop background ${popBg} want today's ${DEFAULT_TOKENS[mode].surface}`);
+        await page.load({ page: 'options.html', state: await bg.state(stateName === 'connected-active' ? 'connected-idle' : stateName, appearance), appearance: cached });
+        await new Promise((r) => setTimeout(r, 150));
+        ok(await noPaletteVars(), `fallback options ${label} ${mode}: no palette variables inline`);
+      }
+    }
+    // 'error' (the app answered, a request failed) keeps the theme.
+    await page.media('dark');
+    await page.load({ state: await bg.state('error-enqueue', { theme: 'dark', ...cerise }) });
+    ok((await page.evaluate("document.documentElement.style.getPropertyValue('--popup-surface')")) === fixture.themes.cerise.dark.popup['--popup-surface'], 'error-enqueue keeps the Cerise palette');
+
+    // FOUC preload alone (popup.js / options.js blocked) paints the cached palette.
+    for (const mode of ['light', 'dark']) {
+      await page.media(mode);
+      const appearance = { theme: mode, ...dtoFor('indigo') };
+      await page.load({ blockUrls: ['*popup.js'], appearance, state: {} });
+      const pv = await page.evaluate(inlineVars(Object.keys(fixture.themes.indigo[mode].popup)));
+      ok(JSON.stringify(pv) === JSON.stringify(fixture.themes.indigo[mode].popup), `preload popup indigo/${mode} vars ${JSON.stringify(pv)}`);
+      await page.load({ page: 'options.html', blockUrls: ['*options.js'], appearance, state: {} });
+      const ov = await page.evaluate(inlineVars(Object.keys(fixture.themes.indigo[mode].options)));
+      ok(JSON.stringify(ov) === JSON.stringify(fixture.themes.indigo[mode].options), `preload options indigo/${mode} vars ${JSON.stringify(ov)}`);
+      await page.load({ blockUrls: ['*popup.js'], appearance: { theme: mode, ...cerise, paletteDark: badPalette, paletteLight: { ...cerise.paletteLight, bg: 'x' } }, state: {} });
+      ok(await noPaletteVars(), `preload popup invalid palette ${mode}: no palette variables`);
+    }
   }
 } finally {
   await page.close();

@@ -1,4 +1,4 @@
-import type { AppearanceSettings, AppearanceTheme } from '@rusticdl/protocol';
+import type { AppearanceSettings, AppearanceTheme, ExtensionPalette } from '@rusticdl/protocol';
 
 import {
   desktopAccentColor,
@@ -7,6 +7,7 @@ import {
   OPTIONS_FALLBACK_ACCENT,
   readableForegroundForHex,
 } from './accentGuard';
+import { clearPalette, normalizePalette, paintPalette } from './themePalette';
 
 export {
   accentIsSafe,
@@ -49,9 +50,10 @@ export function normalizeAccentColor(rawColor: string | undefined): string {
 }
 
 /**
- * Keep `theme` and the two per-variant accents. The old single `accentColor`
- * (an old desktop sends Blue 400 for every preset, 2.54:1 on the light popup)
- * is dropped, so it can never reach a popup token.
+ * Keep `theme`, the two per-variant accents and the two per-variant palettes
+ * (a palette with any missing or invalid value is dropped whole). The old single
+ * `accentColor` (an old desktop sends Blue 400 for every preset, 2.54:1 on the
+ * light popup) is dropped, so it can never reach a popup token.
  */
 export function normalizeAppearanceSettings(
   settings?: Partial<AppearanceSettings> | null,
@@ -61,12 +63,41 @@ export function normalizeAppearanceSettings(
   const dark = desktopAccentColor(settings?.accentColorDark);
   if (light) normalized.accentColorLight = light;
   if (dark) normalized.accentColorDark = dark;
+  const paletteLight = normalizePalette(settings?.paletteLight);
+  const paletteDark = normalizePalette(settings?.paletteDark);
+  if (paletteLight) normalized.paletteLight = paletteLight;
+  if (paletteDark) normalized.paletteDark = paletteDark;
   return normalized;
 }
 
 /** The desktop accent for the mode the page is actually painting, if any. */
 export function accentForMode(settings: AppearanceSettings, dark: boolean): string | undefined {
   return dark ? settings.accentColorDark : settings.accentColorLight;
+}
+
+/** The desktop palette for the mode the page is actually painting, if any. */
+export function paletteForMode(settings: AppearanceSettings, dark: boolean): ExtensionPalette | undefined {
+  return dark ? settings.paletteDark : settings.paletteLight;
+}
+
+/** Connection states in which the desktop app is not running or not reachable (the popup's offline phrases). */
+const OFFLINE_CONNECTIONS: ReadonlySet<string> = new Set(['host_missing', 'app_missing', 'app_unreachable']);
+
+/**
+ * The settings a page paints for its connection: while the desktop app is
+ * offline the palettes are dropped (today's look, accent kept as today).
+ * `connected`, `checking`, `error` (the app answered, a request failed) and an
+ * unknown connection keep the last known theme.
+ */
+export function appearanceForConnection(
+  settings: Partial<AppearanceSettings> | undefined,
+  connection: string | undefined,
+): AppearanceSettings {
+  const normalized = normalizeAppearanceSettings(settings);
+  if (connection === undefined || !OFFLINE_CONNECTIONS.has(connection)) return normalized;
+  delete normalized.paletteLight;
+  delete normalized.paletteDark;
+  return normalized;
 }
 
 function normalizeTheme(theme: AppearanceTheme | undefined): AppearanceTheme {
@@ -113,6 +144,7 @@ export function applyExtensionAppearance(settings: Partial<AppearanceSettings> |
   root.classList.toggle('light', normalized.theme === 'light');
   root.classList.toggle('dark', dark);
   root.classList.remove('oled-dark');
+  clearPalette(root);
   root.style.setProperty('--color-primary', accent);
   root.style.setProperty('--color-ring', accent);
   root.style.setProperty('--color-primary-foreground', foreground);
@@ -130,6 +162,8 @@ export function applyExtensionAppearance(settings: Partial<AppearanceSettings> |
     `color-mix(in oklch, ${accent} 24%, var(--color-background))`,
   );
   applyPopupAccent(root, desktopAccent, dark);
+  // Full theme over the accent-only values, when the desktop sent a palette that passes the guard.
+  paintPalette(root, paletteForMode(normalized, dark));
 
   cacheAppearanceLocally(normalized);
 }
