@@ -24,7 +24,7 @@ for f in "$requirements" "$settings" "$background" "$root/assets/dmg/background@
     exit 1
   fi
 done
-for tool in hdiutil diskutil tiffutil SetFile; do
+for tool in hdiutil diskutil tiffutil SetFile GetFileInfo; do
   command -v "$tool" >/dev/null 2>&1 || { echo "Missing tool: $tool" >&2; exit 1; }
 done
 
@@ -56,6 +56,11 @@ rm -f "$dmg"
 
 (
   cd "$dist"
+  # Idempotent: drop any earlier line for the DMG before appending.
+  if [ -f SHA256SUMS.macos ]; then
+    awk -v n="$dmg_name" '$2 != n' SHA256SUMS.macos > SHA256SUMS.macos.tmp
+    mv SHA256SUMS.macos.tmp SHA256SUMS.macos
+  fi
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$dmg_name" >> SHA256SUMS.macos
   else
@@ -69,5 +74,6 @@ if [ -z "$verify" ] && [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   verify=1
 fi
 if [ "$verify" = "1" ]; then
-  DMG_PYTHON="$venv/bin/python" bash "$root/scripts/verify-dmg.sh" "$dmg"
+  DMG_PYTHON="$venv/bin/python" bash "$root/scripts/verify-dmg.sh" "$dmg" \
+    "$dist/RusticDL-macos-arm64.tar.gz"
 fi
