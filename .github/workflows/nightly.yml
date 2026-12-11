@@ -184,6 +184,9 @@ jobs:
       - name: Package macOS tarball
         run: bash scripts/package-macos.sh
 
+      - name: Require macOS DMG
+        run: test -f dist-release/RusticDL-macos-arm64.dmg
+
       - name: Upload macOS nightly assets
         uses: actions/upload-artifact@v4
         with:

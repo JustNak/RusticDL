@@ -16,7 +16,11 @@ in_actions=0
 
 mnt="$(mktemp -d "${TMPDIR:-/tmp}/rusticdl-dmg-mnt.XXXXXX")"
 attached=0
+tar_tmp=""
 cleanup() {
+  if [ -n "$tar_tmp" ]; then
+    rm -rf "$tar_tmp"
+  fi
   if [ "$attached" = 1 ]; then
     hdiutil detach "$mnt" -quiet || hdiutil detach "$mnt" -force -quiet || true
   fi
@@ -125,12 +129,14 @@ echo "DMG_OK codesign_verify_deep_strict"
 [ -f "$tarball" ] || fail "missing tarball $tarball"
 tar_tmp="$(mktemp -d "${TMPDIR:-/tmp}/rusticdl-dmg-tar.XXXXXX")"
 tar -xzf "$tarball" -C "$tar_tmp" RusticDL.app
+# Compare Info.plist and every file under Contents/MacOS (names and sha256).
+app_files() { (cd "$1/Contents" && { echo Info.plist; find MacOS -type f; } | LC_ALL=C sort | xargs shasum -a 256); }
+dmg_files="$(app_files "$app")"
+tar_files="$(app_files "$tar_tmp/RusticDL.app")"
+[ -n "$dmg_files" ] && [ "$dmg_files" = "$tar_files" ] ||
+  fail "app differs from the tarball's app (Info.plist or Contents/MacOS)"
 dmg_bin="$(shasum -a 256 "$app/Contents/MacOS/rusticdl" | awk '{print $1}')"
-tar_bin="$(shasum -a 256 "$tar_tmp/RusticDL.app/Contents/MacOS/rusticdl" | awk '{print $1}')"
-rm -rf "$tar_tmp"
-[ "$dmg_bin" = "$tar_bin" ] ||
-  fail "main binary differs: dmg=$dmg_bin tarball=$tar_bin"
-echo "DMG_OK same_app_as_tarball main_binary_sha256=$dmg_bin"
+echo "DMG_OK same_app_as_tarball files=$(printf '%s\n' "$dmg_files" | wc -l | tr -d ' ') main_binary_sha256=$dmg_bin"
 
 hdiutil detach "$mnt" -quiet
 attached=0

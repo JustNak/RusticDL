@@ -655,6 +655,59 @@ jobs:
             --tag "$RELEASE_TAG" \
             --commit "$COMMIT"
 
+      - name: Write release notes
+        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          # A stable cut from a nightly older than the DMG has no DMG, so the
+          # notes only mention it when the file is among the release assets.
+          dmg_row=""
+          sums_macos="macOS tarball"
+          if [ -f publish-assets/RusticDL-macos-arm64.dmg ]; then
+            dmg_row=$'| **RusticDL-macos-arm64.dmg** | macOS (Apple Silicon) drag-to-install disk image with `RusticDL.app` |\n'
+            sums_macos="macOS tarball and DMG"
+          fi
+          {
+            cat <<NOTES
+          ## RusticDL ${RELEASE_TAG}
+
+          Local-first HTTP(S) download manager for Windows, macOS, and Linux.
+
+          ### Downloads
+          | Asset | Contents |
+          | --- | --- |
+          | **RusticDL-windows-x64-setup.exe** | **Recommended** — NSIS installer (app + native host + browser host registration) |
+          | **RusticDL-windows-x64.zip** | Portable desktop app only |
+          | **RusticDL-full-windows-x64.zip** | Portable app + native host + scripts + extensions |
+          | **RusticDL-macos-arm64.tar.gz** | macOS (Apple Silicon) \`RusticDL.app\` + native host + updater + install-macos.sh |
+          NOTES
+            printf '%s' "$dmg_row"
+            cat <<NOTES
+          | **RusticDL-linux-x64.tar.gz** | Linux app + native host + updater + install.sh |
+          | **SHA256SUMS** | GNU sha256sum listing (Linux tarball + Windows setup.exe + ${sums_macos}) |
+          | **extension-chromium.zip** | Chromium / Edge / Brave extension |
+          | **extension-firefox.zip** | Firefox extension |
+
+          ### Quick start
+          1. Download **RusticDL-windows-x64-setup.exe**
+          2. Run the installer (per-user, no admin required)
+          3. Launch RusticDL from the Start Menu
+
+          Browser handoff still requires loading the extension (see README). The installer registers the native messaging host automatically.
+
+          See the [README](https://github.com/JustNak/RusticDL#readme) for portable ZIP and build-from-source docs.
+
+          **macOS (Apple Silicon, macOS 12+):** extract \`RusticDL-macos-arm64.tar.gz\` and run \`./install-macos.sh\` (installs \`~/Applications/RusticDL.app\` and registers the browser native host).
+
+          **Linux:** extract \`RusticDL-linux-x64.tar.gz\` and run \`./install-linux.sh\` (per-user, no sudo). In-app updates replace that prefix. Snap/Flatpak browsers may not see the native messaging host.
+
+          **License:** MIT — commercial use allowed; keep attribution (copyright notice).
+          NOTES
+          } > release-notes.md
+          cat release-notes.md
+
       - name: Create GitHub Release
         if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
@@ -667,35 +720,4 @@ jobs:
           make_latest: true
           prerelease: false
           files: publish-assets/*
-          body: |
-            ## RusticDL ${{ needs.resolve.outputs.release_tag }}
-
-            Local-first HTTP(S) download manager for Windows, macOS, and Linux.
-
-            ### Downloads
-            | Asset | Contents |
-            | --- | --- |
-            | **RusticDL-windows-x64-setup.exe** | **Recommended** — NSIS installer (app + native host + browser host registration) |
-            | **RusticDL-windows-x64.zip** | Portable desktop app only |
-            | **RusticDL-full-windows-x64.zip** | Portable app + native host + scripts + extensions |
-            | **RusticDL-macos-arm64.tar.gz** | macOS (Apple Silicon) `RusticDL.app` + native host + updater + install-macos.sh |
-            | **RusticDL-macos-arm64.dmg** | macOS (Apple Silicon) drag-to-install disk image with `RusticDL.app` |
-            | **RusticDL-linux-x64.tar.gz** | Linux app + native host + updater + install.sh |
-            | **SHA256SUMS** | GNU sha256sum listing (Linux tarball + Windows setup.exe + macOS tarball and DMG) |
-            | **extension-chromium.zip** | Chromium / Edge / Brave extension |
-            | **extension-firefox.zip** | Firefox extension |
-
-            ### Quick start
-            1. Download **RusticDL-windows-x64-setup.exe**
-            2. Run the installer (per-user, no admin required)
-            3. Launch RusticDL from the Start Menu
-
-            Browser handoff still requires loading the extension (see README). The installer registers the native messaging host automatically.
-
-            See the [README](https://github.com/JustNak/RusticDL#readme) for portable ZIP and build-from-source docs.
-
-            **macOS (Apple Silicon, macOS 12+):** extract `RusticDL-macos-arm64.tar.gz` and run `./install-macos.sh` (installs `~/Applications/RusticDL.app` and registers the browser native host).
-
-            **Linux:** extract `RusticDL-linux-x64.tar.gz` and run `./install-linux.sh` (per-user, no sudo). In-app updates replace that prefix. Snap/Flatpak browsers may not see the native messaging host.
-
-            **License:** MIT — commercial use allowed; keep attribution (copyright notice).
+          body_path: release-notes.md
