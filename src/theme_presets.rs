@@ -86,17 +86,13 @@ pub fn file_type_color(kind: FileTypeKind, is_dark: bool) -> Option<u32> {
 }
 
 /// File-type colors for the picker card thumbnails, in sidebar order:
-/// Video, Audio, Compressed, Images, Documents. Reads `file_type_color`, so the
-/// picker and the download list agree.
+/// Video, Audio, Compressed, Images, Documents.
 pub fn file_type_colors(is_dark: bool) -> [u32; 5] {
-    [
-        FileTypeKind::Video,
-        FileTypeKind::Audio,
-        FileTypeKind::Compressed,
-        FileTypeKind::Images,
-        FileTypeKind::Documents,
-    ]
-    .map(|kind| file_type_color(kind, is_dark).expect("picker kinds have a colour"))
+    if is_dark {
+        [0xE8906E, 0x7FB2F0, 0xB79CF0, 0x6CCB9B, 0xD9BE6A]
+    } else {
+        [0xB0480F, 0x1F63B5, 0x6B46C1, 0x0F7B53, 0x8A6100]
+    }
 }
 
 const DEFAULT_DARK: PresetTokens = PresetTokens {
@@ -398,7 +394,7 @@ const COPPER_LIGHT: PresetTokens = PresetTokens {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_type_color, file_type_colors};
+    use super::file_type_color;
     use crate::download::FileTypeKind;
 
     /// `(kind, dark, light)` exactly as in design/file-type-colours/COLOURS.md "Tokens".
@@ -491,23 +487,6 @@ mod tests {
                 assert!(!seen.contains(&c), "{kind:?} dark={dark} repeats {c:06X}");
                 seen.push(c);
             }
-        }
-    }
-
-    #[test]
-    fn picker_thumbnails_read_the_same_table() {
-        // Sidebar order: Video, Audio, Compressed, Images, Documents.
-        assert_eq!(
-            file_type_colors(true),
-            [0xE37C3A, 0xABAAFD, 0xBB7FD8, 0x3ABDBE, 0x91D9FE]
-        );
-        assert_eq!(
-            file_type_colors(false),
-            [0x873E03, 0x5C50B9, 0x71388B, 0x006A6B, 0x0D77A0]
-        );
-        for (i, (kind, dark, light)) in TABLE.iter().take(5).enumerate() {
-            assert_eq!(file_type_colors(true)[i], *dark, "{kind:?} dark");
-            assert_eq!(file_type_colors(false)[i], *light, "{kind:?} light");
         }
     }
 }

@@ -155,6 +155,14 @@ pub(crate) fn file_type_icon_color(kind: FileTypeKind, is_dark: bool, muted: Hsl
     file_type_color(kind, is_dark).map_or(muted, |hex| Hsla::from(rgb(hex)))
 }
 
+/// Icon colour the download-list status tile paints for `kind`: the group's
+/// colour for the theme's mode, or the theme's `muted_foreground` for `Other`.
+/// Takes the theme so the dark/light choice is made here, where a test can
+/// check it against real light and dark themes.
+pub(crate) fn tile_icon_color(kind: FileTypeKind, theme: &Theme) -> Hsla {
+    file_type_icon_color(kind, theme.is_dark(), theme.muted_foreground)
+}
+
 pub(crate) fn file_type_status_tile(
     job_id: &str,
     filename: &str,
@@ -167,7 +175,7 @@ pub(crate) fn file_type_status_tile(
     let tip_color = theme.muted_foreground;
     let tile = px(FILE_ICON_W);
     let badge = px(STATUS_BADGE);
-    let icon_color = file_type_icon_color(kind, theme.is_dark(), theme.muted_foreground);
+    let icon_color = tile_icon_color(kind, theme);
     let fill = theme.secondary.opacity(0.55);
     let ring = theme.border.opacity(0.5);
 
@@ -241,9 +249,9 @@ pub(crate) fn ellipsize_name(name: &str, max_chars: usize) -> SharedString {
 mod tests {
     use super::{
         detail_name_char_budget, ellipsize_name, file_extension_label, file_type_icon_color,
-        name_char_budget, QueueColumns,
+        name_char_budget, tile_icon_color, QueueColumns,
     };
-    use crate::appearance::hsla_to_hex;
+    use crate::appearance::{hsla_to_hex, stock_theme};
     use crate::download::FileTypeKind;
     use gpui::{rgb, Hsla};
 
@@ -362,5 +370,49 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+fn hex(c: Hsla) -> String {
+    hsla_to_hex(c).to_uppercase()
+}
+
+/// The tile's own colour choice, read from a real stock dark theme and a
+/// real stock light theme (`theme.is_dark()` + `theme.muted_foreground`).
+#[test]
+fn tile_icon_colour_follows_the_theme_mode_per_kind() {
+    let dark = stock_theme(true);
+    let light = stock_theme(false);
+    assert!(dark.is_dark() && !light.is_dark());
+    for (name, kind, want_dark, want_light) in ICON_HEX {
+        assert_eq!(FileTypeKind::from_filename(name), kind, "{name}");
+        assert_eq!(
+            hex(tile_icon_color(kind, &dark)),
+            want_dark,
+            "{kind:?} on the dark theme"
+        );
+        assert_eq!(
+            hex(tile_icon_color(kind, &light)),
+            want_light,
+            "{kind:?} on the light theme"
+        );
+    }
+}
+
+#[test]
+fn tile_icon_colour_for_other_is_the_theme_muted_foreground() {
+    for is_dark in [true, false] {
+        let theme = stock_theme(is_dark);
+        assert_eq!(
+            hex(tile_icon_color(FileTypeKind::Other, &theme)),
+            hex(theme.muted_foreground),
+            "Other on the {} theme keeps muted_foreground",
+            if is_dark { "dark" } else { "light" }
+        );
+        assert_ne!(
+            hex(theme.muted_foreground),
+            hex(tile_icon_color(FileTypeKind::Video, &theme)),
+            "the muted colour is not Video's colour, so the check above can fail"
+        );
     }
 }
