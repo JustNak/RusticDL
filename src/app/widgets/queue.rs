@@ -371,48 +371,47 @@ mod tests {
             }
         }
     }
-}
-
-fn hex(c: Hsla) -> String {
-    hsla_to_hex(c).to_uppercase()
-}
-
-/// The tile's own colour choice, read from a real stock dark theme and a
-/// real stock light theme (`theme.is_dark()` + `theme.muted_foreground`).
-#[test]
-fn tile_icon_colour_follows_the_theme_mode_per_kind() {
-    let dark = stock_theme(true);
-    let light = stock_theme(false);
-    assert!(dark.is_dark() && !light.is_dark());
-    for (name, kind, want_dark, want_light) in ICON_HEX {
-        assert_eq!(FileTypeKind::from_filename(name), kind, "{name}");
-        assert_eq!(
-            hex(tile_icon_color(kind, &dark)),
-            want_dark,
-            "{kind:?} on the dark theme"
-        );
-        assert_eq!(
-            hex(tile_icon_color(kind, &light)),
-            want_light,
-            "{kind:?} on the light theme"
-        );
+    fn hex(c: Hsla) -> String {
+        hsla_to_hex(c).to_uppercase()
     }
-}
 
-#[test]
-fn tile_icon_colour_for_other_is_the_theme_muted_foreground() {
-    for is_dark in [true, false] {
-        let theme = stock_theme(is_dark);
-        assert_eq!(
-            hex(tile_icon_color(FileTypeKind::Other, &theme)),
-            hex(theme.muted_foreground),
-            "Other on the {} theme keeps muted_foreground",
-            if is_dark { "dark" } else { "light" }
-        );
-        assert_ne!(
-            hex(theme.muted_foreground),
-            hex(tile_icon_color(FileTypeKind::Video, &theme)),
-            "the muted colour is not Video's colour, so the check above can fail"
-        );
+    /// The tile's own colour choice, read from a real stock dark theme and a
+    /// real stock light theme (`theme.is_dark()` + `theme.muted_foreground`).
+    #[test]
+    fn tile_icon_colour_follows_the_theme_mode_per_kind() {
+        let dark = stock_theme(true);
+        let light = stock_theme(false);
+        assert!(dark.is_dark() && !light.is_dark());
+        for (name, kind, want_dark, want_light) in ICON_HEX {
+            assert_eq!(FileTypeKind::from_filename(name), kind, "{name}");
+            assert_eq!(
+                hex(tile_icon_color(kind, &dark)),
+                want_dark,
+                "{kind:?} on the dark theme"
+            );
+            assert_eq!(
+                hex(tile_icon_color(kind, &light)),
+                want_light,
+                "{kind:?} on the light theme"
+            );
+        }
+    }
+
+    #[test]
+    fn tile_icon_colour_for_other_is_the_theme_muted_foreground() {
+        for is_dark in [true, false] {
+            let theme = stock_theme(is_dark);
+            assert_eq!(
+                hex(tile_icon_color(FileTypeKind::Other, &theme)),
+                hex(theme.muted_foreground),
+                "Other on the {} theme keeps muted_foreground",
+                if is_dark { "dark" } else { "light" }
+            );
+            assert_ne!(
+                hex(theme.muted_foreground),
+                hex(tile_icon_color(FileTypeKind::Video, &theme)),
+                "the muted colour is not Video's colour, so the check above can fail"
+            );
+        }
     }
 }
