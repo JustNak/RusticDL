@@ -8,9 +8,7 @@ import type { PopupRequest, PopupStateResponse } from '../shared/messages';
 import { createDefaultExtensionSettings } from '../shared/defaultExtensionSettings';
 import {
   APPEARANCE_STORAGE_KEY,
-  appearanceForConnection,
   applyExtensionAppearance,
-  DEFAULT_APPEARANCE_SETTINGS,
   watchColorScheme,
   readCachedAppearance,
 } from '../shared/appearance';
@@ -129,12 +127,12 @@ function readCaptureForm(base: ExtensionIntegrationSettings): ExtensionIntegrati
   };
 }
 
-/** Last known connection, so a live appearance change paints the same way as the state did. */
-let lastConnection: PopupStateResponse['connection'] | undefined;
-
+/**
+ * Paint the background's last known appearance, offline or not ("using last
+ * known appearance"). A state without appearance leaves the page-load paint (and its cache) alone.
+ */
 function applyAppearanceFromState(state: PopupStateResponse) {
-  lastConnection = state.connection;
-  applyExtensionAppearance(appearanceForConnection(state.appearanceSettings ?? DEFAULT_APPEARANCE_SETTINGS, state.connection));
+  if (state.appearanceSettings) applyExtensionAppearance(state.appearanceSettings);
 }
 
 extsReset?.addEventListener('click', () => {
@@ -185,7 +183,7 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   const appearanceChange = changes[APPEARANCE_STORAGE_KEY];
   if (appearanceChange?.newValue) {
-    applyExtensionAppearance(appearanceForConnection(appearanceChange.newValue, lastConnection));
+    applyExtensionAppearance(appearanceChange.newValue);
   }
 });
 

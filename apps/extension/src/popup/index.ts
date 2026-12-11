@@ -5,9 +5,7 @@ import { createDefaultExtensionSettings } from '../shared/defaultExtensionSettin
 import { headerDot, headerDotTitle, showsOpenApp, statusLineParts, visibleHeaderWord } from './view';
 import {
   APPEARANCE_STORAGE_KEY,
-  appearanceForConnection,
   applyExtensionAppearance,
-  DEFAULT_APPEARANCE_SETTINGS,
   watchColorScheme,
   readCachedAppearance,
 } from '../shared/appearance';
@@ -70,8 +68,9 @@ function renderState(state: PopupStateResponse) {
   currentState = state;
   const settings = state.extensionSettings ?? createDefaultExtensionSettings();
 
-  // Appearance comes from the desktop app (cached when offline).
-  applyExtensionAppearance(appearanceForConnection(state.appearanceSettings ?? DEFAULT_APPEARANCE_SETTINGS, state.connection));
+  // Appearance comes from the desktop app; offline, the background still holds the last known one.
+  // Only a connected app that sends no palette (Customize) clears it. No appearance leaves the page-load paint alone.
+  if (state.appearanceSettings) applyExtensionAppearance(state.appearanceSettings);
 
   const hasError = Boolean(state.lastError);
   if (connectionStatusDot) {
@@ -185,7 +184,7 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   const appearanceChange = changes[APPEARANCE_STORAGE_KEY];
   if (appearanceChange?.newValue) {
-    applyExtensionAppearance(appearanceForConnection(appearanceChange.newValue, currentState?.connection));
+    applyExtensionAppearance(appearanceChange.newValue);
   }
 });
 

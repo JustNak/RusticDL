@@ -67,6 +67,9 @@ const MAPPING: readonly (readonly [string, (p: ExtensionPalette) => string])[] =
   ['--color-success', (p) => p.ok],
   ['--color-warning', (p) => p.warn],
   ['--color-ring', (p) => p.accentText],
+  // Options focus ring at full strength: the 70% ring falls under 3:1 on the themed header and chips
+  // (checker M2). Not a THEMES.md row; theme.css keeps the 70% ring when no palette is painted.
+  ['--color-focus-ring', (p) => p.accentText],
   ['--color-title-bar', (p) => p.side],
   ['--color-title-bar-border', (p) => p.border],
 ];

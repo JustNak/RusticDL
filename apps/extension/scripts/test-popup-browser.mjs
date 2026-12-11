@@ -566,7 +566,8 @@ try {
       }
     }
 
-    // Fallbacks: no palette, offline, an invalid palette, or an accent that fails on its own backdrops -> today's look.
+    // Fallbacks: no palette from a connected app, an invalid palette, or an accent that fails on its own backdrops -> today's look.
+    // (Offline is not a fallback: the last known palette stays, see "offline keeps the last known theme" below.)
     const PALETTE_VARS = Object.keys({ ...fixture.themes.cerise.dark.popup, ...fixture.themes.cerise.dark.options });
     const noPaletteVars = async () => Object.values(await page.evaluate(inlineVars(PALETTE_VARS.filter((n) => !['--popup-accent', '--popup-accent-text', '--popup-focus-ring', '--popup-accent-contrast', '--color-primary', '--color-ring', '--color-primary-foreground', '--color-primary-soft', '--color-accent', '--color-accent-foreground', '--color-selected'].includes(n))))).every((v) => v === '');
     const cerise = dtoFor('cerise');
@@ -574,9 +575,6 @@ try {
     const oldCopper = { ...fixture.themes.copper.dark.palette, accentText: '#e08a4f' };
     const fallbackCases = [
       ['accent only (Customize / older desktop)', 'connected-active', { accentColorLight: cerise.accentColorLight, accentColorDark: cerise.accentColorDark }],
-      ['offline app_unreachable', 'app_unreachable', cerise],
-      ['offline app_missing', 'app_missing', cerise],
-      ['offline host_missing', 'host_missing', cerise],
       ['invalid palette value', 'connected-active', { ...cerise, paletteDark: badPalette, paletteLight: { ...cerise.paletteLight, bg: '#fff' } }],
       ['accent fails its own pressed row (Copper before the fix)', 'connected-active', { accentColorDark: '#e08a4f', accentColorLight: '#a8501c', paletteDark: oldCopper, paletteLight: { ...fixture.themes.copper.light.palette, accentText: '#a8501c' } }],
     ];
@@ -594,6 +592,52 @@ try {
         await new Promise((r) => setTimeout(r, 150));
         ok(await noPaletteVars(), `fallback options ${label} ${mode}: no palette variables inline`);
       }
+    }
+    // A connected app that sends no palette (Customize, an older app) clears the palette AND the page-load cache.
+    const cacheOf = async () => JSON.parse(await page.evaluate("localStorage.getItem('rusticdl-appearance')"));
+    for (const [pageName, stateName] of [['popup.html', 'connected-active'], ['options.html', 'connected-idle']]) {
+      for (const mode of ['light', 'dark']) {
+        await page.media(mode);
+        const custom = { theme: mode, accentColorLight: cerise.accentColorLight, accentColorDark: cerise.accentColorDark };
+        await page.load({ page: pageName, state: await bg.state(stateName, custom), appearance: { theme: mode, ...cerise } });
+        await new Promise((r) => setTimeout(r, 150));
+        ok(await noPaletteVars(), `connected no-palette ${pageName} ${mode}: variables cleared`);
+        const c = await cacheOf();
+        ok(c.paletteLight === undefined && c.paletteDark === undefined && c.accentColorDark === cerise.accentColorDark, `connected no-palette ${pageName} ${mode}: page-load cache holds no palette ${JSON.stringify(Object.keys(c))}`);
+      }
+    }
+
+    // Offline keeps the last known theme (the Options copy says "using last known appearance"): the background
+    // answered offline with the palette it stored while connected, the page paints it and does not overwrite the cache.
+    for (const stateName of ['app_unreachable', 'app_missing', 'host_missing']) {
+      for (const mode of ['light', 'dark']) {
+        await page.media(mode);
+        const appearance = { theme: mode, ...cerise };
+        const want = fixture.themes.cerise[mode];
+        for (const [pageName, seeded] of [['popup.html', true], ['popup.html', false], ['options.html', true], ['options.html', false]]) {
+          const state = await bg.state(stateName, appearance);
+          ok(state.connection === stateName && state.appearanceSettings.paletteDark && state.appearanceSettings.paletteLight, `offline ${stateName}: background state is offline and still holds the palette`);
+          await page.load({ page: pageName, state, appearance: seeded ? appearance : undefined });
+          await new Promise((r) => setTimeout(r, 150));
+          const vars = await page.evaluate(inlineVars(Object.keys(pageName === 'popup.html' ? want.popup : want.options)));
+          ok(JSON.stringify(vars) === JSON.stringify(pageName === 'popup.html' ? want.popup : want.options), `offline ${stateName} ${pageName} ${mode} seeded=${seeded}: Cerise variables kept ${JSON.stringify(vars)}`);
+          const c = await cacheOf();
+          ok(JSON.stringify(c.paletteLight) === JSON.stringify(cerise.paletteLight) && JSON.stringify(c.paletteDark) === JSON.stringify(cerise.paletteDark), `offline ${stateName} ${pageName} ${mode} seeded=${seeded}: page-load cache still holds both palettes`);
+        }
+      }
+    }
+    // Going offline after a palette was applied: the page-load cache from the connected visit paints it with no script
+    // (preload only), and the offline visit leaves the cache byte for byte as it was.
+    {
+      await page.media('dark');
+      const appearance = { theme: 'dark', ...cerise };
+      await page.load({ state: await bg.state('connected-active', appearance), appearance });
+      const connectedCache = await page.evaluate("localStorage.getItem('rusticdl-appearance')");
+      ok(JSON.parse(connectedCache).paletteDark.accentText === cerise.paletteDark.accentText, 'connected visit wrote the palette to the page-load cache');
+      await page.load({ state: await bg.state('app_unreachable', appearance), cacheRaw: connectedCache });
+      await new Promise((r) => setTimeout(r, 150));
+      ok((await page.evaluate("document.documentElement.style.getPropertyValue('--popup-surface')")) === fixture.themes.cerise.dark.popup['--popup-surface'], 'offline popup keeps the Cerise surface');
+      ok((await page.evaluate("localStorage.getItem('rusticdl-appearance')")) === connectedCache, 'offline visit leaves the page-load cache byte for byte as the connected visit wrote it');
     }
     // 'error' (the app answered, a request failed) keeps the theme.
     await page.media('dark');
