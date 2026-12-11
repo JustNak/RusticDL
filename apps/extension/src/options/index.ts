@@ -11,6 +11,7 @@ import {
   applyExtensionAppearance,
   DEFAULT_APPEARANCE_SETTINGS,
   normalizeAppearanceSettings,
+  watchColorScheme,
   readCachedAppearance,
 } from '../shared/appearance';
 import { normalizeFileExtensionTag, TagListController } from '../shared/tagList';
@@ -169,6 +170,8 @@ saveButton?.addEventListener('click', async () => {
     if (saveButton) saveButton.disabled = false;
   }
 });
+
+watchColorScheme();
 
 // Background may refresh appearance after connection health pings — no extra polling.
 browser.storage.onChanged.addListener((changes, area) => {

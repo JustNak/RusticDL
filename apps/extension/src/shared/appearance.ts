@@ -1,37 +1,72 @@
 import type { AppearanceSettings, AppearanceTheme } from '@rusticdl/protocol';
 
-export const DEFAULT_ACCENT_COLOR = '#3b82f6';
+import {
+  desktopAccentColor,
+  guardedOptionsAccent,
+  guardedPopupAccent,
+  OPTIONS_FALLBACK_ACCENT,
+  readableForegroundForHex,
+} from './accentGuard';
+
+export {
+  accentIsSafe,
+  contrastRatio,
+  desktopAccentColor,
+  guardedOptionsAccent,
+  guardedPopupAccent,
+  OPTIONS_ACCENT_BACKDROPS,
+  OPTIONS_FALLBACK_ACCENT,
+  POPUP_ACCENT_BACKDROPS,
+  readableForegroundForHex,
+} from './accentGuard';
+
+/** Options page accent when the desktop sends none (Default) or it fails the guard. Blue 400, as on master. */
+export const DEFAULT_ACCENT_COLOR = OPTIONS_FALLBACK_ACCENT;
 /** localStorage key for FOUC-free paint in popup/options pages. */
 export const APPEARANCE_CACHE_KEY = 'rusticdl-appearance';
 /** browser.storage.local key — cached desktop appearance for the extension. */
 export const APPEARANCE_STORAGE_KEY = 'appearance-settings';
 
+/**
+ * Popup tokens the desktop accent feeds (POPUP-SPEC.md §3). With no valid
+ * desktop accent they are removed, so the Default preset values in theme.css apply.
+ */
+export const POPUP_ACCENT_TOKENS = [
+  '--popup-accent',
+  '--popup-accent-text',
+  '--popup-focus-ring',
+  '--popup-accent-contrast',
+] as const;
+
+/** Never connected: light theme and no desktop accent. */
 export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   theme: 'light',
-  accentColor: DEFAULT_ACCENT_COLOR,
 };
 
+/** Desktop accent, or the options page fallback `DEFAULT_ACCENT_COLOR`. */
 export function normalizeAccentColor(rawColor: string | undefined): string {
-  const color = rawColor?.trim() ?? '';
-  return /^#[0-9a-f]{6}$/i.test(color) ? color.toLowerCase() : DEFAULT_ACCENT_COLOR;
+  return desktopAccentColor(rawColor) ?? DEFAULT_ACCENT_COLOR;
 }
 
+/**
+ * Keep `theme` and the two per-variant accents. The old single `accentColor`
+ * (an old desktop sends Blue 400 for every preset, 2.54:1 on the light popup)
+ * is dropped, so it can never reach a popup token.
+ */
 export function normalizeAppearanceSettings(
   settings?: Partial<AppearanceSettings> | null,
 ): AppearanceSettings {
-  return {
-    theme: normalizeTheme(settings?.theme),
-    accentColor: normalizeAccentColor(settings?.accentColor),
-  };
+  const normalized: AppearanceSettings = { theme: normalizeTheme(settings?.theme) };
+  const light = desktopAccentColor(settings?.accentColorLight);
+  const dark = desktopAccentColor(settings?.accentColorDark);
+  if (light) normalized.accentColorLight = light;
+  if (dark) normalized.accentColorDark = dark;
+  return normalized;
 }
 
-export function readableForegroundForHex(hex: string): string {
-  const normalized = normalizeAccentColor(hex);
-  const red = Number.parseInt(normalized.slice(1, 3), 16);
-  const green = Number.parseInt(normalized.slice(3, 5), 16);
-  const blue = Number.parseInt(normalized.slice(5, 7), 16);
-  const luminance = (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255;
-  return luminance > 0.58 ? '#0a0f14' : '#ffffff';
+/** The desktop accent for the mode the page is actually painting, if any. */
+export function accentForMode(settings: AppearanceSettings, dark: boolean): string | undefined {
+  return dark ? settings.accentColorDark : settings.accentColorLight;
 }
 
 function normalizeTheme(theme: AppearanceTheme | undefined): AppearanceTheme {
@@ -59,15 +94,20 @@ export function readCachedAppearance(): AppearanceSettings {
   }
 }
 
+let lastApplied: AppearanceSettings | undefined;
+
 export function applyExtensionAppearance(settings: Partial<AppearanceSettings> | undefined): void {
   const root = document.documentElement;
   const normalized = normalizeAppearanceSettings(settings);
+  lastApplied = normalized;
   const systemPrefersDark =
     typeof window !== 'undefined'
     && typeof window.matchMedia === 'function'
     && window.matchMedia('(prefers-color-scheme: dark)').matches;
   const dark = normalized.theme === 'dark' || (normalized.theme === 'system' && systemPrefersDark);
-  const accent = normalizeAccentColor(normalized.accentColor);
+  const desktopAccent = accentForMode(normalized, dark);
+  // Options page: the desktop accent if it passes the shared guard for this mode, else the Options Default.
+  const accent = guardedOptionsAccent(desktopAccent, dark);
   const foreground = readableForegroundForHex(accent);
 
   root.classList.toggle('light', normalized.theme === 'light');
@@ -89,6 +129,40 @@ export function applyExtensionAppearance(settings: Partial<AppearanceSettings> |
     '--color-selected',
     `color-mix(in oklch, ${accent} 24%, var(--color-background))`,
   );
+  applyPopupAccent(root, desktopAccent, dark);
 
   cacheAppearanceLocally(normalized);
+}
+
+/**
+ * Feed the desktop accent into the four popup accent tokens, or clear them
+ * (no accent, or one that fails the shared guard for this mode).
+ */
+export function applyPopupAccent(
+  root: HTMLElement,
+  accentColor: string | undefined,
+  dark: boolean,
+): void {
+  const accent = guardedPopupAccent(accentColor, dark);
+  if (!accent) {
+    for (const token of POPUP_ACCENT_TOKENS) root.style.removeProperty(token);
+    return;
+  }
+  root.style.setProperty('--popup-accent', accent);
+  root.style.setProperty('--popup-accent-text', accent);
+  root.style.setProperty('--popup-focus-ring', accent);
+  root.style.setProperty('--popup-accent-contrast', readableForegroundForHex(accent));
+}
+
+const DARK_SCHEME_QUERY = '(prefers-color-scheme: dark)';
+
+/**
+ * Re-apply the appearance when the browser's light/dark mode flips while the
+ * page is open (theme `system`), so the accent variant follows the mode.
+ */
+export function watchColorScheme(): void {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+  window.matchMedia(DARK_SCHEME_QUERY).addEventListener('change', () => {
+    if (lastApplied) applyExtensionAppearance(lastApplied);
+  });
 }

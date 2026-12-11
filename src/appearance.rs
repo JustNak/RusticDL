@@ -1746,26 +1746,170 @@ mod tests {
             "switching themes must evict previous logo for GPU atlas drop"
         );
     }
+
+    // Extension popup accent sync (POPUP-SPEC.md §3): exact `accentColorLight` and `accentColorDark` per
+    // preset and variant, from the `accent_text` column of PRESETS.md.
+    const EXTENSION_ACCENTS: [(ThemePreset, &str, &str); 6] = [
+        (ThemePreset::GraphiteAmber, "#e5a63b", "#8a5a00"),
+        (ThemePreset::Harbor, "#3fc1ba", "#0a6c68"),
+        (ThemePreset::Paper, "#8fa8ff", "#2f54d6"),
+        (ThemePreset::Linen, "#d3a1d6", "#7b3f7e"),
+        (ThemePreset::Moss, "#6ac059", "#296e1c"),
+        (ThemePreset::Copper, "#e08a4f", "#a8501c"),
+    ];
+
+    #[test]
+    fn extension_dto_sends_both_named_preset_accents() {
+        for (preset, dark_hex, light_hex) in EXTENSION_ACCENTS {
+            for theme in [AppTheme::Dark, AppTheme::Light, AppTheme::System] {
+                let s = Settings {
+                    theme_preset: Some(preset),
+                    theme,
+                    ..Settings::default()
+                };
+                let dto = appearance_settings_dto(&s);
+                assert_eq!(dto["accentColorDark"], dark_hex, "{preset:?} {theme:?}");
+                assert_eq!(dto["accentColorLight"], light_hex, "{preset:?} {theme:?}");
+                assert!(dto.get("accentColor").is_none(), "{preset:?} {dto}");
+                assert_eq!(dto.as_object().map(|o| o.len()), Some(3), "{dto}");
+            }
+        }
+    }
+
+    #[test]
+    fn extension_accent_hex_is_the_accent_text_per_variant() {
+        for (preset, dark_hex, light_hex) in EXTENSION_ACCENTS {
+            let s = Settings {
+                theme_preset: Some(preset),
+                ..Settings::default()
+            };
+            assert_eq!(extension_accent_hex(&s, true).as_deref(), Some(dark_hex));
+            assert_eq!(extension_accent_hex(&s, false).as_deref(), Some(light_hex));
+        }
+    }
+
+    #[test]
+    fn extension_dto_theme_value_follows_the_setting_and_never_the_accent() {
+        let mut s = Settings {
+            theme_preset: Some(ThemePreset::GraphiteAmber),
+            ..Settings::default()
+        };
+        for (theme, want) in [
+            (AppTheme::Light, "light"),
+            (AppTheme::Dark, "dark"),
+            (AppTheme::System, "system"),
+        ] {
+            s.theme = theme;
+            let dto = appearance_settings_dto(&s);
+            assert_eq!(dto["theme"], want);
+            assert_eq!(dto["accentColorLight"], "#8a5a00");
+            assert_eq!(dto["accentColorDark"], "#e5a63b");
+        }
+    }
+
+    #[test]
+    fn extension_dto_omits_both_accents_for_the_default_preset() {
+        let mut s = Settings {
+            theme_preset: Some(ThemePreset::Default),
+            ..Settings::default()
+        };
+        for theme in [AppTheme::Dark, AppTheme::Light, AppTheme::System] {
+            s.theme = theme;
+            assert_eq!(extension_accent_hex(&s, true), None);
+            assert_eq!(extension_accent_hex(&s, false), None);
+            let dto = appearance_settings_dto(&s);
+            assert_eq!(dto.as_object().map(|o| o.len()), Some(1), "{dto}");
+            assert!(dto.get("accentColorLight").is_none(), "{dto}");
+            assert!(dto.get("accentColorDark").is_none(), "{dto}");
+        }
+        // Customize with the Default accent has no accent to sync either.
+        s.theme_preset = Some(ThemePreset::Custom);
+        s.accent_preset = AccentPreset::Default;
+        assert_eq!(
+            appearance_settings_dto(&s).as_object().map(|o| o.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn extension_dto_sends_each_customize_swatch_hex() {
+        // Exact hex per swatch and mode (400 dark / 600 light; Slate is gray 300 / 700).
+        // The extension tests (popup-harness.mjs CUSTOMIZE_SWATCHES) pin the same table.
+        let table = [
+            (AccentPreset::Blue, "#60a5fa", "#2563eb"),
+            (AccentPreset::Cyan, "#22d3ee", "#0891b2"),
+            (AccentPreset::Emerald, "#34d399", "#059669"),
+            (AccentPreset::Amber, "#fbbf24", "#d97706"),
+            (AccentPreset::Rose, "#fb7185", "#e11d48"),
+            (AccentPreset::Violet, "#a78bfa", "#7c3aed"),
+            (AccentPreset::Orange, "#fb923c", "#ea580c"),
+            (AccentPreset::Slate, "#d1d5db", "#374151"),
+        ];
+        for (accent_preset, dark_hex, light_hex) in table {
+            let s = Settings {
+                theme_preset: Some(ThemePreset::Custom),
+                accent_preset,
+                ..Settings::default()
+            };
+            let dto = appearance_settings_dto(&s);
+            assert_eq!(dto["accentColorDark"], dark_hex, "{accent_preset:?}");
+            assert_eq!(dto["accentColorLight"], light_hex, "{accent_preset:?}");
+        }
+    }
+
+    #[test]
+    fn extension_dto_sends_the_customize_accent_per_variant() {
+        let s = Settings {
+            theme_preset: Some(ThemePreset::Custom),
+            accent_preset: AccentPreset::Emerald,
+            ..Settings::default()
+        };
+        let dto = appearance_settings_dto(&s);
+        assert_eq!(
+            dto["accentColorDark"],
+            hsla_to_hex(ColorName::Emerald.scale(400)).as_str()
+        );
+        assert_eq!(
+            dto["accentColorLight"],
+            hsla_to_hex(ColorName::Emerald.scale(600)).as_str()
+        );
+    }
 }
 
 /// CSS-friendly appearance DTO for the browser extension popup/options.
+///
+/// The extension resolves light/dark from its own `prefers-color-scheme`, which
+/// can differ from the desktop's, so both text-safe accents are sent:
+/// `accentColorLight` and `accentColorDark` (`#rrggbb`). Each key is omitted
+/// when the active preset has no accent to sync (Default), so the popup keeps
+/// its Default preset tokens. The old single `accentColor` key is no longer sent.
 pub fn appearance_settings_dto(settings: &Settings) -> serde_json::Value {
     let theme = match settings.theme {
         AppTheme::Light => "light",
         AppTheme::Dark => "dark",
         AppTheme::System => "system",
     };
-    serde_json::json!({
-        "theme": theme,
-        "accentColor": accent_to_hex(settings),
-    })
+    let mut dto = serde_json::json!({ "theme": theme });
+    if let Some(accent) = extension_accent_hex(settings, false) {
+        dto["accentColorLight"] = serde_json::Value::String(accent);
+    }
+    if let Some(accent) = extension_accent_hex(settings, true) {
+        dto["accentColorDark"] = serde_json::Value::String(accent);
+    }
+    dto
 }
 
-/// Resolve the active accent to `#RRGGBB` for extension theming.
-pub fn accent_to_hex(settings: &Settings) -> String {
-    let color = resolve_accent_color(settings, true)
-        .unwrap_or_else(|| gpui_component::ColorName::Blue.scale(400));
-    hsla_to_hex(color)
+/// Accent the extension popup takes from the desktop, as `#rrggbb`:
+/// - named presets: the preset's `accent_text` for the variant (the popup draws
+///   this accent as text, so it uses the text-safe role),
+/// - Customize: the chosen accent, or `None` when its accent is Default,
+/// - Default: `None`.
+pub fn extension_accent_hex(settings: &Settings, is_dark: bool) -> Option<String> {
+    match settings.active_preset() {
+        ThemePreset::Default => None,
+        ThemePreset::Custom => resolve_accent_color(settings, is_dark).map(hsla_to_hex),
+        preset => preset_tokens(preset, is_dark).map(|t| format!("#{:06x}", t.accent_text)),
+    }
 }
 
 /// Resolve the active accent to `#RRGGBB` when a non-Default preset is chosen.

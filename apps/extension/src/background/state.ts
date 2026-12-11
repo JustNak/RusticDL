@@ -51,7 +51,8 @@ export async function setAppearanceSettings(
   const current = await getAppearanceSettings();
   if (
     current.theme === normalized.theme
-    && current.accentColor === normalized.accentColor
+    && current.accentColorLight === normalized.accentColorLight
+    && current.accentColorDark === normalized.accentColorDark
   ) {
     return current;
   }

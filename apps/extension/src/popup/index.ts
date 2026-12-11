@@ -2,16 +2,19 @@ import type { ExtensionIntegrationSettings } from '@rusticdl/protocol';
 import browser from 'webextension-polyfill';
 import type { PopupRequest, PopupStateResponse } from '../shared/messages';
 import { createDefaultExtensionSettings } from '../shared/defaultExtensionSettings';
+import { headerDot, headerWord, showsOpenApp, statusLineParts } from './view';
 import {
   APPEARANCE_STORAGE_KEY,
   applyExtensionAppearance,
   DEFAULT_APPEARANCE_SETTINGS,
   normalizeAppearanceSettings,
+  watchColorScheme,
   readCachedAppearance,
 } from '../shared/appearance';
 
 const connectionStatusDot = document.querySelector<HTMLSpanElement>('#connection-status');
 const connectionStatusLabel = document.querySelector<HTMLSpanElement>('#connection-status-label');
+const connectionWord = document.querySelector<HTMLSpanElement>('#connection-word');
 const openAppButton = document.querySelector<HTMLButtonElement>('#open-app-button');
 const syncButton = document.querySelector<HTMLButtonElement>('#sync-button');
 const silentDownloadToggle = document.querySelector<HTMLInputElement>('#silent-download-toggle');
@@ -46,6 +49,24 @@ function connectionLabel(connection: PopupStateResponse['connection']): string {
   }
 }
 
+function renderStatusLine(target: HTMLElement, state: PopupStateResponse) {
+  const parts = statusLineParts(state);
+  target.textContent = '';
+  if (parts.title) target.title = parts.title;
+  else target.removeAttribute('title');
+  if (parts.text !== undefined) {
+    target.textContent = parts.text;
+    return;
+  }
+  if (parts.active) {
+    const active = document.createElement('span');
+    active.className = 'act';
+    active.textContent = parts.active;
+    target.append(active);
+  }
+  if (parts.total) target.append(parts.total);
+}
+
 function renderState(state: PopupStateResponse) {
   currentState = state;
   const settings = state.extensionSettings ?? createDefaultExtensionSettings();
@@ -53,23 +74,19 @@ function renderState(state: PopupStateResponse) {
   // Appearance comes from the desktop app (cached when offline).
   applyExtensionAppearance(state.appearanceSettings ?? DEFAULT_APPEARANCE_SETTINGS);
 
+  const hasError = Boolean(state.lastError);
   if (connectionStatusDot) {
-    connectionStatusDot.className = `connection-dot ${state.connection}`;
+    connectionStatusDot.dataset.state = headerDot(state.connection, hasError);
+  }
+  if (connectionWord) {
+    const word = headerWord(state.connection, hasError);
+    connectionWord.textContent = word;
+    connectionWord.hidden = word === '';
   }
   if (connectionStatusLabel) {
     connectionStatusLabel.textContent = connectionLabel(state.connection);
   }
-  if (statusLine) {
-    if (state.lastError) {
-      statusLine.textContent = state.lastError.message;
-    } else {
-      const version = state.desktopAppVersion ? ` · app ${state.desktopAppVersion}` : '';
-      const queue = state.queueSummary
-        ? ` · ${state.queueSummary.active} active / ${state.queueSummary.total} total`
-        : '';
-      statusLine.textContent = `${connectionLabel(state.connection)}${version}${queue}`;
-    }
-  }
+  if (statusLine) renderStatusLine(statusLine, state);
 
   if (silentDownloadToggle) {
     silentDownloadToggle.checked = settings.downloadHandoffMode === 'auto';
@@ -82,9 +99,7 @@ function renderState(state: PopupStateResponse) {
   if (syncButton) syncButton.disabled = isUpdating;
   if (advancedButton) advancedButton.disabled = isUpdating;
   if (openAppButton) {
-    // Offer one-click recovery when the desktop is not connected.
-    const needsOpen = state.connection !== 'connected' && state.connection !== 'checking';
-    openAppButton.hidden = !needsOpen;
+    openAppButton.hidden = !showsOpenApp(state.connection);
     openAppButton.disabled = isUpdating;
   }
 }
@@ -137,6 +152,31 @@ silentDownloadToggle?.addEventListener('change', () => {
 extensionEnabledToggle?.addEventListener('change', () => {
   void patchSettings({ enabled: extensionEnabledToggle.checked });
 });
+
+/**
+ * The whole toggle row toggles (Atlas 2026-12-10). The switch input stays the one
+ * focusable control, so Space works natively and Enter is added here. A click on
+ * the switch itself already toggles through its label, so only clicks elsewhere on
+ * the row are forwarded, which keeps a click to exactly one change.
+ */
+function wireToggleRow(rowId: string, toggle: HTMLInputElement | null): void {
+  if (!toggle) return;
+  document.querySelector<HTMLElement>(rowId)?.addEventListener('click', (event) => {
+    if (toggle.disabled) return;
+    if (event.target instanceof Element && event.target.closest('.switch')) return;
+    toggle.click();
+  });
+  toggle.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.repeat) return;
+    event.preventDefault();
+    toggle.click();
+  });
+}
+
+wireToggleRow('#silent-download-row', silentDownloadToggle);
+wireToggleRow('#extension-enabled-row', extensionEnabledToggle);
+
+watchColorScheme();
 
 // Background may refresh appearance on connection health / ping — apply without polling.
 browser.storage.onChanged.addListener((changes, area) => {
