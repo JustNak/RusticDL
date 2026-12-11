@@ -635,6 +635,31 @@ jobs:
           path: stable-release-manifest.txt
           if-no-files-found: error
 
+      - name: Require all OS builds to publish
+        env:
+          PUBLISH: ${{ needs.resolve.outputs.publish }}
+          WIN_RESULT: ${{ needs.release-windows.result }}
+          MACOS_RESULT: ${{ needs.release-macos.result }}
+          LINUX_RESULT: ${{ needs.release-linux.result }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" != "true" ] || [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            echo "ALL_OS_CHECK skipped publish=${PUBLISH} event=${GITHUB_EVENT_NAME} (dry run)"
+            exit 0
+          fi
+          failed=""
+          for pair in "windows=${WIN_RESULT}" "macos=${MACOS_RESULT}" "linux=${LINUX_RESULT}"; do
+            if [ "${pair#*=}" != "success" ]; then
+              failed="${failed:+${failed} }${pair}"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "PUBLISH_FAIL reason=os_build_failed ${failed}"
+            echo "A stable release is published only when the Windows, macOS and Linux builds all succeed."
+            exit 1
+          fi
+          echo "ALL_OS_CHECK ok windows=success macos=success linux=success"
+
       - name: Confirm stable tag
         if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
         env:
