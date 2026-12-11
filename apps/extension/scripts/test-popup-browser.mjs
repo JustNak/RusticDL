@@ -136,9 +136,9 @@ const bg = await loadBackground();
 const page = await openBrowser(dist);
 const accents = presetAccents();
 try {
-  ok(accents.length === 7 && accents[1].dark === '#e5a63b' && accents[1].light === '#8a5a00', `preset accents parsed from theme_presets.rs: ${JSON.stringify(accents)}`);
+  ok(accents.length === 9 && accents[1].dark === '#e5a63b' && accents[1].light === '#8a5a00' && accents[7].preset === 'cerise' && accents[7].dark === '#ff77b4' && accents[7].light === '#b1086b' && accents[8].preset === 'indigo' && accents[8].dark === '#9b8bfc' && accents[8].light === '#41079d', `preset accents parsed from theme_presets.rs: ${JSON.stringify(accents)}`);
 
-  // ---- 7 presets x light/dark x 15 states, with the real background states.
+  // ---- 9 presets x light/dark x 15 states, with the real background states.
   outer: for (const { preset, dark, light } of accents) {
     for (const mode of ['dark', 'light']) {
       await page.media(mode);
@@ -331,8 +331,8 @@ try {
     ['Graphite Amber', { accentColorLight: '#8a5a00', accentColorDark: '#e5a63b' }, undefined],
     ['Harbor', { accentColorLight: '#0a6c68', accentColorDark: '#3fc1ba' }, undefined],
     ['Copper', { accentColorLight: '#a8501c', accentColorDark: '#e08a4f' }, undefined],
-    // L20: the other three named presets, read from theme_presets.rs like the popup cases.
-    ...accents.filter((a) => ['paper', 'linen', 'moss'].includes(a.preset)).map((a) => [a.preset[0].toUpperCase() + a.preset.slice(1), { accentColorLight: a.light, accentColorDark: a.dark }, undefined]),
+    // L20: the other named presets (incl. the bold themes), read from theme_presets.rs like the popup cases.
+    ...accents.filter((a) => ['paper', 'linen', 'moss', 'cerise', 'indigo'].includes(a.preset)).map((a) => [a.preset[0].toUpperCase() + a.preset.slice(1), { accentColorLight: a.light, accentColorDark: a.dark }, undefined]),
     ['Mixer #788cc8 (label 3.29:1)', { accentColorDark: '#788cc8' }, undefined],
     ['Mixer #9f6fcc (label 3.737:1)', { accentColorDark: '#9f6fcc' }, undefined],
     // M-220: kept light accent with the lowest label ratio (4.946:1); the label does not start with "Mixer", so the loop asserts it is kept.
