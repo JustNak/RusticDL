@@ -17,6 +17,10 @@ To cut a new **stable** release from a published nightly:
 3. Set `version` to the `Cargo.toml` version on that commit (for example `0.4.0`)
 4. Leave `dry_run` on to build and upload the manifest only. Turn it off to tag `v<version>` on that commit and publish the Stable release.
 
+Cut stable from a nightly at or after `bb574e0` (the merge of #222, which added the macOS drag-to-install DMG). Stable rebuilds that nightly's commit and its macOS manifest requires both `RusticDL-macos-arm64.tar.gz` and `RusticDL-macos-arm64.dmg`. The resolver step (`stable-release.py resolve`) therefore refuses a nightly whose release has no `RusticDL-macos-arm64.dmg` asset, before anything is built, with `RESOLVE_FAIL reason=nightly_missing_asset tag=<tag> asset=RusticDL-macos-arm64.dmg`. Pick a newer nightly in that case.
+
+The three OS build jobs are independent: if one of them fails after the resolver passed, the manifest and publish job still run for the OS jobs that succeeded (a decision from the "decouple release pipelines" change). Check the release assets of a stable run before announcing it.
+
 Pushing a `vX.Y.Z` tag runs the release workflow stored in that commit. The run publishes when that commit has a published nightly pre-release, and stops when it does not.
 
 When the workflow publishes, it builds the assets and attaches them to the GitHub Release.
