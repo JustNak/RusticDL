@@ -1,24 +1,25 @@
 //! Free GPUI's Metal drawables while RusticDL is hidden on macOS.
 //!
 //! GPUI 0.2.2 renders into a CAMetalLayer with a three-drawable pool sized to
-//! the window in device pixels (`set_maximum_drawable_count(3)`, BGRA8). A
-//! 1120×721 pt window at 2× keeps 3 × 12.7 MB IOSurfaces alive even while the
+//! the window in device pixels (set_maximum_drawable_count(3), BGRA8). A
+//! 1120x721 pt window at 2x keeps 3 x 12.7 MB IOSurfaces alive even while the
 //! app is hidden to the Dock. Windows already shrinks its DXGI swapchain when
-//! hidden (`tray::shrink_hidden_swapchain`); this is the macOS twin:
+//! hidden (tray::shrink_hidden_swapchain); this is the macOS twin:
 //!
-//! - hide: set the layer's `drawableSize` to 1×1 so Core Animation can drop
-//!   the full-size pool;
-//! - show: send `viewDidChangeBackingProperties` to GPUI's view. That is GPUI's
-//!   own handler: it recomputes the drawable size from the live content size
-//!   and backing scale, rebuilds its path textures and fires the resize
-//!   callback, so a display or scale change while hidden is picked up too.
-//!
-//! Both run from a spawned main-thread task, never inside a GPUI window
-//! update: GPUI's handler takes its window-state lock and re-enters the window
-//! through the resize callback.
+//! - hide: a spawned main-thread task sets the layer's drawableSize to 1x1, but
+//!   only if [NSApp isHidden] (decision in HiddenBuffers::begin_shrink_task);
+//! - show: restore synchronously, before the frame that GPUI draws inside
+//!   windowDidBecomeKey: (gpui mac/window.rs:1998-2026 runs that frame before it
+//!   schedules the activation callback). The restore sets the layer's
+//!   drawableSize to the view's backing size, which is what GPUI itself sets in
+//!   setFrameSize: / viewDidChangeBackingProperties (window.rs:2080-2127). It is
+//!   a plain Core Animation call: no GPUI lock, no re-entry, safe inside a GPUI
+//!   window update such as Render.
 //!
 //! The state machine is compiled on every target so its tests run in all CI
 //! jobs; the AppKit calls exist only on macOS.
+//!
+//! Process-global state assumes the single main window (true today).
 
 use std::sync::Mutex;
 
@@ -27,6 +28,23 @@ pub(crate) enum Step {
     None,
     Shrink,
     Restore,
+}
+
+/// The operation a step performs on the layer. Kept apart from Step so a test
+/// pins which call each step makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayerOp {
+    None,
+    SetDrawableSizeOneByOne,
+    SetDrawableSizeToBackingSize,
+}
+
+pub(crate) fn layer_op(step: Step) -> LayerOp {
+    match step {
+        Step::None => LayerOp::None,
+        Step::Shrink => LayerOp::SetDrawableSizeOneByOne,
+        Step::Restore => LayerOp::SetDrawableSizeToBackingSize,
+    }
 }
 
 /// Latest hide/show intent versus what was applied to the layer.
@@ -46,38 +64,43 @@ impl HiddenBuffers {
         }
     }
 
-    /// Record the latest intent. Returns whether the caller must schedule a
-    /// reconcile task (at most one is outstanding; it reads the newest intent).
-    pub(crate) fn request(&mut self, hidden: bool) -> bool {
-        self.want_hidden = hidden;
-        if self.scheduled || self.next_step() == Step::None {
+    /// Record a hide. Returns whether the caller must schedule a shrink task
+    /// (at most one is outstanding; it reads the newest state).
+    pub(crate) fn request_hide(&mut self) -> bool {
+        self.want_hidden = true;
+        if self.scheduled || self.shrunk {
             return false;
         }
         self.scheduled = true;
         true
     }
 
-    pub(crate) fn next_step(&self) -> Step {
-        match (self.want_hidden, self.shrunk) {
-            (true, false) => Step::Shrink,
-            (false, true) => Step::Restore,
-            _ => Step::None,
-        }
-    }
-
-    /// Start of the scheduled task: clears the schedule, returns the step to run.
-    pub(crate) fn begin_reconcile(&mut self) -> Step {
+    /// Start of the scheduled shrink task. app_hidden is [NSApp isHidden]
+    /// sampled by the caller: a window that is on screen is never shrunk.
+    pub(crate) fn begin_shrink_task(&mut self, app_hidden: bool) -> Step {
         self.scheduled = false;
-        self.next_step()
+        if self.want_hidden && !self.shrunk && app_hidden {
+            Step::Shrink
+        } else {
+            Step::None
+        }
     }
 
-    /// Record that `step` was applied to the layer.
-    pub(crate) fn applied(&mut self, step: Step) {
-        match step {
-            Step::Shrink => self.shrunk = true,
-            Step::Restore => self.shrunk = false,
-            Step::None => {}
-        }
+    /// Record that the shrink was applied to the layer.
+    pub(crate) fn shrunk(&mut self) {
+        self.shrunk = true;
+    }
+
+    /// Synchronous restore decision. Returns whether the layer is shrunk and
+    /// must be restored now. Any pending shrink is cancelled: the window is
+    /// being shown.
+    pub(crate) fn take_restore(&mut self) -> bool {
+        self.want_hidden = false;
+        self.shrunk
+    }
+
+    pub(crate) fn restored(&mut self) {
+        self.shrunk = false;
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -89,51 +112,142 @@ impl HiddenBuffers {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 static STATE: Mutex<HiddenBuffers> = Mutex::new(HiddenBuffers::new());
 
+/// GPUI's main NSView, cached for restore paths that have no Window (the
+/// NSApplicationWillUnhideNotification observer and on_reopen).
+#[cfg(target_os = "macos")]
+static VIEW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn state() -> std::sync::MutexGuard<'static, HiddenBuffers> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Ask for the main window's drawables to be freed (`hidden`) or restored.
-/// Cheap when nothing changes, so it is safe to call from `Render`.
+/// Ask for the main window's drawables to be freed once the app is hidden.
 #[cfg(target_os = "macos")]
-pub(crate) fn request(hidden: bool, window: gpui::AnyWindowHandle, cx: &gpui::App) {
-    if !state().request(hidden) {
-        return;
-    }
-    cx.spawn(async move |cx| reconcile(window, cx)).detach();
+pub(crate) fn request_hide(window: &gpui::Window, cx: &gpui::App) {
+    remember_view(platform::ns_view(window));
+    request_hide_cached(window.window_handle(), cx);
 }
 
-/// Safety net for show paths that bypass activation and the restore helpers
-/// (for example an unhide that does not make the window key).
+/// HideApp (Cmd-H) variant: only a window handle is at hand.
 #[cfg(target_os = "macos")]
-pub(crate) fn restore_if_unhidden(window: gpui::AnyWindowHandle, cx: &gpui::App) {
-    if state().is_shrunk() && !platform::app_is_hidden() {
-        request(false, window, cx);
+pub(crate) fn request_hide_handle(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) {
+    if let Ok(Some(view)) = handle.update(cx, |_, window, _| platform::ns_view(window)) {
+        remember_view(Some(view));
     }
+    request_hide_cached(handle, cx);
 }
 
 #[cfg(target_os = "macos")]
-fn reconcile(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) {
-    let step = state().begin_reconcile();
-    if step == Step::None {
+fn request_hide_cached(handle: gpui::AnyWindowHandle, cx: &gpui::App) {
+    if !state().request_hide() {
         return;
     }
-    // Never shrink a window that is on screen (hide refused or already undone).
-    if step == Step::Shrink && !platform::app_is_hidden() {
+    cx.spawn(async move |cx| shrink_task(handle, cx)).detach();
+}
+
+#[cfg(target_os = "macos")]
+fn shrink_task(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) {
+    let app_hidden = platform::app_is_hidden();
+    let step = state().begin_shrink_task(app_hidden);
+    debug_assert_ne!(layer_op(step), LayerOp::SetDrawableSizeToBackingSize);
+    if layer_op(step) != LayerOp::SetDrawableSizeOneByOne {
         return;
     }
-    let Ok(Some(view)) = handle.update(cx, |_, window, _| platform::ns_view(window)) else {
+    let view = match cached_view() {
+        Some(view) => view,
+        None => {
+            let Ok(Some(view)) = handle.update(cx, |_, window, _| platform::ns_view(window)) else {
+                return;
+            };
+            view
+        }
+    };
+    if unsafe { platform::shrink_drawables(view) } {
+        state().shrunk();
+        // The app may have been unhidden between the isHidden sample and the
+        // shrink. If so, undo the shrink now instead of waiting for a frame.
+        if !platform::app_is_hidden() {
+            restore_view(view);
+        }
+    }
+}
+
+/// Restore the drawables now if they are shrunk. Cheap when nothing is shrunk
+/// (one mutex lock). Call before cx.activate on show paths.
+#[cfg(target_os = "macos")]
+pub(crate) fn restore_now(window: &gpui::Window) {
+    let view = platform::ns_view(window);
+    remember_view(view);
+    if let Some(view) = view {
+        restore_view(view);
+    }
+}
+
+/// restore_now for paths without a Window: the cached view is used.
+#[cfg(target_os = "macos")]
+pub(crate) fn restore_now_cached() {
+    if let Some(view) = cached_view() {
+        restore_view(view);
+    }
+}
+
+/// Render safety net: restore if the layer is shrunk and the app is no longer
+/// hidden. Runs at the start of Render, inside window.draw and before present,
+/// so the frame being drawn already uses the restored size. Only restores.
+#[cfg(target_os = "macos")]
+pub(crate) fn restore_if_unhidden(window: &gpui::Window) {
+    let view = platform::ns_view(window);
+    remember_view(view);
+    if !state().is_shrunk() || platform::app_is_hidden() {
         return;
-    };
-    // Outside the window update on purpose: see the module docs.
-    let done = match step {
-        Step::Shrink => unsafe { platform::shrink_drawables(view) },
-        Step::Restore => unsafe { platform::restore_drawables(view) },
-        Step::None => false,
-    };
-    if done {
-        state().applied(step);
+    }
+    if let Some(view) = view {
+        restore_view(view);
+    }
+}
+
+/// Register the NSApplicationWillUnhideNotification observer once, so Cmd-Tab,
+/// a Dock click or the Dock menu restore the drawables before any window is
+/// shown. Idempotent.
+#[cfg(target_os = "macos")]
+pub(crate) fn install_unhide_observer(window: &gpui::Window) {
+    remember_view(platform::ns_view(window));
+    platform::install_unhide_observer();
+}
+
+#[cfg(target_os = "macos")]
+fn restore_view(view: std::ptr::NonNull<std::ffi::c_void>) {
+    // Decide under the lock, release it, then call AppKit.
+    let needed = state().take_restore();
+    if !needed {
+        return;
+    }
+    if layer_op(Step::Restore) == LayerOp::SetDrawableSizeToBackingSize
+        && unsafe { platform::restore_drawables(view) }
+    {
+        state().restored();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn remember_view(view: Option<std::ptr::NonNull<std::ffi::c_void>>) {
+    if let Some(view) = view {
+        VIEW.store(view.as_ptr() as usize, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cached_view() -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+    std::ptr::NonNull::new(VIEW.load(std::sync::atomic::Ordering::Acquire) as *mut std::ffi::c_void)
+}
+
+/// One warning per process.
+#[cfg(target_os = "macos")]
+fn warn_once(message: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("{message}");
     }
 }
 
@@ -141,17 +255,32 @@ fn reconcile(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) {
 mod platform {
     use std::ffi::{c_char, c_void, CStr};
     use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
-    /// `BOOL` is `bool` on arm64 and `signed char` on x86_64; both are one byte.
+    /// BOOL is bool on arm64 and signed char on x86_64; both are one byte.
     type Bool = i8;
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug, Default)]
     struct CGSize {
         width: f64,
         height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
     }
 
     #[link(name = "objc")]
@@ -159,6 +288,9 @@ mod platform {
         fn sel_registerName(name: *const c_char) -> Sel;
         fn objc_getClass(name: *const c_char) -> Id;
         fn objc_msgSend();
+        fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
+        fn objc_registerClassPair(cls: Id);
+        fn class_addMethod(cls: Id, sel: Sel, imp: *const c_void, types: *const c_char) -> Bool;
     }
 
     unsafe fn sel(name: &CStr) -> Sel {
@@ -183,6 +315,26 @@ mod platform {
         f(receiver, sel(c"respondsToSelector:"), sel(selector)) != 0
     }
 
+    /// NSRect/CGRect return: arm64 and x86_64 both use objc_msgSend for it on
+    /// macOS (x86_64 uses objc_msgSend_stret only on i386).
+    unsafe fn send_rect(receiver: Id, selector: &CStr) -> CGRect {
+        let f: unsafe extern "C" fn(Id, Sel) -> CGRect =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(receiver, sel(selector))
+    }
+
+    unsafe fn send_size_to_size(receiver: Id, selector: &CStr, size: CGSize) -> CGSize {
+        let f: unsafe extern "C" fn(Id, Sel, CGSize) -> CGSize =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(receiver, sel(selector), size)
+    }
+
+    unsafe fn set_size(receiver: Id, selector: &CStr, size: CGSize) {
+        let f: unsafe extern "C" fn(Id, Sel, CGSize) =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(receiver, sel(selector), size);
+    }
+
     /// GPUI's NSView for this window (its backing layer is GPUI's CAMetalLayer).
     pub(super) fn ns_view(window: &gpui::Window) -> Option<NonNull<c_void>> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -193,7 +345,7 @@ mod platform {
         }
     }
 
-    /// `[NSApp isHidden]`.
+    /// [NSApp isHidden].
     pub(super) fn app_is_hidden() -> bool {
         unsafe {
             let class = objc_getClass(c"NSApplication".as_ptr());
@@ -205,21 +357,33 @@ mod platform {
         }
     }
 
-    /// Shrink the layer's drawables to 1×1. Returns false when the view has no
-    /// Metal-style layer (nothing was changed).
+    /// Everything the restore needs: a Metal layer that takes setDrawableSize:,
+    /// and a view that can report its backing size.
+    unsafe fn restore_supported(view: Id, layer: Id) -> bool {
+        !layer.is_null()
+            && responds_to(layer, c"setDrawableSize:")
+            && responds_to(view, c"bounds")
+            && responds_to(view, c"convertSizeToBacking:")
+    }
+
+    /// Shrink the layer's drawables to 1x1. Returns false, changing nothing,
+    /// when the view or layer cannot be restored afterwards, so a GPUI change
+    /// can never leave the window at 1x1.
     ///
     /// # Safety
-    /// `view` must be a live NSView, used on the main thread.
+    /// view must be a live NSView, used on the main thread.
     pub(super) unsafe fn shrink_drawables(view: NonNull<c_void>) -> bool {
-        let layer = send_id(view.as_ptr(), c"layer");
-        if layer.is_null() || !responds_to(layer, c"setDrawableSize:") {
+        let view = view.as_ptr();
+        let layer = send_id(view, c"layer");
+        if !restore_supported(view, layer) {
+            super::warn_once(
+                "rusticdl: macOS drawable shrink skipped: view or layer lacks setDrawableSize:/convertSizeToBacking:",
+            );
             return false;
         }
-        let f: unsafe extern "C" fn(Id, Sel, CGSize) =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        f(
+        set_size(
             layer,
-            sel(c"setDrawableSize:"),
+            c"setDrawableSize:",
             CGSize {
                 width: 1.0,
                 height: 1.0,
@@ -228,106 +392,165 @@ mod platform {
         true
     }
 
-    /// Ask GPUI to size the drawables from the live window again.
+    /// Set the layer's drawableSize to the view's current backing size, the
+    /// same value GPUI sets itself. Returns false if the size is unusable.
     ///
     /// # Safety
-    /// `view` must be a live NSView, used on the main thread, outside any
-    /// GPUI window update.
+    /// view must be a live NSView, used on the main thread.
     pub(super) unsafe fn restore_drawables(view: NonNull<c_void>) -> bool {
         let view = view.as_ptr();
-        if !responds_to(view, c"viewDidChangeBackingProperties") {
+        let layer = send_id(view, c"layer");
+        if !restore_supported(view, layer) {
+            super::warn_once(
+                "rusticdl: macOS drawable restore failed: view or layer lacks setDrawableSize:/convertSizeToBacking:",
+            );
             return false;
         }
-        let f: unsafe extern "C" fn(Id, Sel) =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        f(view, sel(c"viewDidChangeBackingProperties"));
+        let bounds = send_rect(view, c"bounds");
+        let backing = send_size_to_size(view, c"convertSizeToBacking:", bounds.size);
+        if !(backing.width >= 1.0 && backing.height >= 1.0) {
+            return false;
+        }
+        set_size(layer, c"setDrawableSize:", backing);
         true
+    }
+
+    extern "C" fn will_unhide(_this: Id, _sel: Sel, _note: Id) {
+        super::restore_now_cached();
+    }
+
+    static OBSERVER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn install_unhide_observer() {
+        if OBSERVER_INSTALLED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        unsafe {
+            let superclass = objc_getClass(c"NSObject".as_ptr());
+            let cls = objc_allocateClassPair(superclass, c"RusticDLUnhideObserver".as_ptr(), 0);
+            if cls.is_null() {
+                return;
+            }
+            let added = class_addMethod(
+                cls,
+                sel(c"rusticdlApplicationWillUnhide:"),
+                will_unhide as *const c_void,
+                c"v@:@".as_ptr(),
+            );
+            if added == 0 {
+                return;
+            }
+            objc_registerClassPair(cls);
+            let observer = send_id(send_id(cls, c"alloc"), c"init");
+            if observer.is_null() {
+                return;
+            }
+            let center = send_id(
+                objc_getClass(c"NSNotificationCenter".as_ptr()),
+                c"defaultCenter",
+            );
+            let name = {
+                let f: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                f(
+                    objc_getClass(c"NSString".as_ptr()),
+                    sel(c"stringWithUTF8String:"),
+                    c"NSApplicationWillUnhideNotification".as_ptr(),
+                )
+            };
+            let f: unsafe extern "C" fn(Id, Sel, Id, Sel, Id, Id) =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            f(
+                center,
+                sel(c"addObserver:selector:name:object:"),
+                observer,
+                sel(c"rusticdlApplicationWillUnhide:"),
+                name,
+                std::ptr::null_mut(),
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{HiddenBuffers, Step};
+    use super::{layer_op, HiddenBuffers, LayerOp, Step};
 
     #[test]
-    fn hide_then_reconcile_shrinks_once() {
+    fn hide_then_task_shrinks_once_while_app_hidden() {
         let mut s = HiddenBuffers::new();
-        assert!(s.request(true));
+        assert!(s.request_hide());
         assert!(
-            !s.request(true),
+            !s.request_hide(),
             "a second hide must not schedule a second task"
         );
-        assert_eq!(s.begin_reconcile(), Step::Shrink);
-        s.applied(Step::Shrink);
+        assert_eq!(s.begin_shrink_task(true), Step::Shrink);
+        s.shrunk();
         assert!(s.is_shrunk());
-        assert!(!s.request(true), "already shrunk: nothing to schedule");
+        assert!(!s.request_hide(), "already shrunk: nothing to schedule");
     }
 
     #[test]
-    fn show_after_shrink_restores() {
+    fn shrink_task_never_shrinks_an_app_that_is_not_hidden() {
         let mut s = HiddenBuffers::new();
-        s.request(true);
-        s.begin_reconcile();
-        s.applied(Step::Shrink);
-        assert!(s.request(false));
-        assert_eq!(s.begin_reconcile(), Step::Restore);
-        s.applied(Step::Restore);
+        s.request_hide();
+        assert_eq!(s.begin_shrink_task(false), Step::None);
         assert!(!s.is_shrunk());
-        assert_eq!(s.next_step(), Step::None);
+        assert!(s.request_hide(), "a later hide can try again");
     }
 
     #[test]
-    fn show_before_pending_shrink_runs_is_a_no_op() {
+    fn show_before_pending_shrink_runs_cancels_it() {
         let mut s = HiddenBuffers::new();
-        assert!(s.request(true));
-        assert!(
-            !s.request(false),
-            "the pending task reads the newest intent"
-        );
-        assert_eq!(s.begin_reconcile(), Step::None);
+        assert!(s.request_hide());
+        assert!(!s.take_restore(), "nothing shrunk yet");
+        assert_eq!(s.begin_shrink_task(true), Step::None);
         assert!(!s.is_shrunk());
     }
 
     #[test]
-    fn show_without_hide_never_schedules() {
+    fn restore_is_idempotent() {
         let mut s = HiddenBuffers::new();
-        assert!(!s.request(false));
-        assert_eq!(s.next_step(), Step::None);
+        s.request_hide();
+        s.begin_shrink_task(true);
+        s.shrunk();
+        assert!(s.take_restore());
+        s.restored();
+        assert!(!s.take_restore(), "second restore is a no-op");
+        assert!(!s.is_shrunk());
     }
 
     #[test]
     fn failed_shrink_is_retried_on_next_hide() {
         let mut s = HiddenBuffers::new();
-        s.request(true);
-        assert_eq!(s.begin_reconcile(), Step::Shrink);
-        // Layer missing: applied() not called.
+        s.request_hide();
+        assert_eq!(s.begin_shrink_task(true), Step::Shrink);
+        // Layer not shrinkable: shrunk() not called.
         assert!(!s.is_shrunk());
-        assert!(s.request(true));
+        assert!(s.request_hide());
     }
 
     #[test]
-    fn hide_show_hide_while_pending_ends_shrunk() {
-        let mut s = HiddenBuffers::new();
-        assert!(s.request(true));
-        assert!(!s.request(false));
-        assert!(!s.request(true));
-        assert_eq!(s.begin_reconcile(), Step::Shrink);
+    fn layer_ops_match_steps() {
+        assert_eq!(layer_op(Step::None), LayerOp::None);
+        assert_eq!(layer_op(Step::Shrink), LayerOp::SetDrawableSizeOneByOne);
+        assert_eq!(
+            layer_op(Step::Restore),
+            LayerOp::SetDrawableSizeToBackingSize
+        );
     }
 
     #[test]
     fn ten_hide_show_cycles_end_restored() {
         let mut s = HiddenBuffers::new();
         for _ in 0..10 {
-            if s.request(true) {
-                let step = s.begin_reconcile();
-                assert_eq!(step, Step::Shrink);
-                s.applied(step);
+            if s.request_hide() {
+                assert_eq!(s.begin_shrink_task(true), Step::Shrink);
+                s.shrunk();
             }
-            if s.request(false) {
-                let step = s.begin_reconcile();
-                assert_eq!(step, Step::Restore);
-                s.applied(step);
-            }
+            assert!(s.take_restore());
+            s.restored();
+            assert!(!s.take_restore());
         }
         assert!(!s.is_shrunk());
     }
@@ -337,29 +560,320 @@ mod tests {
         source.replace("\r\n", "\n")
     }
 
-    /// Exact call sites: hide paths free, show paths restore. A loose match on
-    /// "mac_hidden_buffers" alone would also pass if a hide path restored.
+    /// Source without comments, so a commented-out call never counts as wired.
+    /// Handles // line comments and nested /* */ block comments, and leaves the
+    /// contents of string and char literals alone.
+    fn strip_comments(source: &str) -> String {
+        let b: Vec<char> = lf(source).chars().collect();
+        let mut out = String::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            let next = b.get(i + 1).copied();
+            if c == '/' && next == Some('/') {
+                while i < b.len() && b[i] != '\n' {
+                    i += 1;
+                }
+            } else if c == '/' && next == Some('*') {
+                let mut depth = 1;
+                i += 2;
+                while i < b.len() && depth > 0 {
+                    if b[i] == '/' && b.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if b[i] == '*' && b.get(i + 1) == Some(&'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(' ');
+            } else if c == '"' {
+                let start = i;
+                i += 1;
+                while i < b.len() {
+                    if b[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.extend(&b[start..i.min(b.len())]);
+            } else if c == '\'' && (next == Some('\\') || b.get(i + 2) == Some(&'\'')) {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != '\'' {
+                    i += if b[i] == '\\' { 2 } else { 1 };
+                }
+                i += 1;
+                out.extend(&b[start..i.min(b.len())]);
+            } else {
+                out.push(c);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Body range (between the braces) of the unique item starting at header,
+    /// or the whole source when header is None.
+    fn body_of(code: &str, header: Option<&str>) -> (usize, usize) {
+        let Some(header) = header else {
+            return (0, code.len());
+        };
+        let at = code
+            .find(header)
+            .unwrap_or_else(|| panic!("enclosing item not found: {header}"));
+        assert!(
+            code[at + header.len()..].find(header).is_none(),
+            "enclosing item is not unique: {header}"
+        );
+        let open = at + code[at..].find('{').expect("item body");
+        let mut depth = 0usize;
+        for (k, ch) in code[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (open, open + k);
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unterminated item: {header}");
+    }
+
+    const MACOS: &str = "#[cfg(target_os = \"macos\")]";
+
+    /// Exactly one uncommented occurrence of call inside the enclosing item,
+    /// directly preceded by the macOS cfg attribute.
+    fn check_site(
+        file: &str,
+        source: &str,
+        enclosing: Option<&str>,
+        call: &str,
+    ) -> Result<usize, String> {
+        let mut code = strip_comments(source);
+        if let Some(t) = code.find("#[cfg(test)]") {
+            code.truncate(t);
+        }
+        let (start, end) = body_of(&code, enclosing);
+        let body = &code[start..end];
+        let hits = body.matches(call).count();
+        if hits != 1 {
+            return Err(format!(
+                "{file}: expected exactly 1 uncommented {call:?} inside {enclosing:?}, found {hits}"
+            ));
+        }
+        let at = body.find(call).unwrap();
+        // The call is gated if the attribute sits right above it, or right
+        // above the "{" of any block that encloses it inside the item.
+        let direct = body[..at].trim_end().ends_with(MACOS);
+        let mut enclosed = false;
+        let bytes = body.as_bytes();
+        let mut depth = 0usize;
+        let mut k = at;
+        while k > 0 {
+            k -= 1;
+            match bytes[k] {
+                b'}' => depth += 1,
+                b'{' => {
+                    if depth == 0 {
+                        if body[..k].trim_end().ends_with(MACOS) {
+                            enclosed = true;
+                            break;
+                        }
+                    } else {
+                        depth -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !(direct || enclosed) {
+            return Err(format!(
+                "{file}: {call:?} in {enclosing:?} is not gated by {MACOS}"
+            ));
+        }
+        Ok(start + at)
+    }
+
+    /// Every hide/show call site: uncommented, inside its own function, and
+    /// gated by #[cfg(target_os = "macos")]. Show sites restore synchronously.
     #[test]
     fn call_sites_are_wired() {
-        let tray = lf(include_str!("tray.rs"));
-        assert!(tray.contains(
-            "cx.hide();
-        crate::mac_hidden_buffers::request(true, window.window_handle(), cx);"
-        ));
-        assert!(tray.contains(
-            "window.activate_window();
-        crate::mac_hidden_buffers::request(false, window.window_handle(), cx);"
-        ));
-        let lifecycle = lf(include_str!("app/tray_lifecycle.rs"));
-        assert!(lifecycle.contains("crate::mac_hidden_buffers::request(false, handle, cx);"));
-        let activation = lf(include_str!("app/settings_actions.rs"));
-        assert!(activation
-            .contains("crate::mac_hidden_buffers::request(false, window.window_handle(), cx);"));
-        let render = lf(include_str!("app/mod.rs"));
-        assert!(render.contains(
-            "crate::mac_hidden_buffers::restore_if_unhidden(window.window_handle(), cx);"
-        ));
-        let main = lf(include_str!("main.rs"));
-        assert!(main.contains("crate::mac_hidden_buffers::request(true, handle, cx);"));
+        let sites: &[(&str, &str, Option<&str>, &str)] = &[
+            (
+                "src/tray.rs",
+                include_str!("tray.rs"),
+                Some("pub fn hide_main_window("),
+                "crate::mac_hidden_buffers::request_hide(window, cx);",
+            ),
+            (
+                "src/tray.rs",
+                include_str!("tray.rs"),
+                Some("pub fn show_main_window("),
+                "crate::mac_hidden_buffers::restore_now(window);",
+            ),
+            (
+                "src/app/tray_lifecycle.rs",
+                include_str!("app/tray_lifecycle.rs"),
+                Some("fn restore_main_window_now("),
+                "crate::mac_hidden_buffers::restore_now_cached();",
+            ),
+            (
+                "src/app/settings_actions.rs",
+                include_str!("app/settings_actions.rs"),
+                Some("fn on_window_activated("),
+                "crate::mac_hidden_buffers::restore_now(window);",
+            ),
+            (
+                "src/main.rs",
+                include_str!("main.rs"),
+                Some("fn configure_macos_menus("),
+                "crate::mac_hidden_buffers::request_hide_handle(handle, cx);",
+            ),
+            (
+                "src/main.rs",
+                include_str!("main.rs"),
+                Some("application.on_reopen("),
+                "crate::mac_hidden_buffers::restore_now_cached();",
+            ),
+        ];
+        let failures: Vec<String> = sites
+            .iter()
+            .filter_map(|(f, s, e, c)| check_site(f, s, *e, c).err())
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
+
+        // on_reopen restores before cx.activate(true).
+        let main = strip_comments(include_str!("main.rs"));
+        let (s, e) = body_of(&main, Some("application.on_reopen("));
+        let reopen = &main[s..e];
+        let restore = reopen
+            .find("crate::mac_hidden_buffers::restore_now_cached();")
+            .unwrap();
+        let activate = reopen
+            .find("cx.activate(true);")
+            .expect("on_reopen activates");
+        assert!(
+            restore < activate,
+            "main.rs on_reopen: restore must precede cx.activate(true)"
+        );
+
+        // restore_main_window_now restores before cx.activate(true).
+        let life = strip_comments(include_str!("app/tray_lifecycle.rs"));
+        let (s, e) = body_of(&life, Some("fn restore_main_window_now("));
+        let restore_fn = &life[s..e];
+        let restore = restore_fn
+            .find("crate::mac_hidden_buffers::restore_now_cached();")
+            .unwrap();
+        let activate = restore_fn
+            .find("cx.activate(true);")
+            .expect("restore_main_window_now activates");
+        assert!(
+            restore < activate,
+            "tray_lifecycle.rs restore_main_window_now: restore must precede cx.activate(true)"
+        );
+
+        // show_main_window restores before cx.activate(true).
+        let tray = strip_comments(include_str!("tray.rs"));
+        let (s, e) = body_of(&tray, Some("pub fn show_main_window("));
+        let show = &tray[s..e];
+        let restore = show
+            .find("crate::mac_hidden_buffers::restore_now(window);")
+            .unwrap();
+        let activate = show
+            .find("cx.activate(true);")
+            .expect("show_main_window activates");
+        assert!(
+            restore < activate,
+            "tray.rs show_main_window: restore must precede cx.activate(true)"
+        );
+
+        // Render: safety net uncommented, gated, before the hidden-to-tray early
+        // return; observer installed, gated.
+        let mut render_src = strip_comments(include_str!("app/mod.rs"));
+        if let Some(t) = render_src.find("#[cfg(test)]") {
+            render_src.truncate(t);
+        }
+        let (s, e) = body_of(&render_src, Some("fn render("));
+        let render = &render_src[s..e];
+        let net = "crate::mac_hidden_buffers::restore_if_unhidden(window);";
+        assert_eq!(
+            render.matches(net).count(),
+            1,
+            "app/mod.rs render: expected exactly 1 uncommented restore_if_unhidden call"
+        );
+        let net_at = render.find(net).unwrap();
+        let early = render
+            .find("if self.window_hidden_to_tray {")
+            .expect("render: window_hidden_to_tray early return");
+        assert!(
+            net_at < early,
+            "app/mod.rs render: restore_if_unhidden must run before the window_hidden_to_tray early return"
+        );
+        assert!(
+            render[..net_at].trim_end().ends_with(MACOS),
+            "app/mod.rs render: restore_if_unhidden must be gated by {MACOS}"
+        );
+        let (s, e) = body_of(&render_src, Some("pub fn new("));
+        let new_body = &render_src[s..e];
+        let obs = "crate::mac_hidden_buffers::install_unhide_observer(window);";
+        assert_eq!(
+            new_body.matches(obs).count(),
+            1,
+            "app/mod.rs DownloadApp::new: expected exactly 1 uncommented install_unhide_observer call"
+        );
+        let obs_at = new_body.find(obs).unwrap();
+        assert!(
+            new_body[..obs_at].trim_end().ends_with(MACOS),
+            "app/mod.rs DownloadApp::new: install_unhide_observer must be gated by {MACOS}"
+        );
+
+        // The module itself is compiled on macOS (and in tests).
+        let main_top = strip_comments(include_str!("main.rs"));
+        let decl = main_top
+            .find("mod mac_hidden_buffers;")
+            .expect("module declared");
+        assert!(
+            main_top[..decl]
+                .trim_end()
+                .ends_with("#[cfg(any(target_os = \"macos\", test))]"),
+            "main.rs: mod mac_hidden_buffers must be cfg(any(target_os = \"macos\", test))"
+        );
+
+        // The safety net only restores.
+        let mut module = strip_comments(include_str!("mac_hidden_buffers.rs"));
+        if let Some(t) = module.find("#[cfg(test)]") {
+            module.truncate(t);
+        }
+        let (s, e) = body_of(&module, Some("pub(crate) fn restore_if_unhidden("));
+        let body = &module[s..e];
+        assert!(
+            body.contains("restore_view(view);"),
+            "restore_if_unhidden must restore"
+        );
+        assert!(
+            !body.contains("request_hide") && !body.contains("shrink"),
+            "restore_if_unhidden must never shrink"
+        );
+    }
+
+    #[test]
+    fn strip_comments_drops_comments_but_keeps_strings() {
+        let src = "a(); // b();\n/* c(); /* d(); */ e(); */\nlet u = \"http://x\"; f();";
+        let out = strip_comments(src);
+        assert!(!out.contains("b();"), "{out}");
+        assert!(!out.contains("c();") && !out.contains("e();"), "{out}");
+        assert!(out.contains("let u = \"http://x\";"), "{out}");
+        assert!(out.contains("a();") && out.contains("f();"), "{out}");
     }
 }

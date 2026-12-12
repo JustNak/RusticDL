@@ -300,7 +300,7 @@ pub fn hide_main_window(window: &gpui::Window, cx: &gpui::App) -> bool {
     #[cfg(target_os = "macos")]
     {
         cx.hide();
-        crate::mac_hidden_buffers::request(true, window.window_handle(), cx);
+        crate::mac_hidden_buffers::request_hide(window, cx);
         trim_process_memory_for_background();
         true
     }
@@ -385,9 +385,9 @@ pub fn show_main_window(window: &mut gpui::Window, cx: &gpui::App) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
+        crate::mac_hidden_buffers::restore_now(window);
         cx.activate(true);
         window.activate_window();
-        crate::mac_hidden_buffers::request(false, window.window_handle(), cx);
         return true;
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

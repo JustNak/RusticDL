@@ -448,7 +448,7 @@ impl DownloadApp {
             self.window_hidden_to_tray = false;
         }
         #[cfg(target_os = "macos")]
-        crate::mac_hidden_buffers::request(false, window.window_handle(), cx);
+        crate::mac_hidden_buffers::restore_now(window);
         if !self.settings.clipboard_watch_enabled {
             return;
         }
