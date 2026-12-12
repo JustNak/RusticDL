@@ -524,6 +524,8 @@ impl DownloadApp {
 
         let extension_committed = settings.extension.clone();
         let draft_multi_connection_enabled = settings.multi_connection_enabled;
+        #[cfg(target_os = "macos")]
+        crate::mac_hidden_buffers::install_unhide_observer(window);
         let mut app = Self {
             latest_jobs: Arc::clone(&jobs),
             jobs,
@@ -775,6 +777,11 @@ impl Render for DownloadApp {
                 crate::resume_window::sync_tray_hidden(false);
             }
         }
+        // Before the hidden-to-tray early return: close-to-Dock leaves the
+        // flag set until activation, and an unhide that never makes the main
+        // window key must still get its drawables back. Only restores.
+        #[cfg(target_os = "macos")]
+        crate::mac_hidden_buffers::restore_if_unhidden(window);
         if self.window_hidden_to_tray {
             // Skip laying out/shaping/painting the full UI tree while the
             // window is hidden to the system tray.

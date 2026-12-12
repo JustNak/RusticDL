@@ -12,6 +12,8 @@ mod hyprland;
 mod ipc;
 #[cfg(target_os = "linux")]
 mod linux_restore;
+#[cfg(any(target_os = "macos", test))]
+mod mac_hidden_buffers;
 mod native_host_register;
 mod notifications;
 mod persistence;
@@ -138,6 +140,9 @@ fn main() {
     let application = Application::new().with_assets(Assets::new());
     application.on_reopen(move |cx| {
         reopen_ipc.request_show_window();
+        // Before activation: GPUI draws synchronously once the window is key.
+        #[cfg(target_os = "macos")]
+        crate::mac_hidden_buffers::restore_now_cached();
         cx.activate(true);
     });
     application.run(move |cx: &mut App| {
@@ -296,6 +301,18 @@ fn configure_macos_menus(cx: &mut App, main_slot: MainAppSlot) {
             }
         });
     }
+    #[cfg(target_os = "macos")]
+    {
+        let slot = Rc::clone(&main_slot);
+        cx.on_action(move |_: &HideApp, cx| {
+            cx.hide();
+            let main = slot.borrow().as_ref().map(|(_, handle)| *handle);
+            if let Some(handle) = main {
+                crate::mac_hidden_buffers::request_hide_handle(handle, cx);
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &MinimizeWindow, cx| {

@@ -300,6 +300,10 @@ impl DownloadApp {
     /// often stops painting. Windows uses the cached HWND; Linux asks Hyprland
     /// to pull the window back and activates it through the stored GPUI handle.
     pub(crate) fn restore_main_window_now(&mut self, cx: &mut Context<Self>) {
+        // Synchronous, before activation: GPUI draws a frame inside
+        // windowDidBecomeKey: before any activation callback runs.
+        #[cfg(target_os = "macos")]
+        crate::mac_hidden_buffers::restore_now_cached();
         // show_hwnd samples iconic/zoomed and publishes tray intent before
         // ShowWindow. Doing that here first would mark a zoomed window normal
         // for a nested display change.
