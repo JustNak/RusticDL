@@ -1007,7 +1007,7 @@ mod tests {
         hsla_to_hex(c).to_uppercase()
     }
 
-    fn named() -> [ThemePreset; 6] {
+    fn named() -> [ThemePreset; 8] {
         [
             ThemePreset::GraphiteAmber,
             ThemePreset::Harbor,
@@ -1015,6 +1015,8 @@ mod tests {
             ThemePreset::Linen,
             ThemePreset::Moss,
             ThemePreset::Copper,
+            ThemePreset::Cerise,
+            ThemePreset::Indigo,
         ]
     }
 
@@ -1074,7 +1076,7 @@ mod tests {
     /// (Linen light) to 1.43 (Copper dark); Default light is 1.15. The bar
     /// also requires the selected icon and text to reach 3:1 / 4.5:1.
     #[test]
-    fn selected_segment_is_visible_in_all_14_variants() {
+    fn selected_segment_is_visible_in_all_18_variants() {
         let h = |c: Hsla| u32::from_str_radix(hex(c).trim_start_matches('#'), 16).unwrap();
         let mut rows: Vec<(String, SegmentedColors)> = Vec::new();
         for dark in [true, false] {
@@ -1098,7 +1100,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(rows.len(), 14);
+        assert_eq!(rows.len(), 18);
         for (name, c) in rows {
             let ratio = crate::appearance::contrast_ratio(h(c.selected), h(c.container));
             assert!(

@@ -62,6 +62,8 @@ pub fn preset_tokens(preset: ThemePreset, is_dark: bool) -> Option<&'static Pres
         ThemePreset::Linen => (&LINEN_DARK, &LINEN_LIGHT),
         ThemePreset::Moss => (&MOSS_DARK, &MOSS_LIGHT),
         ThemePreset::Copper => (&COPPER_DARK, &COPPER_LIGHT),
+        ThemePreset::Cerise => (&CERISE_DARK, &CERISE_LIGHT),
+        ThemePreset::Indigo => (&INDIGO_DARK, &INDIGO_LIGHT),
         ThemePreset::Custom => return None,
     };
     Some(if is_dark { dark } else { light })
@@ -392,10 +394,97 @@ const COPPER_LIGHT: PresetTokens = PresetTokens {
     hover: 0xF0EFEE,
 };
 
+// Bold themes (design/bold-themes/THEMES.md): Cerise from round 1, Indigo from round 2.
+const CERISE_DARK: PresetTokens = PresetTokens {
+    bold: true,
+    bg: 0x2C0D1B,
+    side: 0x4E092E,
+    surface: 0x3A0D23,
+    border: 0x6C2E4A,
+    text: 0xFBF0F4,
+    muted: 0xC5BEC0,
+    accent: 0xFF77B4,
+    accent_text: 0xFF77B4,
+    progress: 0xFF77B4,
+    ink: 0x1E0410,
+    ok: 0x6FC79A,
+    warn: 0xE0B04C,
+    err: 0xF28B82,
+    rowsel: 0x66153F,
+    navsel: 0x7F1D4F,
+    btnbg: 0xFF77B4,
+    btnfg: 0x1E0410,
+    hover: 0x4D2235,
+};
+const CERISE_LIGHT: PresetTokens = PresetTokens {
+    bold: true,
+    bg: 0xFFF2F6,
+    side: 0xFFC7DC,
+    surface: 0xFFFAFC,
+    border: 0xEFACC6,
+    text: 0x250C17,
+    muted: 0x46393E,
+    accent: 0xB1086B,
+    accent_text: 0xB1086B,
+    progress: 0xB1086B,
+    ink: 0xFFF8FA,
+    ok: 0x1B7F46,
+    warn: 0x94600B,
+    err: 0xB42335,
+    rowsel: 0xFFD4E4,
+    navsel: 0xFEABCC,
+    btnbg: 0xB1086B,
+    btnfg: 0xFFF8FA,
+    hover: 0xFFE5EE,
+};
+const INDIGO_DARK: PresetTokens = PresetTokens {
+    bold: true,
+    bg: 0x1B0548,
+    side: 0x250460,
+    surface: 0x24075B,
+    border: 0x4B1AAD,
+    text: 0xF3F2FB,
+    muted: 0xA9A9AE,
+    accent: 0x9B8BFC,
+    accent_text: 0x9B8BFC,
+    progress: 0x9B8BFC,
+    ink: 0x0E0922,
+    ok: 0x6FC79A,
+    warn: 0xE0B04C,
+    err: 0xF28B82,
+    rowsel: 0x310778,
+    navsel: 0x3D0794,
+    btnbg: 0x9B8BFC,
+    btnfg: 0x0E0922,
+    hover: 0x290A64,
+};
+const INDIGO_LIGHT: PresetTokens = PresetTokens {
+    bold: true,
+    bg: 0xEBEAFE,
+    side: 0xA497FC,
+    surface: 0xF6F6FD,
+    border: 0x9280F5,
+    text: 0x151229,
+    muted: 0x232136,
+    accent: 0x41079D,
+    accent_text: 0x41079D,
+    progress: 0x41079D,
+    ink: 0xFAF9FF,
+    ok: 0x166A39,
+    warn: 0x94600B,
+    err: 0xB42335,
+    rowsel: 0xCBC7FD,
+    navsel: 0xA497FC,
+    btnbg: 0x41079D,
+    btnfg: 0xFAF9FF,
+    hover: 0xDDDCFC,
+};
+
 #[cfg(test)]
 mod tests {
-    use super::file_type_color;
+    use super::{file_type_color, preset_tokens, PresetTokens};
     use crate::download::FileTypeKind;
+    use crate::settings::ThemePreset;
 
     /// `(kind, dark, light)` exactly as in design/file-type-colours/COLOURS.md "Tokens".
     const TABLE: [(FileTypeKind, u32, u32); 6] = [
@@ -487,6 +576,121 @@ mod tests {
                 assert!(!seen.contains(&c), "{kind:?} dark={dark} repeats {c:06X}");
                 seen.push(c);
             }
+        }
+    }
+
+    /// Cerise (THEMES.md "Cerise" table) and Indigo (THEMES.md "Indigo (the only pass), tokens"),
+    /// all 19 `PresetTokens` fields per variant, copied from the mockup.
+    #[test]
+    fn bold_theme_tokens_match_themes_md() {
+        let want = [
+            (
+                ThemePreset::Cerise,
+                true,
+                PresetTokens {
+                    bold: true,
+                    bg: 0x2C0D1B,
+                    side: 0x4E092E,
+                    surface: 0x3A0D23,
+                    border: 0x6C2E4A,
+                    text: 0xFBF0F4,
+                    muted: 0xC5BEC0,
+                    accent: 0xFF77B4,
+                    accent_text: 0xFF77B4,
+                    progress: 0xFF77B4,
+                    ink: 0x1E0410,
+                    ok: 0x6FC79A,
+                    warn: 0xE0B04C,
+                    err: 0xF28B82,
+                    rowsel: 0x66153F,
+                    navsel: 0x7F1D4F,
+                    btnbg: 0xFF77B4,
+                    btnfg: 0x1E0410,
+                    hover: 0x4D2235,
+                },
+            ),
+            (
+                ThemePreset::Cerise,
+                false,
+                PresetTokens {
+                    bold: true,
+                    bg: 0xFFF2F6,
+                    side: 0xFFC7DC,
+                    surface: 0xFFFAFC,
+                    border: 0xEFACC6,
+                    text: 0x250C17,
+                    muted: 0x46393E,
+                    accent: 0xB1086B,
+                    accent_text: 0xB1086B,
+                    progress: 0xB1086B,
+                    ink: 0xFFF8FA,
+                    ok: 0x1B7F46,
+                    warn: 0x94600B,
+                    err: 0xB42335,
+                    rowsel: 0xFFD4E4,
+                    navsel: 0xFEABCC,
+                    btnbg: 0xB1086B,
+                    btnfg: 0xFFF8FA,
+                    hover: 0xFFE5EE,
+                },
+            ),
+            (
+                ThemePreset::Indigo,
+                true,
+                PresetTokens {
+                    bold: true,
+                    bg: 0x1B0548,
+                    side: 0x250460,
+                    surface: 0x24075B,
+                    border: 0x4B1AAD,
+                    text: 0xF3F2FB,
+                    muted: 0xA9A9AE,
+                    accent: 0x9B8BFC,
+                    accent_text: 0x9B8BFC,
+                    progress: 0x9B8BFC,
+                    ink: 0x0E0922,
+                    ok: 0x6FC79A,
+                    warn: 0xE0B04C,
+                    err: 0xF28B82,
+                    rowsel: 0x310778,
+                    navsel: 0x3D0794,
+                    btnbg: 0x9B8BFC,
+                    btnfg: 0x0E0922,
+                    hover: 0x290A64,
+                },
+            ),
+            (
+                ThemePreset::Indigo,
+                false,
+                PresetTokens {
+                    bold: true,
+                    bg: 0xEBEAFE,
+                    side: 0xA497FC,
+                    surface: 0xF6F6FD,
+                    border: 0x9280F5,
+                    text: 0x151229,
+                    muted: 0x232136,
+                    accent: 0x41079D,
+                    accent_text: 0x41079D,
+                    progress: 0x41079D,
+                    ink: 0xFAF9FF,
+                    ok: 0x166A39,
+                    warn: 0x94600B,
+                    err: 0xB42335,
+                    rowsel: 0xCBC7FD,
+                    navsel: 0xA497FC,
+                    btnbg: 0x41079D,
+                    btnfg: 0xFAF9FF,
+                    hover: 0xDDDCFC,
+                },
+            ),
+        ];
+        for (preset, dark, tokens) in want {
+            assert_eq!(
+                preset_tokens(preset, dark),
+                Some(&tokens),
+                "{preset:?} dark={dark}"
+            );
         }
     }
 }

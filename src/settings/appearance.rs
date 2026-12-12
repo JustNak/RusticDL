@@ -41,12 +41,14 @@ pub enum ThemePreset {
     Linen,
     Moss,
     Copper,
+    Cerise,
+    Indigo,
     Custom,
 }
 
 impl ThemePreset {
-    /// Picker order: the 7 presets, then the Customize card.
-    pub const ALL: [ThemePreset; 8] = [
+    /// Picker order: the 9 presets, then the Customize card.
+    pub const ALL: [ThemePreset; 10] = [
         ThemePreset::Default,
         ThemePreset::GraphiteAmber,
         ThemePreset::Harbor,
@@ -54,6 +56,8 @@ impl ThemePreset {
         ThemePreset::Linen,
         ThemePreset::Moss,
         ThemePreset::Copper,
+        ThemePreset::Cerise,
+        ThemePreset::Indigo,
         ThemePreset::Custom,
     ];
 
@@ -66,6 +70,8 @@ impl ThemePreset {
             Self::Linen => "Linen",
             Self::Moss => "Moss",
             Self::Copper => "Copper",
+            Self::Cerise => "Cerise",
+            Self::Indigo => "Indigo",
             Self::Custom => "Customize",
         }
     }
@@ -79,6 +85,8 @@ impl ThemePreset {
             "linen" => Self::Linen,
             "moss" => Self::Moss,
             "copper" => Self::Copper,
+            "cerise" => Self::Cerise,
+            "indigo" => Self::Indigo,
             "custom" => Self::Custom,
             _ => Self::Default,
         }

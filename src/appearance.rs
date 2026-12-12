@@ -817,7 +817,7 @@ mod tests {
 
     // Copied from PRESETS.md "Tokens" table: preset, dark, then
     // bg, side, surface, border, text, muted, accent, progress, rowsel, navsel, btnbg, btnfg.
-    const PRESETS_MD: [(ThemePreset, bool, [&str; 12]); 14] = [
+    const PRESETS_MD: [(ThemePreset, bool, [&str; 12]); 18] = [
         (
             ThemePreset::Default,
             true,
@@ -930,6 +930,38 @@ mod tests {
                 "#A8501C", "#F4DFD1", "#F0D6C5", "#A8501C", "#FFFFFF",
             ],
         ),
+        (
+            ThemePreset::Cerise,
+            true,
+            [
+                "#2C0D1B", "#4E092E", "#3A0D23", "#6C2E4A", "#FBF0F4", "#C5BEC0", "#FF77B4",
+                "#FF77B4", "#66153F", "#7F1D4F", "#FF77B4", "#1E0410",
+            ],
+        ),
+        (
+            ThemePreset::Cerise,
+            false,
+            [
+                "#FFF2F6", "#FFC7DC", "#FFFAFC", "#EFACC6", "#250C17", "#46393E", "#B1086B",
+                "#B1086B", "#FFD4E4", "#FEABCC", "#B1086B", "#FFF8FA",
+            ],
+        ),
+        (
+            ThemePreset::Indigo,
+            true,
+            [
+                "#1B0548", "#250460", "#24075B", "#4B1AAD", "#F3F2FB", "#A9A9AE", "#9B8BFC",
+                "#9B8BFC", "#310778", "#3D0794", "#9B8BFC", "#0E0922",
+            ],
+        ),
+        (
+            ThemePreset::Indigo,
+            false,
+            [
+                "#EBEAFE", "#A497FC", "#F6F6FD", "#9280F5", "#151229", "#232136", "#41079D",
+                "#41079D", "#CBC7FD", "#A497FC", "#41079D", "#FAF9FF",
+            ],
+        ),
     ];
 
     fn hex(c: u32) -> String {
@@ -1026,7 +1058,7 @@ mod tests {
 
     /// (preset, dark, [accent_text, ink, ok, warn, err, hover], bold) from themes-v2/_gen/presets.py.
     type ExtraRow = (ThemePreset, bool, [&'static str; 6], bool);
-    const EXTRA_TOKENS: [ExtraRow; 14] = [
+    const EXTRA_TOKENS: [ExtraRow; 18] = [
         (
             ThemePreset::Default,
             true,
@@ -1139,6 +1171,38 @@ mod tests {
             ],
             true,
         ),
+        (
+            ThemePreset::Cerise,
+            true,
+            [
+                "#FF77B4", "#1E0410", "#6FC79A", "#E0B04C", "#F28B82", "#4D2235",
+            ],
+            true,
+        ),
+        (
+            ThemePreset::Cerise,
+            false,
+            [
+                "#B1086B", "#FFF8FA", "#1B7F46", "#94600B", "#B42335", "#FFE5EE",
+            ],
+            true,
+        ),
+        (
+            ThemePreset::Indigo,
+            true,
+            [
+                "#9B8BFC", "#0E0922", "#6FC79A", "#E0B04C", "#F28B82", "#290A64",
+            ],
+            true,
+        ),
+        (
+            ThemePreset::Indigo,
+            false,
+            [
+                "#41079D", "#FAF9FF", "#166A39", "#94600B", "#B42335", "#DDDCFC",
+            ],
+            true,
+        ),
     ];
 
     fn hex_u32(c: Hsla) -> u32 {
@@ -1160,7 +1224,7 @@ mod tests {
         (theme, PresetChrome::from_tokens(tokens), tokens)
     }
 
-    /// Every text/background pair the app paints from the theme, for all 12
+    /// Every text/background pair the app paints from the theme, for all 16
     /// named variants, at the WCAG AA minimum (4.5:1 text, 3:1 icons/bars).
     #[test]
     fn every_painted_pair_meets_contrast() {
@@ -1749,13 +1813,15 @@ mod tests {
 
     // Extension popup accent sync (POPUP-SPEC.md §3): exact `accentColorLight` and `accentColorDark` per
     // preset and variant, from the `accent_text` column of PRESETS.md.
-    const EXTENSION_ACCENTS: [(ThemePreset, &str, &str); 6] = [
+    const EXTENSION_ACCENTS: [(ThemePreset, &str, &str); 8] = [
         (ThemePreset::GraphiteAmber, "#e5a63b", "#8a5a00"),
         (ThemePreset::Harbor, "#3fc1ba", "#0a6c68"),
         (ThemePreset::Paper, "#8fa8ff", "#2f54d6"),
         (ThemePreset::Linen, "#d3a1d6", "#7b3f7e"),
         (ThemePreset::Moss, "#6ac059", "#296e1c"),
         (ThemePreset::Copper, "#e08a4f", "#a8501c"),
+        (ThemePreset::Cerise, "#ff77b4", "#b1086b"),
+        (ThemePreset::Indigo, "#9b8bfc", "#41079d"),
     ];
 
     #[test]

@@ -36,7 +36,7 @@ export function presetAccents() {
   };
   return [
     { preset: 'default', dark: undefined, light: undefined },
-    ...['GRAPHITE_AMBER', 'HARBOR', 'PAPER', 'LINEN', 'MOSS', 'COPPER'].map((n) => ({
+    ...['GRAPHITE_AMBER', 'HARBOR', 'PAPER', 'LINEN', 'MOSS', 'COPPER', 'CERISE', 'INDIGO'].map((n) => ({
       preset: n.toLowerCase().replace('_', '-'),
       dark: hex(`${n}_DARK`),
       light: hex(`${n}_LIGHT`),

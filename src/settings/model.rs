@@ -584,6 +584,8 @@ mod tests {
             (ThemePreset::Linen, "linen"),
             (ThemePreset::Moss, "moss"),
             (ThemePreset::Copper, "copper"),
+            (ThemePreset::Cerise, "cerise"),
+            (ThemePreset::Indigo, "indigo"),
             (ThemePreset::Custom, "custom"),
         ];
         assert_eq!(names.map(|(p, _)| p), ThemePreset::ALL);
