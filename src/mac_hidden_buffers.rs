@@ -332,11 +332,16 @@ mod tests {
         assert!(!s.is_shrunk());
     }
 
+    /// Windows checkouts use CRLF; the tokens below are LF.
+    fn lf(source: &str) -> String {
+        source.replace("\r\n", "\n")
+    }
+
     /// Exact call sites: hide paths free, show paths restore. A loose match on
     /// "mac_hidden_buffers" alone would also pass if a hide path restored.
     #[test]
     fn call_sites_are_wired() {
-        let tray = include_str!("tray.rs");
+        let tray = lf(include_str!("tray.rs"));
         assert!(tray.contains(
             "cx.hide();
         crate::mac_hidden_buffers::request(true, window.window_handle(), cx);"
@@ -345,16 +350,16 @@ mod tests {
             "window.activate_window();
         crate::mac_hidden_buffers::request(false, window.window_handle(), cx);"
         ));
-        let lifecycle = include_str!("app/tray_lifecycle.rs");
+        let lifecycle = lf(include_str!("app/tray_lifecycle.rs"));
         assert!(lifecycle.contains("crate::mac_hidden_buffers::request(false, handle, cx);"));
-        let activation = include_str!("app/settings_actions.rs");
+        let activation = lf(include_str!("app/settings_actions.rs"));
         assert!(activation
             .contains("crate::mac_hidden_buffers::request(false, window.window_handle(), cx);"));
-        let render = include_str!("app/mod.rs");
+        let render = lf(include_str!("app/mod.rs"));
         assert!(render.contains(
             "crate::mac_hidden_buffers::restore_if_unhidden(window.window_handle(), cx);"
         ));
-        let main = include_str!("main.rs");
+        let main = lf(include_str!("main.rs"));
         assert!(main.contains("crate::mac_hidden_buffers::request(true, handle, cx);"));
     }
 }
