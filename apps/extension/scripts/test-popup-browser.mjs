@@ -31,13 +31,15 @@ const DEFAULT_TOKENS = {
 };
 const ZAP = ['M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z'];
 const ARROW = ['M12 17V3', 'm6 11 6 6 6-6', 'M19 21H5'];
+const GEAR = 'M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915';
 
 const MSG_ENQUEUE = 'Choose a download folder in RusticDL settings before sending downloads.';
 // Expected popup per state. `slot` and `title` are the exact Atlas phrases; messages are what the
 // real background stored in lastError.
 const EXPECT = {
-  'connected-idle': { word: 'Connected', dot: 'success', open: false, slot: '7 total', title: null },
-  'connected-active': { word: 'Connected', dot: 'success', open: false, slot: '2 active / 7 total', title: null },
+  // THEMES.md polish P2: the slot is `N active` only; an idle queue draws nothing.
+  'connected-idle': { word: 'Connected', dot: 'success', open: false, slot: '', title: null },
+  'connected-active': { word: 'Connected', dot: 'success', open: false, slot: '2 active', title: null },
   checking: { word: '', dot: 'icon', open: false, slot: '', title: null, silentOn: false },
   host_missing: { word: 'Offline', dot: 'danger', open: true, slot: 'Host not installed', titleStarts: 'RusticDL Backend is not registered for Chrome.' },
   app_missing: { word: 'Offline', dot: 'danger', open: true, slot: 'App not running', title: 'RusticDL executable not found.' },
@@ -46,8 +48,8 @@ const EXPECT = {
   'error-native-host': { word: 'Error', dot: 'danger', open: false, slot: 'Native host has exited.', title: 'Native host has exited.' },
   'error-enqueue': { word: 'Error', dot: 'danger', open: false, slot: MSG_ENQUEUE, title: MSG_ENQUEUE, truncated: true },
   'connected-lasterror': { word: 'Error', dot: 'danger', open: false, slot: MSG_ENQUEUE, title: MSG_ENQUEUE, truncated: true },
-  'capture-off': { word: 'Connected', dot: 'success', open: false, slot: '7 total', title: null, silentOn: false, captureOn: false },
-  'silent-off': { word: 'Connected', dot: 'success', open: false, slot: '7 total', title: null, silentOn: false },
+  'capture-off': { word: 'Connected', dot: 'success', open: false, slot: '', title: null, silentOn: false, captureOn: false },
+  'silent-off': { word: 'Connected', dot: 'success', open: false, slot: '', title: null, silentOn: false },
   'synthetic-host_missing': { word: 'Offline', dot: 'danger', open: true, slot: 'Host not installed', title: null },
   'synthetic-app_unreachable': { word: 'Unreachable', dot: 'danger', open: true, slot: 'App not running', title: null },
   'synthetic-error': { word: 'Error', dot: 'danger', open: false, slot: 'Connection error', title: null },
@@ -60,10 +62,11 @@ function checkShot(tag, name, mode, accent, p) {
   const t = p.tokens;
   const accentHex = accent ?? d.accent;
   const contrastHex = accent ? readable(accent) : d.contrast;
-  // Size: exact, every preset and mode (Atlas: 285 offline, 241 otherwise).
+  // Size: exact, every preset and mode. THEMES.md polish P3 removes the 38px Options row and its
+  // 6px gap: 285 -> 241 offline, 241 -> 197 otherwise (round2/renders/results-jobs-polish.json).
   ok(p.box.width === 320, `${tag} width ${p.box.width}`);
   ok(p.bodyWidth === 320, `${tag} .popup-page body width ${p.bodyWidth} want 320`);
-  ok(p.box.height === (e.open ? 285 : 241), `${tag} height ${p.box.height} want ${e.open ? 285 : 241}`);
+  ok(p.box.height === (e.open ? 241 : 197), `${tag} height ${p.box.height} want ${e.open ? 241 : 197}`);
   ok(p.popup.borderTopWidth === '1px' && p.popup.borderTopColor === rgb(d.border) && p.popup.borderRadius === '12px', `${tag} border`);
   for (const r of p.rows) {
     ok(r.minHeight === '38px' && r.pl === '8px' && r.pr === '8px' && r.radius === '7px', `${tag} row ${r.id} ${JSON.stringify(r)}`);
@@ -79,12 +82,21 @@ function checkShot(tag, name, mode, accent, p) {
   ok(accent ? t['--popup-focus-ring'].toLowerCase() === accent : /^(var\(--popup-accent-text\)|#e5e5e5|#171717)$/i.test(t['--popup-focus-ring']), `${tag} focus ring ${t['--popup-focus-ring']}`);
   ok(!JSON.stringify(t).includes('3b82f6'), `${tag} blue leaked`);
   // Header word and dot.
-  ok(p.header.stText === e.word, `${tag} header word ${JSON.stringify(p.header.stText)} want ${JSON.stringify(e.word)}`);
+  // THEMES.md polish P1: a healthy Connected shows the dot alone, with `Connected` as its tooltip.
+  const shownWord = e.word === 'Connected' ? '' : e.word;
+  ok(p.header.stText === shownWord, `${tag} header word ${JSON.stringify(p.header.stText)} want ${JSON.stringify(shownWord)}`);
+  ok(p.dotTitle === (e.word === 'Connected' ? 'Connected' : null), `${tag} dot title ${JSON.stringify(p.dotTitle)}`);
   const dotColor = { success: d.success, danger: d.danger, icon: d.icon }[e.dot];
   ok(p.header.dotBg === rgb(dotColor), `${tag} dot ${p.header.dotBg} want ${dotColor}`);
-  // The word element is hidden while empty, so the dot sits at the header's right padding edge (320 - 1 - 10 - 6 = 303).
-  ok(p.header.wordHidden === (e.word === ''), `${tag} word element hidden=${p.header.wordHidden} for word ${JSON.stringify(e.word)}`);
-  if (e.word === '') ok(p.header.dotRight === 303, `${tag} dot right edge ${p.header.dotRight}`);
+  // The word element is hidden while empty, so the dot sits 9px (header gap) left of the 28px gear,
+  // which ends at the header's right padding edge: 320 - 1 - 10 - 6 = 303; 303 - 28 - 9 = 266.
+  ok(p.header.wordHidden === (shownWord === ''), `${tag} word element hidden=${p.header.wordHidden} for word ${JSON.stringify(shownWord)}`);
+  if (shownWord === '') ok(p.header.dotRight === 266, `${tag} dot right edge ${p.header.dotRight}`);
+  // THEMES.md polish P3: Options is the header's last child, an icon-only 28px gear with a tooltip and a name.
+  const g = p.gear;
+  ok(g.parentClass === 'hd' && g.lastInHeader && g.className === 'ic-btn' && g.w === 28 && g.h === 28 && g.right === 303, `${tag} gear box ${JSON.stringify(g)}`);
+  ok(g.title === 'Options' && g.ariaLabel === 'Options', `${tag} gear tooltip/name ${g.title} ${g.ariaLabel}`);
+  ok(g.bg === 'rgba(0, 0, 0, 0)' && g.color === rgb(d.icon) && g.radius === '6px' && g.borderTop === '0px' && g.transition === '0s', `${tag} gear style ${JSON.stringify(g)}`);
   if (name === 'checking') ok(p.header.label === 'Checking connection', `${tag} hidden label`);
   ok(p.openShown === e.open, `${tag} open row shown=${p.openShown}`);
   // Sync status slot: one line, exact phrase, full message in the tooltip.
@@ -96,16 +108,17 @@ function checkShot(tag, name, mode, accent, p) {
   if (e.truncated) ok(st.scrollW > st.clientW, `${tag} long message should be ellipsised`);
   ok(!st.text.includes(' · app '), `${tag} app version`);
   ok(st.role === 'status' && st.live === 'polite', `${tag} slot role`);
-  if (e.slot.startsWith('2 active')) ok(st.actColor === rgb(accentHex), `${tag} .act colour ${st.actColor}`);
+  if (e.slot === '2 active') ok(st.actColor === rgb(accentHex), `${tag} .act colour ${st.actColor}`);
   ok(st.font.startsWith('ui-monospace') && st.fontSize === '12px', `${tag} slot font`);
   // Copy.
-  const slotWords = e.slot.startsWith('2 active') ? ['2 active', '/ 7 total'] : (e.slot ? [e.slot] : []);
-  const want = ['RusticDL', ...(e.word ? [e.word] : []), 'Silent download', 'Capture downloads', ...(e.open ? ['Open RusticDL'] : []), 'Sync status', ...slotWords, 'Options'];
-  const got = e.slot.startsWith('2 active') ? p.visibleText.map((x) => x.replace(/^\/ 7 total$/, '/ 7 total')) : p.visibleText;
-  ok(JSON.stringify(got.join(' ').replace(/\s+/g, ' ')) === JSON.stringify(want.join(' ').replace(/\s+/g, ' ')), `${tag} copy ${JSON.stringify(p.visibleText)}`);
-  ok(p.hint === 0 && p.iconOnlyControls === 0, `${tag} hint/icon-only`);
+  const want = ['RusticDL', ...(shownWord ? [shownWord] : []), 'Silent download', 'Capture downloads', ...(e.open ? ['Open RusticDL'] : []), 'Sync status', ...(e.slot ? [e.slot] : [])];
+  ok(JSON.stringify(p.visibleText.join(' ').replace(/\s+/g, ' ')) === JSON.stringify(want.join(' ').replace(/\s+/g, ' ')), `${tag} copy ${JSON.stringify(p.visibleText)} want ${JSON.stringify(want)}`);
+  // The gear is the only icon-only control, and it carries both a tooltip and an aria-label.
+  ok(p.hint === 0 && JSON.stringify(p.iconOnlyControls) === JSON.stringify([{ id: 'advanced-button', title: 'Options', ariaLabel: 'Options' }]), `${tag} hint/icon-only ${JSON.stringify(p.iconOnlyControls)}`);
   // Icons and switches.
-  for (const [k, i] of Object.entries(p.icons)) ok(i.w === '16px' && i.h === '16px' && i.strokeWidth === '1.6px', `${tag} icon ${k}`);
+  // Row icons draw at 1.6; the header gear keeps the mockup's Lucide stroke of 2 (round2/scripts/make_jobs.py SVG).
+  for (const [k, i] of Object.entries(p.icons)) ok(i.w === '16px' && i.h === '16px' && i.strokeWidth === (k === '#advanced-button' ? '2px' : '1.6px'), `${tag} icon ${k} ${i.strokeWidth}`);
+  ok(JSON.stringify(p.icons['#advanced-button'].paths) === JSON.stringify([GEAR]), `${tag} gear path`);
   ok(JSON.stringify(p.icons['#silent-download-row'].paths) === JSON.stringify(ZAP) && JSON.stringify(p.icons['#extension-enabled-row'].paths) === JSON.stringify(ARROW), `${tag} lucide paths`);
   const on = [e.silentOn !== false, e.captureOn !== false];
   p.switches.forEach((sw, i) => {
@@ -119,8 +132,9 @@ function checkShot(tag, name, mode, accent, p) {
   // Tooltips and names.
   const byId = Object.fromEntries(p.rows.map((r) => [r.id, r]));
   ok(byId['silent-download-row'].title === 'Auto-send without a prompt' && byId['extension-enabled-row'].title === 'Intercept browser downloads', `${tag} row titles`);
-  for (const id of ['open-app-button', 'sync-button', 'advanced-button']) if (byId[id]) ok(byId[id].title === null, `${tag} ${id} must have no title`);
-  ok(byId['sync-button'].name === 'Sync status' && byId['advanced-button'].name === 'Options' && (!e.open || byId['open-app-button'].name === 'Open RusticDL'), `${tag} names`);
+  ok(!byId['advanced-button'], `${tag} Options row is gone (P3)`);
+  for (const id of ['open-app-button', 'sync-button']) if (byId[id]) ok(byId[id].title === null, `${tag} ${id} must have no title`);
+  ok(byId['sync-button'].name === 'Sync status' && (!e.open || byId['open-app-button'].name === 'Open RusticDL'), `${tag} names`);
   // Fonts and reduced motion (page is emulated reduced-motion).
   ok(p.popup.fontFamily.startsWith('"Segoe UI Variable"'), `${tag} font ${p.popup.fontFamily}`);
   ok(p.rows.every((r) => r.transition === '0s') && p.switches.every((sw) => sw.trkTransition === '0s' && sw.thmTransition === '0s'), `${tag} reduced motion`);
@@ -169,16 +183,20 @@ try {
       await page.tab(1);
       p = await page.probe();
       const ring = accent ?? DEFAULT_TOKENS[mode].accent;
+      // THEMES.md polish P3: the header gear is now the first tab stop, ringed like the rows.
+      ok(p.focus?.id === 'advanced-button' && p.focus.outlineStyle === 'solid' && p.focus.outlineWidth === '2px' && p.focus.outlineOffset === '2px' && p.focus.outlineColor === rgb(ring), `${preset}/${mode} focus gear ${JSON.stringify(p.focus)}`);
+      await page.tab(1);
+      p = await page.probe();
       ok(p.focus?.id === 'silent-download-toggle' && p.focus.outlineStyle === 'solid' && p.focus.outlineWidth === '2px' && p.focus.outlineOffset === '2px' && p.focus.outlineColor === rgb(ring), `${preset}/${mode} focus switch ${JSON.stringify(p.focus)}`);
       const off = await bg.state('app_unreachable', appearance);
       await page.load({ state: off });
-      await page.tab(3);
+      await page.tab(4);
       p = await page.probe();
       ok(p.focus?.id === 'open-app-button' && p.focus.outlineStyle === 'solid' && p.focus.outlineWidth === '2px' && p.focus.outlineColor === rgb(ring), `${preset}/${mode} focus open row ${JSON.stringify(p.focus)}`);
       await page.load({ state: off, hangPing: true });
       p = await page.probe();
-      ok(['open-app-button', 'sync-button', 'advanced-button'].every((id) => p.rows.find((r) => r.id === id).disabled && p.rows.find((r) => r.id === id).opacity === '0.45') && p.switches.every((sw) => sw.disabled && sw.opacity === '0.45'), `${preset}/${mode} updating disables controls`);
-      ok(p.box.height === 285, `${preset}/${mode} updating height ${p.box.height}`);
+      ok(['open-app-button', 'sync-button'].every((id) => p.rows.find((r) => r.id === id).disabled && p.rows.find((r) => r.id === id).opacity === '0.45') && p.gear.disabled && p.gear.opacity === '0.45' && p.switches.every((sw) => sw.disabled && sw.opacity === '0.45'), `${preset}/${mode} updating disables controls`);
+      ok(p.box.height === 241, `${preset}/${mode} updating height ${p.box.height}`);
       if (failures.length > before) break outer;
     }
   }
@@ -316,7 +334,7 @@ try {
   })()`);
   // The Options page's own surface, panel and row-hover colours, measured on the real page, equal the guard's constants.
   const OPTIONS_BACKDROPS = { light: ['#f4f4f5', '#ffffff', '#f4f4f5'], dark: ['#0d0d0f', '#0f0f12', '#1d1d20'] };
-  // Options: accent >= 4.5 on every Options backdrop, and the "Save settings" label (text) >= 4.5 on the accent.
+  // Options: accent >= 4.5 on every Options backdrop, and the "Save" label (text) >= 4.5 on the accent.
   const optionsSafe = (hex, mode) => OPTIONS_BACKDROPS[mode].every((b) => ratio(rgb(hex), rgb(b)) >= 4.5) && ratio(rgb(readable(hex)), rgb(hex)) >= 4.5;
   for (const mode of ['light', 'dark']) {
     await page.media(mode);
@@ -349,7 +367,7 @@ try {
       const safe = sent ? optionsSafe(sent, mode) : false;
       if (swatch) ok(!safe === OPTIONS_FALLS_BACK[mode].includes(swatch), `options ${label}/${mode} ${sent}: computed safe=${safe}, table says falls back=${OPTIONS_FALLS_BACK[mode].includes(swatch)}`);
       else if (sent && !label.startsWith('Mixer')) ok(safe, `options ${label}/${mode} ${sent} is a named-preset accent and must be kept`);
-      else if (sent) ok(!safe, `options ${label}/${mode} ${sent}: the Save settings label is under 4.5:1, so the accent must fall back`);
+      else if (sent) ok(!safe, `options ${label}/${mode} ${sent}: the Save label is under 4.5:1, so the accent must fall back`);
       const want = safe ? sent : OPTIONS_DEFAULT;
       await page.load({ page: 'options.html', state: await bg.state('connected-idle', appearance) });
       const o = await optionsProbe();
@@ -358,9 +376,9 @@ try {
       ok(o.foreground === readable(want), `options ${label}/${mode} foreground ${o.foreground}`);
       ok(o.dark === (mode === 'dark') && o.light === (mode === 'light'), `options ${label}/${mode} mode classes`);
       ok(o.primary !== '#3b82f6', `options ${label}/${mode} must not be #3b82f6`);
-      // M-r3: the "Save settings" label is text, it must be at least 4.5:1 on its own button, whatever is sent.
+      // M-r3: the "Save" label is text, it must be at least 4.5:1 on its own button, whatever is sent.
       const saveRatio = ratio(o.saveColor, o.saveBg);
-      ok(saveRatio >= 4.5, `M-r3 Options "Save settings" text ${label}/${mode} ${saveRatio.toFixed(2)}:1 (${o.saveColor} on ${o.saveBg}) must be >= 4.5`);
+      ok(saveRatio >= 4.5, `M-r3 Options "Save" text ${label}/${mode} ${saveRatio.toFixed(2)}:1 (${o.saveColor} on ${o.saveBg}) must be >= 4.5`);
       saveRatios[`${label}/${mode}`] = saveRatio;
       // First paint: cache + appearance-preload.js alone (options.js blocked) applies the same guard.
       await page.load({ page: 'options.html', blockUrls: ['*options.js'], appearance, state: {} });
@@ -369,11 +387,11 @@ try {
       if (sent) optionsRows.push({ label, mode, sent, kept: safe, shown: o.primary, onBackdrops: OPTIONS_BACKDROPS[mode].map((b) => ratio(rgb(sent), rgb(b)).toFixed(2)), thumb: ratio(rgb(readable(sent)), rgb(sent)).toFixed(2) });
     }
   }
-  // M-r3, by name: the swatches that failed at 2f5b8cc now show a readable "Save settings" label.
+  // M-r3, by name: the swatches that failed at 2f5b8cc now show a readable "Save" label.
   for (const key of ['Customize Cyan/light', 'Customize Emerald/light', 'Customize Amber/light', 'Customize Orange/light', 'Customize Rose/dark']) {
-    ok(saveRatios[key] >= 4.5, `M-r3 Options "Save settings" text ${key} ${saveRatios[key]?.toFixed(2)}:1 >= 4.5`);
+    ok(saveRatios[key] >= 4.5, `M-r3 Options "Save" text ${key} ${saveRatios[key]?.toFixed(2)}:1 >= 4.5`);
   }
-  console.log('options "Save settings" text contrast (label on button):');
+  console.log('options "Save" text contrast (label on button):');
   for (const [k, v] of Object.entries(saveRatios)) console.log(`  ${k.padEnd(34)} ${v.toFixed(2)}`);
   console.log('options guard results (case mode sent -> shown | ratio on surface, panel, hover | thumb):');
   for (const r of optionsRows) console.log(`  ${r.label.padEnd(20)} ${r.mode.padEnd(5)} ${r.sent} -> ${r.shown} ${r.kept ? 'kept' : 'FALLS BACK'} | ${r.onBackdrops.join(' ')} | ${r.thumb}`);
@@ -449,9 +467,9 @@ try {
       for (const row of ROWS) {
         await page.load({ state: await bg.state('connected-active', undefined) });
         await withChangeCounter();
-        await page.tab(ROWS.indexOf(row) + 1);
+        await page.tab(ROWS.indexOf(row) + 2); // +1 for the header gear (P3)
         const focused = await page.evaluate('document.activeElement && document.activeElement.id');
-        ok(focused === row.toggle, `toggle keyboard: tab stop ${ROWS.indexOf(row) + 1} is ${focused}, want ${row.toggle}`);
+        ok(focused === row.toggle, `toggle keyboard: tab stop ${ROWS.indexOf(row) + 2} is ${focused}, want ${row.toggle}`);
         if (key === 'space') await page.key(' ', 'Space', 32);
         else await page.key('Enter', 'Enter', 13);
         const u = await updates();
@@ -464,7 +482,7 @@ try {
       for (const row of ROWS) {
         await page.load({ state: await bg.state('connected-active', undefined) });
         await withChangeCounter();
-        await page.tab(ROWS.indexOf(row) + 1);
+        await page.tab(ROWS.indexOf(row) + 2); // +1 for the header gear (P3)
         await page.holdKey(key, code, vk, 6);
         const u = await updates();
         const changes = await page.evaluate('window.__changes');
@@ -475,7 +493,7 @@ try {
     for (const row of ROWS) {
       await page.load({ state: await bg.state('connected-active', undefined) });
       await withChangeCounter();
-      await page.tab(ROWS.indexOf(row) + 1);
+      await page.tab(ROWS.indexOf(row) + 2); // +1 for the header gear (P3)
       ok((await page.evaluate('document.activeElement && document.activeElement.id')) === row.toggle, `L18 ${row.name}: the switch has focus before Escape`);
       const before = await page.evaluate(`document.querySelector('#${row.toggle}').checked`);
       await page.key('Escape', 'Escape', 27);
@@ -639,6 +657,90 @@ try {
       await page.load({ blockUrls: ['*popup.js'], appearance: { theme: mode, ...cerise, paletteDark: badPalette, paletteLight: { ...cerise.paletteLight, bg: 'x' } }, state: {} });
       ok(await noPaletteVars(), `preload popup invalid palette ${mode}: no palette variables`);
     }
+  }
+
+  // ---- Polish P4-P13 (design/bold-themes/THEMES.md "Polish"), on the real Options page. IDs stay (HOW-EXTENSION-UI.md).
+  {
+    const SEARCH = ['m21 21-4.34-4.34'];
+    const PLUS = ['M5 12h14', 'M12 5v14'];
+    const RESET = ['M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8', 'M3 3v5h5'];
+    const OPTION_IDS = ['connection-pill', 'connection-label', 'status', 'save', 'enabled', 'context-menu', 'badge', 'silent',
+      ...['filter', 'input', 'add', 'list', 'empty', 'feedback', 'count'].flatMap((x) => [`hosts-${x}`, `exts-${x}`]), 'exts-reset'];
+    const optionsPolishProbe = () => page.evaluate(`(() => {
+      const $ = (s) => document.querySelector(s);
+      const cs = (el) => getComputedStyle(el);
+      const shown = (el) => el.getClientRects().length > 0; // laid out (not display:none itself or via an ancestor)
+      const paths = (el) => [...el.querySelectorAll('svg path')].map((p) => p.getAttribute('d'));
+      const btn = (id) => { const b = $('#' + id); return { cls: b.className, text: b.textContent.trim(), title: b.getAttribute('title'), aria: b.getAttribute('aria-label'), paths: paths(b), display: cs(b).display, gap: cs(b).columnGap, w: b.getBoundingClientRect().width, svg: b.querySelector('svg') ? [cs(b.querySelector('svg')).width, cs(b.querySelector('svg')).height] : null }; };
+      const ef = $('#exts-filter');
+      const wrapSvg = ef.parentElement.querySelector('svg');
+      return {
+        missing: ${JSON.stringify(OPTION_IDS)}.filter((id) => !document.getElementById(id)),
+        eyebrow: document.querySelectorAll('.eyebrow').length,
+        subtitle: document.querySelectorAll('.subtitle').length,
+        switchHints: document.querySelectorAll('.switch-row .hint').length,
+        switchLabels: [...document.querySelectorAll('.switch-row .label')].map((l) => l.textContent.trim()),
+        connection: $('#connection-label').textContent,
+        shown: Object.fromEntries(['hosts-count', 'exts-count', 'hosts-hint', 'exts-hint', 'hosts-empty', 'hosts-list', 'hosts-toolbar', 'hosts-filter', 'exts-list', 'exts-filter'].map((id) => [id, shown(document.getElementById(id))])),
+        hostsPlaceholder: $('#hosts-input').placeholder,
+        extsPlaceholder: $('#exts-input').placeholder,
+        filter: { placeholder: ef.placeholder, wrapTag: ef.parentElement.tagName, wrapClass: ef.parentElement.className, pl: cs(ef).paddingLeft, svgPaths: wrapSvg ? paths(ef.parentElement) : [], svgLeft: wrapSvg && cs(wrapSvg).left, svgSize: wrapSvg && [cs(wrapSvg).width, cs(wrapSvg).height], svgColor: wrapSvg && cs(wrapSvg).color, muted: (() => { const t = document.createElement('span'); t.style.color = 'var(--color-muted-foreground)'; document.body.append(t); const c = cs(t).color; t.remove(); return c; })(), svgAria: wrapSvg && wrapSvg.getAttribute('aria-hidden') },
+        hostsAdd: btn('hosts-add'),
+        extsAdd: btn('exts-add'),
+        reset: btn('exts-reset'),
+        save: $('#save').textContent.trim(),
+        chips: [...document.querySelectorAll('#exts-list .tag-chip')].map((c) => { const r = c.querySelector('.tag-chip-remove'); return [c.querySelector('.tag-chip-label').textContent, r.getAttribute('title'), r.getAttribute('aria-label')]; }),
+        iconOnly: [...document.querySelectorAll('button')].filter((b) => shown(b) && !b.textContent.trim() && !b.getAttribute('aria-labelledby')).map((b) => [b.id || b.className, b.getAttribute('title'), b.getAttribute('aria-label')]),
+        height: Math.ceil(document.documentElement.scrollHeight),
+      };
+    })()`);
+    for (const mode of ['light', 'dark']) {
+      await page.media(mode);
+      await page.viewport(900, 800);
+      await page.load({ page: 'options.html', state: await bg.state('connected-idle', { theme: mode }) });
+      const o = await optionsPolishProbe();
+      const tag = `options polish ${mode}`;
+      ok(JSON.stringify(o.missing) === '[]', `${tag} every HOW-EXTENSION-UI id is still in the page ${JSON.stringify(o.missing)}`);
+      ok(o.eyebrow === 0 && o.subtitle === 0, `${tag} P4/P5 eyebrow ${o.eyebrow} subtitle ${o.subtitle}`);
+      ok(o.connection === 'Connected', `${tag} P6 #connection-label ${JSON.stringify(o.connection)}`);
+      ok(o.switchHints === 0 && JSON.stringify(o.switchLabels) === JSON.stringify(['Enable browser capture', 'Context menu on links', 'Show toolbar badge', 'Silent handoff']), `${tag} P7 ${o.switchHints} ${JSON.stringify(o.switchLabels)}`);
+      ok(!o.shown['hosts-count'] && !o.shown['exts-count'], `${tag} P8 counts hidden ${JSON.stringify(o.shown)}`);
+      ok(!o.shown['hosts-hint'] && !o.shown['hosts-empty'] && !o.shown['hosts-list'] && !o.shown['hosts-toolbar'] && !o.shown['hosts-filter'], `${tag} P9 empty host list draws nothing ${JSON.stringify(o.shown)}`);
+      ok(o.hostsPlaceholder === 'Add host, e.g. *.cdn.example.com' && o.extsPlaceholder === 'Add extension, e.g. zip', `${tag} P9 placeholders ${o.hostsPlaceholder} | ${o.extsPlaceholder}`);
+      ok(!o.shown['exts-hint'] && o.shown['exts-list'] && o.shown['exts-filter'], `${tag} P10 exts hint hidden, list and filter shown ${JSON.stringify(o.shown)}`);
+      const f = o.filter;
+      ok(f.placeholder === 'Filter' && f.wrapTag === 'SPAN' && f.wrapClass === 'search-wrap' && f.pl === '32px' && JSON.stringify(f.svgPaths) === JSON.stringify(SEARCH) && f.svgLeft === '10px' && f.svgSize.join() === '16px,16px' && f.svgAria === 'true', `${tag} P10 search field ${JSON.stringify(f)}`);
+      ok(f.svgColor === f.muted && f.muted === (mode === 'light' ? 'rgb(113, 113, 122)' : 'rgb(161, 161, 170)'), `${tag} P10 search icon is --color-muted-foreground ${f.svgColor} ${f.muted}`);
+      // .btn-ic is inline-flex and .ic-only inline-grid; as grid items of .tag-editor-add they compute blockified (flex / grid).
+      for (const [k, b] of [['hosts-add', o.hostsAdd], ['exts-add', o.extsAdd]]) {
+        ok(b.cls === 'button secondary btn-ic' && b.text === 'Add' && JSON.stringify(b.paths) === JSON.stringify(PLUS) && b.display === 'flex' && b.gap === '6px' && b.svg.join() === '16px,16px', `${tag} P11 #${k} ${JSON.stringify(b)}`);
+      }
+      const r = o.reset;
+      ok(r.cls === 'button secondary ic-only' && r.text === '' && r.title === 'Restore default extensions' && r.aria === 'Restore default extensions' && JSON.stringify(r.paths) === JSON.stringify(RESET) && r.w === 36 && r.display === 'grid', `${tag} P11 #exts-reset ${JSON.stringify(r)}`);
+      ok(o.chips.length > 0 && o.chips.every(([v, t, a]) => t === `Remove ${v}` && a === `Remove ${v}`), `${tag} P12 chip remove tooltips ${JSON.stringify(o.chips.slice(0, 3))}`);
+      ok(o.chips.some(([v, t]) => v === '7z' && t === 'Remove 7z'), `${tag} P12 'Remove 7z'`);
+      ok(o.save === 'Save', `${tag} P13 #save ${JSON.stringify(o.save)}`);
+      // Every icon-only control carries a tooltip and an aria-label.
+      ok(o.iconOnly.length === o.chips.length + 1 && o.iconOnly.every(([, t, a]) => t && a && t === a), `${tag} icon-only controls ${JSON.stringify(o.iconOnly.filter(([, t, a]) => !t || !a))}`);
+      // round2/renders/results-jobs-polish.json: polished Options page is 800 px tall at 900 wide (1018 today).
+      ok(o.height === 800, `${tag} page height ${o.height} want 800`);
+      // P9 behaviour: the first host brings the list and filter back; removing it collapses them again.
+      await page.evaluate(`(() => { const i = document.querySelector('#hosts-input'); i.value = 'example.com'; document.querySelector('#hosts-add').click(); })()`);
+      let h = await optionsPolishProbe();
+      ok(h.shown['hosts-list'] && h.shown['hosts-toolbar'] && h.shown['hosts-filter'] && !h.shown['hosts-empty'] && !h.shown['hosts-count'], `${tag} P9 one host shows list and filter ${JSON.stringify(h.shown)}`);
+      ok(await page.evaluate(`document.querySelector('#hosts-list .tag-chip-remove').getAttribute('title')`) === 'Remove example.com', `${tag} P12 host chip tooltip`);
+      await page.evaluate(`document.querySelector('#hosts-list .tag-chip-remove').click()`);
+      h = await optionsPolishProbe();
+      ok(!h.shown['hosts-list'] && !h.shown['hosts-toolbar'] && !h.shown['hosts-empty'], `${tag} P9 last host removed collapses again ${JSON.stringify(h.shown)}`);
+      // Restore defaults still works from the icon-only button (behaviour unchanged).
+      await page.evaluate(`(() => { document.querySelector('#exts-list .tag-chip-remove').click(); document.querySelector('#exts-reset').click(); })()`);
+      const after = await optionsPolishProbe();
+      ok(after.chips.length === o.chips.length, `${tag} #exts-reset restores ${after.chips.length} of ${o.chips.length}`);
+      ok(await page.evaluate(`document.querySelector('#exts-feedback').textContent`) === 'Restored default file extensions (not saved yet).', `${tag} #exts-reset feedback`);
+    }
+    // P6 only shortens the healthy label; offline labels keep their text.
+    await page.load({ page: 'options.html', state: await bg.state('app_unreachable', { theme: 'dark' }) });
+    ok(await page.evaluate(`document.querySelector('#connection-label').textContent`) === 'RusticDL unreachable — using last known appearance', 'options polish P6 offline label unchanged');
   }
 } finally {
   await page.close();

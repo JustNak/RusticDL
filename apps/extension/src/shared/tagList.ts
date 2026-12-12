@@ -13,6 +13,8 @@ export interface TagListOptions {
   countEl?: HTMLElement | null;
   feedbackEl?: HTMLElement | null;
   emptyEl?: HTMLElement | null;
+  /** Elements hidden while the list holds no items (the list box, its filter). */
+  collapseWhenEmpty?: readonly (HTMLElement | null)[];
   itemNoun: string;
   itemNounPlural?: string;
   normalize: TagListNormalize;
@@ -198,6 +200,10 @@ export class TagListController {
     const { listEl, countEl, emptyEl, emptyLabel, itemNoun } = this.opts;
     const visible = this.visibleItems();
     const total = this.items.length;
+
+    for (const el of this.opts.collapseWhenEmpty ?? []) {
+      if (el) el.hidden = total === 0;
+    }
 
     if (countEl) {
       const noun = total === 1 ? itemNoun : this.plural();

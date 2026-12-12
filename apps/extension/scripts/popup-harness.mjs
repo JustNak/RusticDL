@@ -432,7 +432,7 @@ function probeFn() {
     visibleText.push(t);
   }
   const rows = [...pop.querySelectorAll('.li')].filter((el) => !el.hidden);
-  const svgOf = (sel) => pop.querySelector(`${sel} svg.i`);
+  const svgOf = (sel) => pop.querySelector(`${sel} svg`);
   const focused = document.activeElement;
   const fcs = focused && focused !== document.body ? cs(focused) : null;
   const act = $('#status-line .act');
@@ -449,6 +449,13 @@ function probeFn() {
     rule: { height: cs($('.rule')).height, bg: cs($('.rule')).backgroundColor },
     switches: [...pop.querySelectorAll('.switch')].map((sw) => ({ w: sw.getBoundingClientRect().width, h: sw.getBoundingClientRect().height, opacity: cs(sw).opacity, title: sw.getAttribute('title'), checked: sw.querySelector('input').checked, disabled: sw.querySelector('input').disabled, trk: cs(sw.querySelector('.trk')).backgroundColor, thm: cs(sw.querySelector('.thm')).backgroundColor, thmLeft: cs(sw.querySelector('.thm')).left, thmSize: rect(sw.querySelector('.thm')), trkTransition: cs(sw.querySelector('.trk')).transitionDuration, thmTransition: cs(sw.querySelector('.thm')).transitionDuration })),
     icons: Object.fromEntries(['#silent-download-row', '#extension-enabled-row', '#open-app-button', '#sync-button', '#advanced-button'].map((s) => { const i = svgOf(s); const c = cs(i); return [s, { w: c.width, h: c.height, strokeWidth: c.strokeWidth, color: c.color, paths: [...i.querySelectorAll('path')].map((p) => p.getAttribute('d')) }]; })),
+    gear: (() => {
+      const b = $('#advanced-button');
+      const c = cs(b);
+      const box = b.getBoundingClientRect();
+      return { parentClass: b.parentElement.className, lastInHeader: $('.hd').lastElementChild === b, className: b.className, w: box.width, h: box.height, right: box.right, title: b.getAttribute('title'), ariaLabel: b.getAttribute('aria-label'), bg: c.backgroundColor, color: c.color, radius: c.borderTopLeftRadius, borderTop: c.borderTopWidth, disabled: b.disabled, opacity: c.opacity, transition: c.transitionDuration };
+    })(),
+    dotTitle: $('#connection-status').getAttribute('title'),
     openShown: !$('#open-app-button').hidden,
     openLabelColor: cs($('#open-app-button span')).color,
     openLabelWeight: cs($('#open-app-button span')).fontWeight,
@@ -457,7 +464,7 @@ function probeFn() {
     focus: fcs ? { id: focused.id, tag: focused.tagName, outlineStyle: fcs.outlineStyle, outlineWidth: fcs.outlineWidth, outlineColor: fcs.outlineColor, outlineOffset: fcs.outlineOffset } : null,
     tokens,
     hint: document.querySelectorAll('.hint').length,
-    iconOnlyControls: [...pop.querySelectorAll('button, input')].filter((el) => !el.getAttribute('aria-labelledby') && !el.textContent.trim()).length,
+    iconOnlyControls: [...pop.querySelectorAll('button, input')].filter((el) => !el.getAttribute('aria-labelledby') && !el.textContent.trim()).map((el) => ({ id: el.id, title: el.getAttribute('title'), ariaLabel: el.getAttribute('aria-label') })),
     messages: window.__messages || [],
     bodyWidth: document.body.getBoundingClientRect().width,
   };

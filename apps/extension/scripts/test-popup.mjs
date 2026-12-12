@@ -70,6 +70,22 @@ try {
     }
   });
 
+  test('THEMES.md polish P1: Connected draws the dot alone (tooltip Connected); failure words stay', () => {
+    for (const c of CONNECTIONS) {
+      for (const hasError of [false, true]) {
+        const word = view.headerWord(c, hasError);
+        const healthy = word === 'Connected';
+        assert.equal(view.visibleHeaderWord(c, hasError), healthy ? '' : word, `${c} + ${hasError} word`);
+        assert.equal(view.headerDotTitle(c, hasError), healthy ? 'Connected' : '', `${c} + ${hasError} dot title`);
+      }
+    }
+    assert.equal(view.visibleHeaderWord('connected', false), '');
+    assert.equal(view.headerDotTitle('connected', false), 'Connected');
+    assert.equal(view.visibleHeaderWord('connected', true), 'Error');
+    assert.equal(view.visibleHeaderWord('app_unreachable', false), 'Unreachable');
+    assert.equal(view.visibleHeaderWord('host_missing', false), 'Offline');
+  });
+
   test('§5a Open RusticDL follows connection only', () => {
     for (const c of CONNECTIONS) assert.equal(view.showsOpenApp(c), OPEN.has(c), c);
   });
@@ -77,8 +93,9 @@ try {
   test('§5b Sync status slot: fixed offline phrases, message otherwise, tooltip = full message', () => {
     const q = (active, total) => ({ total, active, attention: 0, queued: 0, downloading: active, completed: 0, failed: 0 });
     const err = { code: 'APP_UNREACHABLE', message: 'RusticDL did not respond on the app transport.' };
-    assert.deepEqual(view.statusLineParts({ connection: 'connected', queueSummary: q(0, 7) }), { total: '7 total' });
-    assert.deepEqual(view.statusLineParts({ connection: 'connected', queueSummary: q(2, 7) }), { active: '2 active', total: ' / 7 total' });
+    // THEMES.md polish P2: one number (`N active`), no total; idle draws nothing.
+    assert.deepEqual(view.statusLineParts({ connection: 'connected', queueSummary: q(0, 7) }), {});
+    assert.deepEqual(view.statusLineParts({ connection: 'connected', queueSummary: q(2, 7) }), { active: '2 active' });
     assert.deepEqual(view.statusLineParts({ connection: 'checking' }), {});
     assert.deepEqual(view.statusLineParts({ connection: 'host_missing', lastError: err }), { text: 'Host not installed', title: err.message });
     assert.deepEqual(view.statusLineParts({ connection: 'app_missing', lastError: err }), { text: 'App not running', title: err.message });
@@ -222,7 +239,7 @@ try {
     }
   });
 
-  test('Options guard: an accent whose Save settings label is under 4.5:1 falls back (label is text), the popup thumb rule stays 3:1', () => {
+  test('Options guard: an accent whose Save label is under 4.5:1 falls back (label is text), the popup thumb rule stays 3:1', () => {
     // Dark #788cc8: 5.9:1 on the Options surface, white label only 3.29:1 on it.
     assert.ok(appearance.contrastRatio('#ffffff', '#788cc8') < 4.5 && appearance.contrastRatio('#ffffff', '#788cc8') >= 3);
     assert.equal(appearance.readableForegroundForHex('#788cc8'), '#ffffff');
@@ -384,7 +401,7 @@ try {
     assert.doesNotMatch(popupCss, /graphite|amber|harbor|paper|linen|moss|copper/i);
     assert.doesNotMatch(popupCss, /outline:\s*(none|0)\b/);
     assert.doesNotMatch(stripped, /@font-face/);
-    assert.match(popupCss, /\.pop \.li:focus-visible,\s*\.pop \.switch input:focus-visible \{\s*outline: 2px solid var\(--popup-focus-ring\);\s*outline-offset: 2px;/);
+    assert.match(popupCss, /\.pop \.li:focus-visible,\s*\.pop \.ic-btn:focus-visible,\s*\.pop \.switch input:focus-visible \{\s*outline: 2px solid var\(--popup-focus-ring\);\s*outline-offset: 2px;/);
     const motion = stripped.slice(stripped.indexOf('@media (prefers-reduced-motion'));
     for (const sel of ['.pop .li', '.pop .switch .trk', '.pop .switch .thm']) assert.ok(motion.includes(sel), sel);
   });
@@ -433,7 +450,6 @@ try {
       'Capture downloads',
       'Open RusticDL',
       'Sync status',
-      'Options',
     ]);
     const pathData = (svg) => [...svg.matchAll(/<path d="([^"]+)"/g)].map((m) => m[1]);
     for (const name of ['zap', 'arrow-down-to-line']) {
@@ -441,6 +457,20 @@ try {
       assert.ok(want.length > 0, name);
       assert.ok(html.includes(want.map((d) => `<path d="${d}"/>`).join('')), name);
     }
+  });
+
+  test('THEMES.md polish P3: Options is a header gear (#advanced-button) with tooltip and aria-label', () => {
+    const header = html.match(/<header class="hd">([\s\S]*?)<\/header>/)[1];
+    assert.match(
+      header,
+      /<button id="advanced-button" type="button" class="ic-btn" title="Options" aria-label="Options">\s*<svg viewBox="0 0 24 24"[^>]*aria-hidden="true"><path d="M9\.671 4\.136a2\.34 2\.34 0 0 1 4\.659 0 [^"]+"\/><circle cx="12" cy="12" r="3"\/><\/svg>\s*<\/button>\s*$/,
+    );
+    assert.equal((html.match(/id="advanced-button"/g) ?? []).length, 1);
+    assert.doesNotMatch(html, /class="li"[^>]*id="advanced-button"|id="advanced-button"[^>]*class="li"/);
+    const popupCss = stripped.slice(stripped.indexOf('.popup-page {'), stripped.indexOf('@media (prefers-reduced-motion'));
+    assert.match(popupCss, /\.pop \.ic-btn \{[^}]*width: 28px;[^}]*height: 28px;[^}]*min-height: 0;[^}]*border: 0;[^}]*border-radius: 6px;[^}]*background: transparent;[^}]*color: var\(--popup-icon\);/);
+    assert.match(popupCss, /\.pop \.ic-btn:hover \{\s*background: var\(--popup-hover\);/);
+    assert.match(popupCss, /\.pop \.ic-btn:disabled \{[^}]*opacity: var\(--popup-disabled-opacity\);/);
   });
 
   test('§10.14 Lucide ISC notice exists and the build ships it', () => {

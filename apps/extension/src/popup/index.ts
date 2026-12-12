@@ -2,7 +2,7 @@ import type { ExtensionIntegrationSettings } from '@rusticdl/protocol';
 import browser from 'webextension-polyfill';
 import type { PopupRequest, PopupStateResponse } from '../shared/messages';
 import { createDefaultExtensionSettings } from '../shared/defaultExtensionSettings';
-import { headerDot, headerWord, showsOpenApp, statusLineParts } from './view';
+import { headerDot, headerDotTitle, showsOpenApp, statusLineParts, visibleHeaderWord } from './view';
 import {
   APPEARANCE_STORAGE_KEY,
   applyExtensionAppearance,
@@ -62,7 +62,6 @@ function renderStatusLine(target: HTMLElement, state: PopupStateResponse) {
     active.textContent = parts.active;
     target.append(active);
   }
-  if (parts.total) target.append(parts.total);
 }
 
 function renderState(state: PopupStateResponse) {
@@ -76,9 +75,12 @@ function renderState(state: PopupStateResponse) {
   const hasError = Boolean(state.lastError);
   if (connectionStatusDot) {
     connectionStatusDot.dataset.state = headerDot(state.connection, hasError);
+    const title = headerDotTitle(state.connection, hasError);
+    if (title) connectionStatusDot.title = title;
+    else connectionStatusDot.removeAttribute('title');
   }
   if (connectionWord) {
-    const word = headerWord(state.connection, hasError);
+    const word = visibleHeaderWord(state.connection, hasError);
     connectionWord.textContent = word;
     connectionWord.hidden = word === '';
   }

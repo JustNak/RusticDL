@@ -41,9 +41,12 @@ const hostsList = new TagListController({
   filterEl: document.querySelector<HTMLInputElement>('#hosts-filter'),
   countEl: document.querySelector<HTMLElement>('#hosts-count'),
   feedbackEl: document.querySelector<HTMLElement>('#hosts-feedback'),
-  emptyEl: document.querySelector<HTMLElement>('#hosts-empty'),
+  // THEMES.md polish P9: an empty host list draws nothing, not a caption.
+  collapseWhenEmpty: [
+    document.querySelector<HTMLElement>('#hosts-list'),
+    document.querySelector<HTMLElement>('#hosts-toolbar'),
+  ],
   itemNoun: 'host',
-  emptyLabel: 'No excluded hosts. All matching downloads are captured.',
   normalize: normalizeExcludedHostPattern,
   invalidMessage: (raw) =>
     `"${raw}" is not a valid host pattern. Use a hostname like example.com or *.cdn.example.com.`,
@@ -79,7 +82,7 @@ async function sendMessage<T>(message: PopupRequest): Promise<T> {
 function connectionText(connection: PopupStateResponse['connection']): string {
   switch (connection) {
     case 'connected':
-      return 'Connected to RusticDL — appearance follows the app';
+      return 'Connected';
     case 'host_missing':
       return 'Backend not registered — using last known appearance';
     case 'app_missing':
