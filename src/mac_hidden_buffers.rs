@@ -118,8 +118,26 @@ static STATE: Mutex<HiddenBuffers> = Mutex::new(HiddenBuffers::new());
 static VIEW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn lock(state: &Mutex<HiddenBuffers>) -> std::sync::MutexGuard<'_, HiddenBuffers> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn state() -> std::sync::MutexGuard<'static, HiddenBuffers> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    lock(&STATE)
+}
+
+/// Side, in pixels, of the square the layer's drawables shrink to while hidden.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SHRUNK_DRAWABLE_SIDE: f64 = 1.0;
+
+/// The shrink task's decision. app_is_hidden ([NSApp isHidden] in production)
+/// is sampled first and outside the lock, so no AppKit call runs under it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn plan_shrink(state: &Mutex<HiddenBuffers>, app_is_hidden: impl FnOnce() -> bool) -> LayerOp {
+    let app_hidden = app_is_hidden();
+    let step = lock(state).begin_shrink_task(app_hidden);
+    layer_op(step)
 }
 
 /// Ask for the main window's drawables to be freed once the app is hidden.
@@ -148,10 +166,9 @@ fn request_hide_cached(handle: gpui::AnyWindowHandle, cx: &gpui::App) {
 
 #[cfg(target_os = "macos")]
 fn shrink_task(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) {
-    let app_hidden = platform::app_is_hidden();
-    let step = state().begin_shrink_task(app_hidden);
-    debug_assert_ne!(layer_op(step), LayerOp::SetDrawableSizeToBackingSize);
-    if layer_op(step) != LayerOp::SetDrawableSizeOneByOne {
+    let op = plan_shrink(&STATE, platform::app_is_hidden);
+    debug_assert_ne!(op, LayerOp::SetDrawableSizeToBackingSize);
+    if op != LayerOp::SetDrawableSizeOneByOne {
         return;
     }
     let view = match cached_view() {
@@ -315,12 +332,27 @@ mod platform {
         f(receiver, sel(c"respondsToSelector:"), sel(selector)) != 0
     }
 
-    /// NSRect/CGRect return: arm64 and x86_64 both use objc_msgSend for it on
-    /// macOS (x86_64 uses objc_msgSend_stret only on i386).
+    /// NSRect/CGRect return. The 32-byte struct comes back in d0-d3 on arm64,
+    /// so plain objc_msgSend works there. On x86_64 it is returned in memory
+    /// and needs objc_msgSend_stret, with the result pointer as first argument.
     unsafe fn send_rect(receiver: Id, selector: &CStr) -> CGRect {
-        let f: unsafe extern "C" fn(Id, Sel) -> CGRect =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        f(receiver, sel(selector))
+        #[cfg(target_arch = "aarch64")]
+        {
+            let f: unsafe extern "C" fn(Id, Sel) -> CGRect =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            f(receiver, sel(selector))
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            extern "C" {
+                fn objc_msgSend_stret();
+            }
+            let f: unsafe extern "C" fn(*mut CGRect, Id, Sel) =
+                std::mem::transmute(objc_msgSend_stret as unsafe extern "C" fn());
+            let mut rect = CGRect::default();
+            f(&mut rect, receiver, sel(selector));
+            rect
+        }
     }
 
     unsafe fn send_size_to_size(receiver: Id, selector: &CStr, size: CGSize) -> CGSize {
@@ -385,8 +417,8 @@ mod platform {
             layer,
             c"setDrawableSize:",
             CGSize {
-                width: 1.0,
-                height: 1.0,
+                width: super::SHRUNK_DRAWABLE_SIDE,
+                height: super::SHRUNK_DRAWABLE_SIDE,
             },
         );
         true
@@ -474,7 +506,9 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
-    use super::{layer_op, HiddenBuffers, LayerOp, Step};
+    use super::{layer_op, plan_shrink, HiddenBuffers, LayerOp, Step, SHRUNK_DRAWABLE_SIDE};
+    use std::cell::Cell;
+    use std::sync::Mutex;
 
     #[test]
     fn hide_then_task_shrinks_once_while_app_hidden() {
@@ -528,6 +562,45 @@ mod tests {
         // Layer not shrinkable: shrunk() not called.
         assert!(!s.is_shrunk());
         assert!(s.request_hide());
+    }
+
+    #[test]
+    fn begin_shrink_task_never_shrinks_twice() {
+        let mut s = HiddenBuffers::new();
+        assert!(s.request_hide());
+        s.shrunk();
+        assert_eq!(s.begin_shrink_task(true), Step::None);
+    }
+
+    #[test]
+    fn plan_shrink_follows_the_hidden_probe_and_samples_it_outside_the_lock() {
+        let state = Mutex::new(HiddenBuffers::new());
+        state.lock().unwrap().request_hide();
+        let calls = Cell::new(0);
+        let probe = |answer: bool| {
+            calls.set(calls.get() + 1);
+            assert!(
+                state.try_lock().is_ok(),
+                "the hidden probe must run without the state lock held"
+            );
+            answer
+        };
+        assert_eq!(plan_shrink(&state, || probe(false)), LayerOp::None);
+        assert_eq!(calls.get(), 1);
+        assert!(
+            state.lock().unwrap().request_hide(),
+            "a refused shrink lets the next hide schedule again"
+        );
+        assert_eq!(
+            plan_shrink(&state, || probe(true)),
+            LayerOp::SetDrawableSizeOneByOne
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn shrunk_drawable_side_is_one_pixel() {
+        assert_eq!(SHRUNK_DRAWABLE_SIDE, 1.0);
     }
 
     #[test]
@@ -867,6 +940,267 @@ mod tests {
         );
     }
 
+    /// Production source of this module: comments stripped, cut at the first
+    /// test module.
+    fn module_code() -> String {
+        let mut code = strip_comments(include_str!("mac_hidden_buffers.rs"));
+        if let Some(t) = code.find("#[cfg(test)]") {
+            code.truncate(t);
+        }
+        code
+    }
+
+    fn squash(text: &str) -> String {
+        text.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// Whitespace-free text of the unique item starting at header, braces included.
+    fn item(code: &str, header: &str) -> String {
+        let (start, end) = body_of(code, Some(header));
+        squash(&code[start..=end])
+    }
+
+    /// The AppKit code cannot run on the Linux and Windows jobs, so the exact
+    /// tokens that carry each behaviour are pinned inside their own item. The
+    /// macOS job also runs them for real (macos_runtime_tests).
+    #[test]
+    fn appkit_tokens_are_pinned_inside_their_items() {
+        let code = module_code();
+        let pin = |header: &str, tokens: &[&str]| {
+            let body = item(&code, header);
+            for token in tokens {
+                let token = squash(token);
+                assert_eq!(
+                    body.matches(&token).count(),
+                    1,
+                    "{header}: expected exactly one {token}"
+                );
+            }
+        };
+
+        assert_eq!(
+            item(&code, "extern \"C\" fn will_unhide("),
+            "{super::restore_now_cached();}",
+            "will_unhide must do exactly one thing: restore"
+        );
+        pin(
+            "pub(crate) fn restore_now_cached(",
+            &["if let Some(view) = cached_view() { restore_view(view); }"],
+        );
+
+        let observer = "pub(super) fn install_unhide_observer(";
+        pin(
+            observer,
+            &[
+                "class_addMethod(cls, sel(c\"rusticdlApplicationWillUnhide:\"), will_unhide as *const c_void, c\"v@:@\".as_ptr(),)",
+                "observer, sel(c\"rusticdlApplicationWillUnhide:\"), name, std::ptr::null_mut(),",
+                "c\"NSApplicationWillUnhideNotification\".as_ptr()",
+                "sel(c\"addObserver:selector:name:object:\")",
+            ],
+        );
+        assert_eq!(
+            item(&code, observer).matches("c\"rusticdlApplicationWillUnhide:\"").count(),
+            2,
+            "the selector registered with class_addMethod and the one given to addObserver must be the same token"
+        );
+
+        pin(
+            "fn shrink_task(",
+            &[
+                "let op = plan_shrink(&STATE, platform::app_is_hidden);",
+                "if op != LayerOp::SetDrawableSizeOneByOne { return; }",
+                "if unsafe { platform::shrink_drawables(view) } {",
+                "state().shrunk();",
+                "if !platform::app_is_hidden() { restore_view(view); }",
+            ],
+        );
+        pin(
+            "fn plan_shrink(",
+            &[
+                "let app_hidden = app_is_hidden();",
+                "lock(state).begin_shrink_task(app_hidden)",
+                "layer_op(step)",
+            ],
+        );
+        pin(
+            "fn restore_view(",
+            &[
+                "let needed = state().take_restore();",
+                "if !needed { return; }",
+                "layer_op(Step::Restore) == LayerOp::SetDrawableSizeToBackingSize",
+                "platform::restore_drawables(view)",
+                "state().restored();",
+            ],
+        );
+        pin(
+            "pub(crate) fn restore_if_unhidden(",
+            &["if !state().is_shrunk() || platform::app_is_hidden() { return; }"],
+        );
+        pin(
+            "pub(super) unsafe fn shrink_drawables(",
+            &[
+                "width: super::SHRUNK_DRAWABLE_SIDE, height: super::SHRUNK_DRAWABLE_SIDE,",
+                "set_size(layer, c\"setDrawableSize:\",",
+            ],
+        );
+        pin(
+            "pub(super) unsafe fn restore_drawables(",
+            &[
+                "let bounds = send_rect(view, c\"bounds\");",
+                "send_size_to_size(view, c\"convertSizeToBacking:\", bounds.size)",
+                "set_size(layer, c\"setDrawableSize:\", backing);",
+            ],
+        );
+    }
+
+    /// A CGRect return needs objc_msgSend on arm64 and objc_msgSend_stret on
+    /// x86_64 (Lens R2-2). Pinned per arch block, because only one compiles.
+    #[test]
+    fn send_rect_uses_the_right_msgsend_per_arch() {
+        let code = module_code();
+        let body = item(&code, "unsafe fn send_rect(");
+        let arm = squash("#[cfg(target_arch = \"aarch64\")]");
+        let x86 = squash("#[cfg(target_arch = \"x86_64\")]");
+        let (arm_at, x86_at) = (body.find(&arm).unwrap(), body.find(&x86).unwrap());
+        assert_eq!(body.matches(&arm).count(), 1);
+        assert_eq!(body.matches(&x86).count(), 1);
+        assert!(arm_at < x86_at);
+        let arm_block = &body[arm_at..x86_at];
+        let x86_block = &body[x86_at..];
+        assert!(
+            arm_block.contains(&squash("unsafe extern \"C\" fn(Id, Sel) -> CGRect")),
+            "aarch64 returns the rect in registers: {arm_block}"
+        );
+        assert!(
+            arm_block.contains(&squash(
+                "std::mem::transmute(objc_msgSend as unsafe extern \"C\" fn())"
+            )),
+            "aarch64 calls objc_msgSend: {arm_block}"
+        );
+        assert!(
+            !arm_block.contains("stret"),
+            "aarch64 has no objc_msgSend_stret: {arm_block}"
+        );
+        for token in [
+            "fn objc_msgSend_stret();",
+            "unsafe extern \"C\" fn(*mut CGRect, Id, Sel)",
+            "std::mem::transmute(objc_msgSend_stret as unsafe extern \"C\" fn())",
+            "f(&mut rect, receiver, sel(selector));",
+        ] {
+            assert_eq!(
+                x86_block.matches(&squash(token)).count(),
+                1,
+                "x86_64 block needs {token}"
+            );
+        }
+        assert_eq!(
+            code.matches("objc_msgSend_stret").count(),
+            2,
+            "objc_msgSend_stret may appear only in the x86_64 block"
+        );
+    }
+
+    /// The call runs on every pass through its function: no return or ? before
+    /// it in its innermost block, and no block around it but macOS cfg blocks.
+    fn check_reachable(
+        file: &str,
+        source: &str,
+        enclosing: &str,
+        call: &str,
+    ) -> Result<(), String> {
+        let mut code = strip_comments(source);
+        if let Some(t) = code.find("#[cfg(test)]") {
+            code.truncate(t);
+        }
+        let (start, end) = body_of(&code, Some(enclosing));
+        let body = &code[start..end];
+        let at = body
+            .find(call)
+            .ok_or_else(|| format!("{file}: {call:?} not found in {enclosing:?}"))?;
+        let bytes = body.as_bytes();
+        let mut depth = 0usize;
+        let mut inner_start = None;
+        let mut k = at;
+        while k > 0 {
+            k -= 1;
+            match bytes[k] {
+                b'}' => depth += 1,
+                b'{' if depth > 0 => depth -= 1,
+                b'{' => {
+                    inner_start.get_or_insert(k + 1);
+                    if k > 0 && !body[..k].trim_end().ends_with(MACOS) {
+                        return Err(format!(
+                            "{file}: {call:?} in {enclosing:?} sits inside a block that is not a bare {MACOS} block"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let scope = &body[inner_start.unwrap_or(1)..at];
+        for early in ["return ", "return;", "?;", "?)", "?."] {
+            if scope.contains(early) {
+                return Err(format!(
+                    "{file}: {early:?} appears before {call:?} in {enclosing:?}, so the call can be skipped"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hide_and_show_calls_are_reachable() {
+        let sites: &[(&str, &str, &str, &str)] = &[
+            (
+                "src/tray.rs",
+                include_str!("tray.rs"),
+                "pub fn hide_main_window(",
+                "crate::mac_hidden_buffers::request_hide(window, cx);",
+            ),
+            (
+                "src/tray.rs",
+                include_str!("tray.rs"),
+                "pub fn show_main_window(",
+                "crate::mac_hidden_buffers::restore_now(window);",
+            ),
+            (
+                "src/app/tray_lifecycle.rs",
+                include_str!("app/tray_lifecycle.rs"),
+                "fn restore_main_window_now(",
+                "crate::mac_hidden_buffers::restore_now_cached();",
+            ),
+            (
+                "src/app/settings_actions.rs",
+                include_str!("app/settings_actions.rs"),
+                "fn on_window_activated(",
+                "crate::mac_hidden_buffers::restore_now(window);",
+            ),
+        ];
+        let failures: Vec<String> = sites
+            .iter()
+            .filter_map(|(f, s, e, c)| check_reachable(f, s, e, c).err())
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn check_reachable_rejects_skippable_calls() {
+        let early_return = "fn f() {\n    if x {\n        return;\n    }\n    #[cfg(target_os = \"macos\")]\n    crate::m::go();\n}\n";
+        let err = check_reachable("t.rs", early_return, "fn f(", "crate::m::go();");
+        assert!(err.unwrap_err().contains("\"return;\""));
+        let after_return = "fn f() -> bool {\n    #[cfg(target_os = \"macos\")]\n    {\n        return true;\n        crate::m::go();\n    }\n}\n";
+        let err = check_reachable("t.rs", after_return, "fn f(", "crate::m::go();");
+        assert!(err.unwrap_err().contains("\"return \""));
+        let in_if = "fn f() {\n    if x {\n        crate::m::go();\n    }\n}\n";
+        let err = check_reachable("t.rs", in_if, "fn f(", "crate::m::go();");
+        assert!(err.unwrap_err().contains("not a bare"));
+        let fine = "fn f() -> bool {\n    #[cfg(windows)]\n    {\n        return true;\n    }\n    #[cfg(target_os = \"macos\")]\n    {\n        crate::m::go();\n        true\n    }\n}\n";
+        assert_eq!(
+            check_reachable("t.rs", fine, "fn f(", "crate::m::go();"),
+            Ok(())
+        );
+    }
+
     #[test]
     fn strip_comments_drops_comments_but_keeps_strings() {
         let src = "a(); // b();\n/* c(); /* d(); */ e(); */\nlet u = \"http://x\"; f();";
@@ -875,5 +1209,216 @@ mod tests {
         assert!(!out.contains("c();") && !out.contains("e();"), "{out}");
         assert!(out.contains("let u = \"http://x\";"), "{out}");
         assert!(out.contains("a();") && out.contains("f();"), "{out}");
+    }
+}
+
+/// Real AppKit and Core Animation, run by the macOS CI job. No window server
+/// or GPU is needed: a layer-backed NSView holds a CAMetalLayer.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_runtime_tests {
+    use super::{platform, state, HiddenBuffers, Step, SHRUNK_DRAWABLE_SIDE};
+    use std::ffi::{c_char, c_void, CStr};
+    use std::ptr::NonNull;
+
+    type Id = *mut c_void;
+    type Sel = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct Size {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct Point {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct Rect {
+        origin: Point,
+        size: Size,
+    }
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn objc_msgSend();
+    }
+
+    // The framework's own constant, independent of the string the code under
+    // test registers for.
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        #[link_name = "NSApplicationWillUnhideNotification"]
+        static APPKIT_WILL_UNHIDE_NOTIFICATION: Id;
+    }
+
+    unsafe fn sel(name: &CStr) -> Sel {
+        sel_registerName(name.as_ptr())
+    }
+
+    unsafe fn class(name: &CStr) -> Id {
+        let class = objc_getClass(name.as_ptr());
+        assert!(!class.is_null(), "Objective-C class {name:?} is not loaded");
+        class
+    }
+
+    unsafe fn send(receiver: Id, selector: &CStr) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(receiver, sel(selector))
+    }
+
+    unsafe fn send_with_id(receiver: Id, selector: &CStr, arg: Id) {
+        let f: unsafe extern "C" fn(Id, Sel, Id) =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(receiver, sel(selector), arg);
+    }
+
+    unsafe fn send_with_bool(receiver: Id, selector: &CStr, arg: bool) {
+        let f: unsafe extern "C" fn(Id, Sel, bool) =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(receiver, sel(selector), arg);
+    }
+
+    unsafe fn drawable_size(layer: Id) -> Size {
+        let f: unsafe extern "C" fn(Id, Sel) -> Size =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(layer, sel(c"drawableSize"))
+    }
+
+    unsafe fn set_drawable_size(layer: Id, size: Size) {
+        let f: unsafe extern "C" fn(Id, Sel, Size) =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(layer, sel(c"setDrawableSize:"), size);
+    }
+
+    unsafe fn backing_size(view: Id, size: Size) -> Size {
+        let f: unsafe extern "C" fn(Id, Sel, Size) -> Size =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(view, sel(c"convertSizeToBacking:"), size)
+    }
+
+    unsafe fn new_view(frame: Rect) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel, Rect) -> Id =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(
+            send(class(c"NSView"), c"alloc"),
+            sel(c"initWithFrame:"),
+            frame,
+        )
+    }
+
+    unsafe fn post_notification(name: Id) {
+        let center = send(class(c"NSNotificationCenter"), c"defaultCenter");
+        let f: unsafe extern "C" fn(Id, Sel, Id, Id) =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(
+            center,
+            sel(c"postNotificationName:object:"),
+            name,
+            std::ptr::null_mut(),
+        );
+    }
+
+    /// A 640x480 pt layer-hosting view whose CAMetalLayer starts at the full
+    /// backing size, like a window GPUI has drawn into.
+    struct Fixture {
+        view: NonNull<c_void>,
+        layer: Id,
+        full: Size,
+    }
+
+    unsafe fn fixture() -> Fixture {
+        let view = new_view(Rect {
+            origin: Point { x: 10.0, y: 20.0 },
+            size: Size {
+                width: 640.0,
+                height: 480.0,
+            },
+        });
+        assert!(!view.is_null());
+        let layer = send(class(c"CAMetalLayer"), c"layer");
+        send_with_id(view, c"setLayer:", layer);
+        send_with_bool(view, c"setWantsLayer:", true);
+        assert_eq!(
+            send(view, c"layer"),
+            layer,
+            "the view must host the Metal layer"
+        );
+        let full = backing_size(
+            view,
+            Size {
+                width: 640.0,
+                height: 480.0,
+            },
+        );
+        assert!(
+            full.width >= 640.0
+                && full.height >= 480.0
+                && full.width / full.height == 640.0 / 480.0,
+            "unexpected backing size {full:?}"
+        );
+        set_drawable_size(layer, full);
+        Fixture {
+            view: NonNull::new(view).unwrap(),
+            layer,
+            full,
+        }
+    }
+
+    #[test]
+    fn shrink_sets_exactly_one_by_one_and_restore_sets_the_backing_size() {
+        unsafe {
+            let f = fixture();
+            assert!(platform::shrink_drawables(f.view));
+            assert_eq!(
+                drawable_size(f.layer),
+                Size {
+                    width: SHRUNK_DRAWABLE_SIDE,
+                    height: SHRUNK_DRAWABLE_SIDE
+                },
+                "shrunk layer must be exactly 1x1"
+            );
+            assert!(platform::restore_drawables(f.view));
+            assert_eq!(
+                drawable_size(f.layer),
+                f.full,
+                "restore must return the layer to the view's backing size, width and height not swapped"
+            );
+        }
+    }
+
+    #[test]
+    fn will_unhide_notification_restores_a_shrunk_layer() {
+        unsafe {
+            let f = fixture();
+            *state() = HiddenBuffers::new();
+            super::remember_view(Some(f.view));
+            {
+                let mut s = state();
+                assert!(s.request_hide());
+                assert_eq!(s.begin_shrink_task(true), Step::Shrink);
+            }
+            assert!(platform::shrink_drawables(f.view));
+            state().shrunk();
+            assert_eq!(drawable_size(f.layer).width, SHRUNK_DRAWABLE_SIDE);
+
+            platform::install_unhide_observer();
+            post_notification(APPKIT_WILL_UNHIDE_NOTIFICATION);
+
+            assert_eq!(
+                drawable_size(f.layer),
+                f.full,
+                "NSApplicationWillUnhideNotification must restore the drawables"
+            );
+            assert!(!state().is_shrunk());
+        }
     }
 }
