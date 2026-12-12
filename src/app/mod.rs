@@ -780,6 +780,8 @@ impl Render for DownloadApp {
             // window is hidden to the system tray.
             return div().id("download-app-root").size_full();
         }
+        #[cfg(target_os = "macos")]
+        crate::mac_hidden_buffers::restore_if_unhidden(window.window_handle(), cx);
         if self.extension_text_inputs_stale && self.filter == FilterKind::Settings {
             self.refresh_extension_text_inputs(window, cx);
         }

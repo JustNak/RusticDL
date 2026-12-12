@@ -310,6 +310,7 @@ impl DownloadApp {
         let shown = {
             cx.activate(true);
             if let Some(handle) = self.main_window {
+                crate::mac_hidden_buffers::request(false, handle, cx);
                 cx.defer(move |cx| {
                     cx.activate(true);
                     let _ = handle.update(cx, |_, window, _| {
