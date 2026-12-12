@@ -487,7 +487,7 @@ mod platform {
                 f(
                     objc_getClass(c"NSString".as_ptr()),
                     sel(c"stringWithUTF8String:"),
-                    c"NSApplicationWillUnhideNotification".as_ptr(),
+                    c"NSApplicationDidUnhideNotification".as_ptr(),
                 )
             };
             let f: unsafe extern "C" fn(Id, Sel, Id, Sel, Id, Id) =
