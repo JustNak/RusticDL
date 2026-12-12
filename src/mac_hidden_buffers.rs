@@ -630,7 +630,7 @@ mod tests {
             .find(header)
             .unwrap_or_else(|| panic!("enclosing item not found: {header}"));
         assert!(
-            code[at + header.len()..].find(header).is_none(),
+            !code[at + header.len()..].contains(header),
             "enclosing item is not unique: {header}"
         );
         let open = at + code[at..].find('{').expect("item body");
