@@ -417,8 +417,8 @@ mod platform {
             layer,
             c"setDrawableSize:",
             CGSize {
-                width: super::SHRUNK_DRAWABLE_SIDE,
-                height: super::SHRUNK_DRAWABLE_SIDE,
+                width: 0.0,
+                height: 0.0,
             },
         );
         true
