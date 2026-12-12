@@ -145,6 +145,35 @@ export interface AppearanceSettings {
    */
   accentColorLight?: string;
   accentColorDark?: string;
+  /**
+   * Theme the popup and Options page paint for each variant: the preset tokens
+   * the extension maps onto its CSS variables, as lowercase `#rrggbb`. Omitted
+   * for Customize (no fixed palette); the extension then keeps its own surfaces.
+   */
+  paletteLight?: ExtensionPalette;
+  paletteDark?: ExtensionPalette;
+}
+
+/** One theme variant for the extension (src/appearance.rs `extension_palette`). */
+export interface ExtensionPalette {
+  bg: string;
+  side: string;
+  surface: string;
+  border: string;
+  text: string;
+  muted: string;
+  accentText: string;
+  btnfg: string;
+  ok: string;
+  warn: string;
+  err: string;
+  hover: string;
+  rowsel: string;
+  navsel: string;
+  /** Switch OFF track (derived on the desktop). */
+  offTrack: string;
+  /** Switch OFF thumb (derived on the desktop). */
+  offThumb: string;
 }
 
 export interface ExtensionIntegrationSettings {

@@ -9,8 +9,6 @@ import { createDefaultExtensionSettings } from '../shared/defaultExtensionSettin
 import {
   APPEARANCE_STORAGE_KEY,
   applyExtensionAppearance,
-  DEFAULT_APPEARANCE_SETTINGS,
-  normalizeAppearanceSettings,
   watchColorScheme,
   readCachedAppearance,
 } from '../shared/appearance';
@@ -126,8 +124,12 @@ function readCaptureForm(base: ExtensionIntegrationSettings): ExtensionIntegrati
   };
 }
 
+/**
+ * Paint the background's last known appearance, offline or not ("using last
+ * known appearance"). A state without appearance leaves the page-load paint (and its cache) alone.
+ */
 function applyAppearanceFromState(state: PopupStateResponse) {
-  applyExtensionAppearance(state.appearanceSettings ?? DEFAULT_APPEARANCE_SETTINGS);
+  if (state.appearanceSettings) applyExtensionAppearance(state.appearanceSettings);
 }
 
 extsReset?.addEventListener('click', () => {
@@ -178,7 +180,7 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   const appearanceChange = changes[APPEARANCE_STORAGE_KEY];
   if (appearanceChange?.newValue) {
-    applyExtensionAppearance(normalizeAppearanceSettings(appearanceChange.newValue));
+    applyExtensionAppearance(appearanceChange.newValue);
   }
 });
 

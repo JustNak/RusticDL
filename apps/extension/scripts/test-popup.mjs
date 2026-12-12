@@ -165,7 +165,8 @@ try {
   test('B3 a passing named-preset accent is kept as sent, never adjusted', () => {
     const named = [
       ['#e5a63b', true], ['#8a5a00', false], ['#3fc1ba', true], ['#0a6c68', false], ['#8fa8ff', true], ['#2f54d6', false],
-      ['#d3a1d6', true], ['#7b3f7e', false], ['#6ac059', true], ['#296e1c', false], ['#e08a4f', true], ['#a8501c', false],
+      ['#d3a1d6', true], ['#7b3f7e', false], ['#6ac059', true], ['#296e1c', false], ['#e18b50', true], ['#a44c17', false],
+      ['#ff77b4', true], ['#b1086b', false], ['#9b8bfc', true], ['#41079d', false],
     ];
     for (const [hex, dark] of named) {
       const calls = applied(hex, dark);
@@ -197,7 +198,8 @@ try {
   test('Options guard: a named preset is kept as sent in both modes, Default stays #60a5fa', () => {
     const named = [
       ['#e5a63b', '#8a5a00'], ['#3fc1ba', '#0a6c68'], ['#8fa8ff', '#2f54d6'],
-      ['#d3a1d6', '#7b3f7e'], ['#6ac059', '#296e1c'], ['#e08a4f', '#a8501c'],
+      ['#d3a1d6', '#7b3f7e'], ['#6ac059', '#296e1c'], ['#e18b50', '#a44c17'],
+      ['#ff77b4', '#b1086b'], ['#9b8bfc', '#41079d'],
     ];
     for (const [dark, light] of named) {
       assert.equal(appearance.guardedOptionsAccent(dark, true), dark);

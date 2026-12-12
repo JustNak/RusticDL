@@ -1056,7 +1056,8 @@ mod tests {
         }
     }
 
-    /// (preset, dark, [accent_text, ink, ok, warn, err, hover], bold) from themes-v2/_gen/presets.py.
+    /// (preset, dark, [accent_text, ink, ok, warn, err, hover], bold) from themes-v2/_gen/presets.py,
+    /// plus Cerise and Indigo from design/bold-themes/THEMES.md and Copper's accent_text fix there.
     type ExtraRow = (ThemePreset, bool, [&'static str; 6], bool);
     const EXTRA_TOKENS: [ExtraRow; 18] = [
         (
@@ -1159,7 +1160,7 @@ mod tests {
             ThemePreset::Copper,
             true,
             [
-                "#E08A4F", "#22120A", "#6FC79A", "#E0B04C", "#F28B82", "#322923",
+                "#E18B50", "#22120A", "#6FC79A", "#E0B04C", "#F28B82", "#322923",
             ],
             true,
         ),
@@ -1167,7 +1168,7 @@ mod tests {
             ThemePreset::Copper,
             false,
             [
-                "#A8501C", "#FFFFFF", "#1B7F46", "#94600B", "#B42335", "#F0EFEE",
+                "#A44C17", "#FFFFFF", "#1B7F46", "#94600B", "#B42335", "#F0EFEE",
             ],
             true,
         ),
@@ -1819,7 +1820,9 @@ mod tests {
         (ThemePreset::Paper, "#8fa8ff", "#2f54d6"),
         (ThemePreset::Linen, "#d3a1d6", "#7b3f7e"),
         (ThemePreset::Moss, "#6ac059", "#296e1c"),
-        (ThemePreset::Copper, "#e08a4f", "#a8501c"),
+        // Copper's accent_text is the THEMES.md "Extension: full theme" fix
+        // (pressed-row accent text 4.5:1), not the PRESETS.md value.
+        (ThemePreset::Copper, "#e18b50", "#a44c17"),
         (ThemePreset::Cerise, "#ff77b4", "#b1086b"),
         (ThemePreset::Indigo, "#9b8bfc", "#41079d"),
     ];
@@ -1837,7 +1840,8 @@ mod tests {
                 assert_eq!(dto["accentColorDark"], dark_hex, "{preset:?} {theme:?}");
                 assert_eq!(dto["accentColorLight"], light_hex, "{preset:?} {theme:?}");
                 assert!(dto.get("accentColor").is_none(), "{preset:?} {dto}");
-                assert_eq!(dto.as_object().map(|o| o.len()), Some(3), "{dto}");
+                // theme, both accents, both palettes.
+                assert_eq!(dto.as_object().map(|o| o.len()), Some(5), "{dto}");
             }
         }
     }
@@ -1873,6 +1877,81 @@ mod tests {
         }
     }
 
+    /// The palette each preset sends, per variant, equals
+    /// apps/extension/scripts/fixtures/theme-palettes.json (generated from the
+    /// THEMES.md mockup values; the extension tests read the same file).
+    #[test]
+    fn extension_palette_matches_the_shared_fixture() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../apps/extension/scripts/fixtures/theme-palettes.json"
+        ))
+        .unwrap();
+        let named = [
+            (ThemePreset::Default, "default"),
+            (ThemePreset::GraphiteAmber, "graphite-amber"),
+            (ThemePreset::Harbor, "harbor"),
+            (ThemePreset::Paper, "paper"),
+            (ThemePreset::Linen, "linen"),
+            (ThemePreset::Moss, "moss"),
+            (ThemePreset::Copper, "copper"),
+            (ThemePreset::Cerise, "cerise"),
+            (ThemePreset::Indigo, "indigo"),
+        ];
+        assert_eq!(fixture["themes"].as_object().map(|o| o.len()), Some(9));
+        for (preset, name) in named {
+            let s = Settings {
+                theme_preset: Some(preset),
+                ..Settings::default()
+            };
+            let dto = appearance_settings_dto(&s);
+            for (dark, mode, key) in [
+                (true, "dark", "paletteDark"),
+                (false, "light", "paletteLight"),
+            ] {
+                let want = &fixture["themes"][name][mode]["palette"];
+                assert_eq!(want.as_object().map(|o| o.len()), Some(16), "{name} {mode}");
+                assert_eq!(
+                    extension_palette(&s, dark).as_ref(),
+                    Some(want),
+                    "{name} {mode}"
+                );
+                assert_eq!(&dto[key], want, "{name} {mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn extension_palette_switch_colours_are_the_mockup_derivation() {
+        let s = |preset| Settings {
+            theme_preset: Some(preset),
+            ..Settings::default()
+        };
+        // Copper dark: mix(#1A1410, #F3EAE3, 0.50) = #867F7A (134.5 -> 0x86 and 121.5 -> 0x7A: ties to even),
+        // thumb = text. Copper light: mix(#FDFAF8, #241811, 0.55) = #867E79, thumb = surface.
+        let dark = extension_palette(&s(ThemePreset::Copper), true).unwrap();
+        assert_eq!(dark["offTrack"], "#867f7a");
+        assert_eq!(dark["offThumb"], "#f3eae3");
+        let light = extension_palette(&s(ThemePreset::Copper), false).unwrap();
+        assert_eq!(light["offTrack"], "#867e79");
+        assert_eq!(light["offThumb"], "#ffffff");
+        // Half-away rounding would give 0x010203.
+        assert_eq!(mix_hex_ties_even(0x000000, 0x010305, 0.5), 0x000202);
+    }
+
+    #[test]
+    fn customize_sends_no_palette() {
+        let s = Settings {
+            theme_preset: Some(ThemePreset::Custom),
+            accent_preset: AccentPreset::Rose,
+            ..Settings::default()
+        };
+        assert_eq!(extension_palette(&s, true), None);
+        assert_eq!(extension_palette(&s, false), None);
+        let dto = appearance_settings_dto(&s);
+        assert!(dto.get("paletteLight").is_none(), "{dto}");
+        assert!(dto.get("paletteDark").is_none(), "{dto}");
+    }
+
     #[test]
     fn extension_dto_omits_both_accents_for_the_default_preset() {
         let mut s = Settings {
@@ -1884,7 +1963,10 @@ mod tests {
             assert_eq!(extension_accent_hex(&s, true), None);
             assert_eq!(extension_accent_hex(&s, false), None);
             let dto = appearance_settings_dto(&s);
-            assert_eq!(dto.as_object().map(|o| o.len()), Some(1), "{dto}");
+            // theme and both palettes (Default's own tokens), no accents.
+            assert_eq!(dto.as_object().map(|o| o.len()), Some(3), "{dto}");
+            assert!(dto.get("paletteLight").is_some(), "{dto}");
+            assert!(dto.get("paletteDark").is_some(), "{dto}");
             assert!(dto.get("accentColorLight").is_none(), "{dto}");
             assert!(dto.get("accentColorDark").is_none(), "{dto}");
         }
@@ -1962,7 +2044,62 @@ pub fn appearance_settings_dto(settings: &Settings) -> serde_json::Value {
     if let Some(accent) = extension_accent_hex(settings, true) {
         dto["accentColorDark"] = serde_json::Value::String(accent);
     }
+    if let Some(palette) = extension_palette(settings, false) {
+        dto["paletteLight"] = palette;
+    }
+    if let Some(palette) = extension_palette(settings, true) {
+        dto["paletteDark"] = palette;
+    }
     dto
+}
+
+/// Theme the extension popup and options pages paint for one variant
+/// (design/bold-themes/THEMES.md "Extension: full theme"): the preset tokens
+/// the 19-token mapping reads, as lowercase `#rrggbb`, plus the two switch
+/// colours the mockup derives. `None` for Customize, which has no fixed palette
+/// (the extension keeps today's surfaces and takes the accent only).
+pub fn extension_palette(settings: &Settings, is_dark: bool) -> Option<serde_json::Value> {
+    let t = match settings.active_preset() {
+        ThemePreset::Custom => return None,
+        preset => preset_tokens(preset, is_dark)?,
+    };
+    let hex = |c: u32| serde_json::Value::String(format!("#{c:06x}"));
+    // Switch OFF track: bg mixed toward text (0.50 dark, 0.55 light); OFF thumb:
+    // text on dark, surface on light. Rounded like the mockup generator.
+    let off_track = mix_hex_ties_even(t.bg, t.text, if is_dark { 0.50 } else { 0.55 });
+    let off_thumb = if is_dark { t.text } else { t.surface };
+    Some(serde_json::json!({
+        "bg": hex(t.bg),
+        "side": hex(t.side),
+        "surface": hex(t.surface),
+        "border": hex(t.border),
+        "text": hex(t.text),
+        "muted": hex(t.muted),
+        "accentText": hex(t.accent_text),
+        "btnfg": hex(t.btnfg),
+        "ok": hex(t.ok),
+        "warn": hex(t.warn),
+        "err": hex(t.err),
+        "hover": hex(t.hover),
+        "rowsel": hex(t.rowsel),
+        "navsel": hex(t.navsel),
+        "offTrack": hex(off_track),
+        "offThumb": hex(off_thumb),
+    }))
+}
+
+/// `a` mixed `t` of the way toward `b` per channel, rounded half to even (the
+/// mockup generator's Python `round`), so the extension's derived switch
+/// colours equal the mockup values exactly.
+fn mix_hex_ties_even(a: u32, b: u32, t: f64) -> u32 {
+    let m = |shift: u32| {
+        let (x, y) = (
+            f64::from((a >> shift) & 0xFF),
+            f64::from((b >> shift) & 0xFF),
+        );
+        ((x * (1.0 - t) + y * t).round_ties_even() as u32) & 0xFF
+    };
+    (m(16) << 16) | (m(8) << 8) | m(0)
 }
 
 /// Accent the extension popup takes from the desktop, as `#rrggbb`:

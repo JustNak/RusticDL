@@ -1,7 +1,8 @@
 /**
  * Synchronous FOUC guard for popup/options pages.
  * Reads the same localStorage key written by applyExtensionAppearance().
- * The build bundles this file with `accentGuard.ts` (the one shared accent rule) into a classic script.
+ * The build bundles this file with `accentGuard.ts` (the one shared accent rule) and
+ * `themePalette.ts` (the full-theme mapping) into a classic script.
  * Cache is last-known desktop appearance (no network / native messaging here).
  */
 import {
@@ -10,6 +11,7 @@ import {
   guardedPopupAccent,
   readableForegroundForHex,
 } from './accentGuard';
+import { normalizePalette, paintPalette } from './themePalette';
 
 (function () {
   const CACHE_KEY = 'rusticdl-appearance';
@@ -28,6 +30,8 @@ import {
       theme: normalizeTheme(settings && settings.theme),
       accentColorLight: desktopAccentColor(settings && settings.accentColorLight),
       accentColorDark: desktopAccentColor(settings && settings.accentColorDark),
+      paletteLight: normalizePalette(settings && settings.paletteLight),
+      paletteDark: normalizePalette(settings && settings.paletteDark),
     };
   }
 
@@ -84,4 +88,7 @@ import {
     root.style.removeProperty('--popup-focus-ring');
     root.style.removeProperty('--popup-accent-contrast');
   }
+
+  // Full theme over the accent-only values (the cache holds what the page last painted).
+  paintPalette(root, dark ? settings.paletteDark : settings.paletteLight);
 })();
