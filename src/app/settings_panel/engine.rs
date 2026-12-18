@@ -422,7 +422,7 @@ mod tests {
             "advanced_header is built before the Advanced bay"
         );
         let header = &src[header_start..advanced];
-        assert!(header.contains(".id("engine-advanced-toggle")"));
+        assert!(header.contains(r#".id("engine-advanced-toggle")"#));
         assert!(header.contains("IconName::ChevronRight"));
         assert!(header.contains("IconName::ChevronDown"));
         assert!(header.contains("this.toggle_engine_advanced(cx);"));
