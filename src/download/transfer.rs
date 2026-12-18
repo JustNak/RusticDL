@@ -792,7 +792,9 @@ Accept-Ranges: bytes\r\n\
             "src/download/multi.rs must keep the real fallback toast"
         );
         assert!(
-            multi.contains("(ctx.on_progress)(TransferEvent::Toast(MULTI_FALLBACK_TOAST.to_string()));"),
+            multi.contains(
+                "(ctx.on_progress)(TransferEvent::Toast(MULTI_FALLBACK_TOAST.to_string()));"
+            ),
             "src/download/multi.rs must still send MULTI_FALLBACK_TOAST"
         );
     }

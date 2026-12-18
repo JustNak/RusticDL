@@ -2,7 +2,7 @@ use gpui::{
     div, prelude::FluentBuilder, px, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled,
 };
-use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt};
 
 use super::super::widgets::{
     field_hint, settings_bays, settings_field_label, settings_input_with_reset, SettingsBay,
@@ -356,7 +356,10 @@ mod tests {
             ENGINE_BUDGET_WARNING,
             "Max concurrent × multi segments exceeds total connections. Segments will queue on budget."
         );
-        assert_eq!(engine_budget_warning(u32::MAX, 16, 256), Some(ENGINE_BUDGET_WARNING));
+        assert_eq!(
+            engine_budget_warning(u32::MAX, 16, 256),
+            Some(ENGINE_BUDGET_WARNING)
+        );
     }
 
     fn production(src: &str) -> &str {
@@ -366,7 +369,9 @@ mod tests {
     #[test]
     fn engine_panel_shows_everyday_controls_and_collapsed_advanced() {
         let src = production(include_str!("engine.rs"));
-        let limits = src.find("SettingsBay::new(\"Limits\")").expect("Limits bay");
+        let limits = src
+            .find("SettingsBay::new(\"Limits\")")
+            .expect("Limits bay");
         let advanced = src
             .find("SettingsBay::untitled()")
             .expect("Advanced disclosure bay");
@@ -377,7 +382,10 @@ mod tests {
             "settings_field_label(\"Speed limit (KiB/s)\", cx)",
             "\"multi-conn\",\n                        \"Multi-connection\",",
         ] {
-            assert!(everyday.contains(label), "everyday view must contain {label:?}");
+            assert!(
+                everyday.contains(label),
+                "everyday view must contain {label:?}"
+            );
         }
         for label in [
             "\"Auto-retry attempts\"",
@@ -412,7 +420,10 @@ mod tests {
         assert!(!src.contains("Brief bursts"));
         assert!(!src.contains("Use parallel Range requests for large files."));
         assert!(!src.contains("SettingsBay::new(\"Connections\")"));
-        assert!(!src.contains('\u{2014}'), "no em dashes in engine settings copy");
+        assert!(
+            !src.contains('\u{2014}'),
+            "no em dashes in engine settings copy"
+        );
     }
 
     #[test]

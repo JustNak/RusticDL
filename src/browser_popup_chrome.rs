@@ -161,7 +161,11 @@ mod tests {
             assert_eq!(position.x, gpui::px(MACOS_TRAFFIC_LIGHT_X));
             assert_eq!(position.y, gpui::px(macos_traffic_light_y(bar_h)));
             let center = macos_traffic_light_y(bar_h) + MACOS_TRAFFIC_LIGHT_FRAME_H / 2.0;
-            assert_eq!(center, bar_h / 2.0, "traffic lights centered in {bar_h} pt bar");
+            assert_eq!(
+                center,
+                bar_h / 2.0,
+                "traffic lights centered in {bar_h} pt bar"
+            );
         }
         // The old gpui-component default left the center at 9 + 7 = 16 pt.
         assert_eq!(9.0 + MACOS_TRAFFIC_LIGHT_FRAME_H / 2.0, 16.0);
@@ -179,7 +183,7 @@ mod tests {
         let popup = include_str!("prompt_window/open.rs");
         assert!(
             popup.contains(
-                "traffic_light_position: Some(crate::browser_popup_chrome::macos_traffic_light_position(\n                    crate::browser_popup_chrome::POPUP_TITLE_BAR_H,\n                )),"
+                "traffic_light_position: Some(\n                    crate::browser_popup_chrome::macos_traffic_light_position(\n                        crate::browser_popup_chrome::POPUP_TITLE_BAR_H,\n                    ),\n                ),"
             ),
             "prompt_window/open.rs must set traffic_light_position from macos_traffic_light_position(POPUP_TITLE_BAR_H)"
         );
