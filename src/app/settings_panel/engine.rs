@@ -35,9 +35,11 @@ pub(crate) fn parse_speed_limit_input(raw: &str) -> u32 {
 }
 
 /// True when the Speed limit field holds the default (unlimited), written as
-/// "Unlimited", "0", or left empty.
+/// "Unlimited" (any case), "0", or left empty. Unparseable text such as "abc"
+/// is not the default, so its reset button stays visible.
 fn speed_limit_is_default(raw: &str) -> bool {
-    parse_speed_limit_input(raw) == 0
+    let text = raw.trim();
+    text.is_empty() || text == "0" || text.eq_ignore_ascii_case(SPEED_LIMIT_UNLIMITED)
 }
 
 pub(crate) const ENGINE_BUDGET_WARNING: &str =
@@ -342,9 +344,22 @@ mod tests {
         assert_eq!(parse_speed_limit_input("-5"), 0);
         assert_eq!(parse_speed_limit_input("1.5"), 0);
         assert_eq!(parse_speed_limit_input("4294967296"), 0);
-        assert!(speed_limit_is_default("0"));
-        assert!(speed_limit_is_default("Unlimited"));
-        assert!(!speed_limit_is_default("1"));
+    }
+
+    #[test]
+    fn speed_limit_reset_button_hides_only_for_default_text() {
+        for default in ["", "   ", "0", " 0 ", "Unlimited", "unlimited", " UNLIMITED "] {
+            assert!(
+                speed_limit_is_default(default),
+                "{default:?} is the default speed limit"
+            );
+        }
+        for custom in ["abc", "-5", "1.5", "4294967296", "500", "1"] {
+            assert!(
+                !speed_limit_is_default(custom),
+                "{custom:?} is not the default speed limit"
+            );
+        }
     }
 
     #[test]
@@ -364,7 +379,7 @@ mod tests {
 
     fn production(src: &str) -> String {
         src.replace("\r\n", "\n")
-            .split("#[cfg(test)]")
+            .split("\n#[cfg(test)]")
             .next()
             .expect("production code")
             .to_string()
@@ -425,7 +440,18 @@ mod tests {
         assert!(header.contains(r#".id("engine-advanced-toggle")"#));
         assert!(header.contains("IconName::ChevronRight"));
         assert!(header.contains("IconName::ChevronDown"));
-        assert!(header.contains("this.toggle_engine_advanced(cx);"));
+        assert!(
+            header.contains(
+                ".on_click(cx.listener(|this, _, _, cx| this.toggle_engine_advanced(cx)))"
+            ),
+            "clicking the Advanced header must toggle it"
+        );
+        assert!(
+            header.contains(
+                ".on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {")
+                && header.contains("this.toggle_engine_advanced(cx);"),
+            "Enter or Space on the Advanced header must toggle it"
+        );
     }
 
     #[test]
