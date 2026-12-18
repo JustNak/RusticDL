@@ -781,13 +781,19 @@ Accept-Ranges: bytes\r\n\
             );
         }
         let transfer = include_str!("transfer.rs").replace("\r\n", "\n");
-        let transfer = transfer.split("\n#[cfg(test)]").next().expect("production code");
+        let transfer = transfer
+            .split("\n#[cfg(test)]")
+            .next()
+            .expect("production code");
         assert!(
             transfer.contains("active_connections: plan.visibility_connections(),"),
             "src/download/transfer.rs must still publish the planned connection count"
         );
         let multi = include_str!("multi.rs").replace("\r\n", "\n");
-        let multi = multi.split("\n#[cfg(test)]").next().expect("production code");
+        let multi = multi
+            .split("\n#[cfg(test)]")
+            .next()
+            .expect("production code");
         assert!(
             multi.contains(
                 "const MULTI_FALLBACK_TOAST: &str = \"Fell back to a single connection.\";"
