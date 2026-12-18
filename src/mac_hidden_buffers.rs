@@ -166,25 +166,29 @@ fn request_hide_cached(handle: gpui::AnyWindowHandle, cx: &gpui::App) {
 
 #[cfg(target_os = "macos")]
 fn shrink_task(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) {
-    let op = plan_shrink(&STATE, platform::app_is_hidden);
+    let view = match cached_view() {
+        Some(view) => Some(view),
+        None => handle
+            .update(cx, |_, window, _| platform::ns_view(window))
+            .ok()
+            .flatten(),
+    };
+    let op = plan_shrink(&STATE, || match view {
+        Some(view) => unsafe { platform::view_is_hidden(view) },
+        None => platform::app_is_hidden(),
+    });
     debug_assert_ne!(op, LayerOp::SetDrawableSizeToBackingSize);
     if op != LayerOp::SetDrawableSizeOneByOne {
         return;
     }
-    let view = match cached_view() {
-        Some(view) => view,
-        None => {
-            let Ok(Some(view)) = handle.update(cx, |_, window, _| platform::ns_view(window)) else {
-                return;
-            };
-            view
-        }
+    let Some(view) = view else {
+        return;
     };
     if unsafe { platform::shrink_drawables(view) } {
         state().shrunk();
-        // The app may have been unhidden between the isHidden sample and the
-        // shrink. If so, undo the shrink now instead of waiting for a frame.
-        if !platform::app_is_hidden() {
+        // The window may have been shown or unhidden between the hidden sample
+        // and the shrink. If so, undo the shrink now instead of waiting for a frame.
+        if !unsafe { platform::view_is_hidden(view) } {
             restore_view(view);
         }
     }
@@ -216,12 +220,13 @@ pub(crate) fn restore_now_cached() {
 pub(crate) fn restore_if_unhidden(window: &gpui::Window) {
     let view = platform::ns_view(window);
     remember_view(view);
-    if !state().is_shrunk() || platform::app_is_hidden() {
+    let Some(view) = view else {
+        return;
+    };
+    if !state().is_shrunk() || unsafe { platform::view_is_hidden(view) } {
         return;
     }
-    if let Some(view) = view {
-        restore_view(view);
-    }
+    restore_view(view);
 }
 
 /// Register the NSApplicationWillUnhideNotification observer once, so Cmd-Tab,
@@ -387,6 +392,27 @@ mod platform {
             let app = send_id(class, c"sharedApplication");
             !app.is_null() && send_bool(app, c"isHidden")
         }
+    }
+
+    /// Whether the main window backing `view` is hidden: either the entire
+    /// application is hidden (Cmd+H -> `[NSApp isHidden]`) or the main window
+    /// itself was ordered out for close-to-background (`![[view window] isVisible]`).
+    ///
+    /// # Safety
+    /// `view` must be a live `NSView`, called on the main thread.
+    pub(super) unsafe fn view_is_hidden(view: NonNull<c_void>) -> bool {
+        if app_is_hidden() {
+            return true;
+        }
+        let view = view.as_ptr();
+        if !responds_to(view, c"window") {
+            return false;
+        }
+        let win = send_id(view, c"window");
+        if win.is_null() || !responds_to(win, c"isVisible") {
+            return false;
+        }
+        !send_bool(win, c"isVisible")
     }
 
     /// Everything the restore needs: a Metal layer that takes setDrawableSize:,
@@ -1007,11 +1033,19 @@ mod tests {
         pin(
             "fn shrink_task(",
             &[
-                "let op = plan_shrink(&STATE, platform::app_is_hidden);",
+                "let op = plan_shrink(&STATE, || match view { Some(view) => unsafe { platform::view_is_hidden(view) }, None => platform::app_is_hidden(), });",
                 "if op != LayerOp::SetDrawableSizeOneByOne { return; }",
                 "if unsafe { platform::shrink_drawables(view) } {",
                 "state().shrunk();",
-                "if !platform::app_is_hidden() { restore_view(view); }",
+                "if !unsafe { platform::view_is_hidden(view) } { restore_view(view); }",
+            ],
+        );
+        pin(
+            "pub(super) unsafe fn view_is_hidden(",
+            &[
+                "if app_is_hidden() { return true; }",
+                "let win = send_id(view, c\"window\");",
+                "!send_bool(win, c\"isVisible\")",
             ],
         );
         pin(
@@ -1034,7 +1068,7 @@ mod tests {
         );
         pin(
             "pub(crate) fn restore_if_unhidden(",
-            &["if !state().is_shrunk() || platform::app_is_hidden() { return; }"],
+            &["if !state().is_shrunk() || unsafe { platform::view_is_hidden(view) } { return; }"],
         );
         pin(
             "pub(super) unsafe fn shrink_drawables(",
@@ -1419,6 +1453,49 @@ mod macos_runtime_tests {
                 "NSApplicationWillUnhideNotification must restore the drawables"
             );
             assert!(!state().is_shrunk());
+        }
+    }
+
+    #[test]
+    fn view_is_hidden_detects_ordered_out_window_when_app_is_not_hidden() {
+        unsafe {
+            let _ = send(class(c"NSApplication"), c"sharedApplication");
+            let alloc = send(class(c"NSWindow"), c"alloc");
+            assert!(!alloc.is_null());
+            let rect = Rect {
+                origin: Point { x: 0.0, y: 0.0 },
+                size: Size {
+                    width: 400.0,
+                    height: 300.0,
+                },
+            };
+            let init: unsafe extern "C" fn(Id, Sel, Rect, usize, usize, i8) -> Id =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let win = init(
+                alloc,
+                sel(c"initWithContentRect:styleMask:backing:defer:"),
+                rect,
+                1 | 2,
+                2,
+                1,
+            );
+            assert!(!win.is_null());
+            send_with_bool(win, c"setReleasedWhenClosed:", false);
+            let content_view = send(win, c"contentView");
+            assert!(!content_view.is_null());
+            send_with_id(win, c"orderOut:", std::ptr::null_mut());
+            assert!(
+                !platform::app_is_hidden(),
+                "app itself is not hidden when only the window is ordered out"
+            );
+            assert!(
+                platform::view_is_hidden(NonNull::new(content_view).unwrap()),
+                "ordered-out window must still count as hidden so drawables shrink"
+            );
+            let close_f: unsafe extern "C" fn(Id, Sel) =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            close_f(win, sel(c"close"));
+            close_f(win, sel(c"release"));
         }
     }
 }
