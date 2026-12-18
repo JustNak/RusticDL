@@ -414,8 +414,18 @@ mod tests {
             warn < gate,
             "budget warning must render outside the collapsed Advanced content"
         );
-        assert!(adv.contains("IconName::ChevronRight"));
-        assert!(adv.contains("IconName::ChevronDown"));
+        let header_start = src
+            .find("let advanced_header = h_flex()")
+            .expect("advanced_header definition");
+        assert!(
+            header_start < advanced,
+            "advanced_header is built before the Advanced bay"
+        );
+        let header = &src[header_start..advanced];
+        assert!(header.contains(".id("engine-advanced-toggle")"));
+        assert!(header.contains("IconName::ChevronRight"));
+        assert!(header.contains("IconName::ChevronDown"));
+        assert!(header.contains("this.toggle_engine_advanced(cx);"));
     }
 
     #[test]
