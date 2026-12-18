@@ -25,9 +25,6 @@ pub enum TransferPlanReason {
     MultiDisabled,
 }
 
-pub const LARGE_FILE_MULTI_UNAVAILABLE_TOAST: &str =
-    "Multi-connection unavailable for this large file; using a single connection.";
-
 impl TransferPlanReason {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -58,12 +55,6 @@ pub struct TransferPlan {
     pub reason: TransferPlanReason,
 }
 
-#[derive(Debug, Clone)]
-pub struct VisibilityUpdate {
-    pub tick: ProgressTick,
-    pub toast: Option<String>,
-}
-
 impl TransferPlan {
     pub fn to_commit_identity(self) -> CommitIdentity {
         CommitIdentity {
@@ -88,27 +79,9 @@ impl TransferPlan {
         }
     }
 
-    pub fn to_visibility_update(
-        self,
-        size: Option<u64>,
-        multi_min_bytes: u64,
-        existing_reason: Option<&str>,
-    ) -> VisibilityUpdate {
-        let mut tick = ProgressTick::default();
-        if self.chosen == TransferMode::Single {
-            tick.active_connections = Some(1);
-        }
-        let toast = if matches!(
-            self.reason,
-            TransferPlanReason::RangesUnknown | TransferPlanReason::RangesUnsupported
-        ) && size.is_some_and(|n| n >= multi_min_bytes)
-            && existing_reason != Some(self.reason.as_str())
-        {
-            Some(LARGE_FILE_MULTI_UNAVAILABLE_TOAST.into())
-        } else {
-            None
-        };
-        VisibilityUpdate { tick, toast }
+    /// Connection count published right after planning (`None` leaves it as is).
+    fn visibility_connections(self) -> Option<u32> {
+        (self.chosen == TransferMode::Single).then_some(1)
     }
 }
 
@@ -215,7 +188,6 @@ pub async fn run_transfer(mut ctx: TransferContext) -> Result<DownloadOutcome, D
         ctx.multi_min_bytes,
         ctx.multi_connection_enabled,
     );
-    let existing_reason = ctx.job.fallback_reason.clone();
     if let Some(reason) = plan.fallback_reason() {
         ctx.job.fallback_reason = Some(reason.to_string());
     }
@@ -223,13 +195,10 @@ pub async fn run_transfer(mut ctx: TransferContext) -> Result<DownloadOutcome, D
         .commit(&mut ctx.job, plan.to_commit_identity())
         .await
         .map_err(|message| download_error(FailureCategory::Internal, message, false))?;
-    let size = known_size(&ctx.job, preflight.as_ref());
-    let visibility =
-        plan.to_visibility_update(size, ctx.multi_min_bytes, existing_reason.as_deref());
-    (ctx.on_progress)(TransferEvent::Tick(visibility.tick));
-    if let Some(toast) = visibility.toast {
-        (ctx.on_progress)(TransferEvent::Toast(toast));
-    }
+    (ctx.on_progress)(TransferEvent::Tick(ProgressTick {
+        active_connections: plan.visibility_connections(),
+        ..Default::default()
+    }));
 
     // v1 map missing/inconsistent: never invent Range from metadata_len or a fresh partition.
     if plan.reason.is_resume_required() {
@@ -693,12 +662,7 @@ mod tests {
             fallback_reason_label("multi_disabled"),
             "Multi-connection disabled"
         );
-        let patch = plan.to_visibility_update(Some(10 * 1024 * 1024), 5 * 1024 * 1024, None);
-        assert!(
-            patch.toast.is_none(),
-            "user-disabled multi must not fire the unavailable toast"
-        );
-        assert_eq!(patch.tick.active_connections, Some(1));
+        assert_eq!(plan.visibility_connections(), Some(1));
     }
 
     #[test]
@@ -777,33 +741,17 @@ Accept-Ranges: bytes\r\n\
     }
 
     #[test]
-    fn visibility_large_file_ranges_unsupported_toasts_once() {
+    fn visibility_large_file_ranges_unsupported_publishes_single_connection() {
         let job = sample_job();
         let pf = preflight(Some(8 * 1024 * 1024), Some(false));
         let plan = plan_transfer(&job, Some(&pf), 5 * 1024 * 1024, true);
-        let patch = plan.to_visibility_update(Some(8 * 1024 * 1024), 5 * 1024 * 1024, None);
         assert_eq!(plan.reason, TransferPlanReason::RangesUnsupported);
         assert_eq!(
             plan.to_commit_identity().transfer_mode,
             Some(TransferMode::Single)
         );
         assert_eq!(plan.fallback_reason(), Some("ranges_unsupported"));
-        assert_eq!(
-            patch.toast.as_deref(),
-            Some(LARGE_FILE_MULTI_UNAVAILABLE_TOAST)
-        );
-        assert_eq!(patch.tick.active_connections, Some(1));
-    }
-
-    #[test]
-    fn visibility_small_file_ranges_unsupported_no_toast() {
-        let job = sample_job();
-        let pf = preflight(Some(1024), Some(false));
-        let plan = plan_transfer(&job, Some(&pf), 5 * 1024 * 1024, true);
-        let patch = plan.to_visibility_update(Some(1024), 5 * 1024 * 1024, None);
-        assert_eq!(plan.reason, TransferPlanReason::RangesUnsupported);
-        assert_eq!(plan.fallback_reason(), Some("ranges_unsupported"));
-        assert!(patch.toast.is_none());
+        assert_eq!(plan.visibility_connections(), Some(1));
     }
 
     #[test]
@@ -811,34 +759,46 @@ Accept-Ranges: bytes\r\n\
         let job = sample_job();
         let pf = preflight(Some(1024), Some(true));
         let plan = plan_transfer(&job, Some(&pf), 5 * 1024 * 1024, true);
-        let patch = plan.to_visibility_update(Some(1024), 5 * 1024 * 1024, None);
         assert_eq!(plan.reason, TransferPlanReason::BelowMinSize);
         assert_eq!(plan.fallback_reason(), Some("below_multi_min_bytes"));
-        assert!(patch.toast.is_none());
     }
 
     #[test]
-    fn visibility_same_reason_already_set_skips_toast() {
-        let job = sample_job();
-        let pf = preflight(Some(8 * 1024 * 1024), Some(false));
-        let plan = plan_transfer(&job, Some(&pf), 5 * 1024 * 1024, true);
-        let first = plan.to_visibility_update(Some(8 * 1024 * 1024), 5 * 1024 * 1024, None);
-        assert_eq!(
-            first.toast.as_deref(),
-            Some(LARGE_FILE_MULTI_UNAVAILABLE_TOAST)
+    fn multi_unavailable_info_toast_is_removed_from_transfer_sources() {
+        for (path, src) in [
+            ("src/download/transfer.rs", include_str!("transfer.rs")),
+            ("src/download/multi.rs", include_str!("multi.rs")),
+        ] {
+            let production = src.split("#[cfg(test)]").next().expect("production code");
+            assert!(
+                !production.contains("Multi-connection unavailable for this large file"),
+                "{path} must not emit the multi-connection info toast"
+            );
+            assert!(
+                !src.contains("LARGE_FILE_MULTI_UNAVAILABLE_TOAST"),
+                "{path} must not keep the removed toast constant"
+            );
+        }
+        let transfer = include_str!("transfer.rs");
+        assert!(
+            transfer.contains("active_connections: plan.visibility_connections(),"),
+            "src/download/transfer.rs must still publish the planned connection count"
         );
-        let second = plan.to_visibility_update(
-            Some(8 * 1024 * 1024),
-            5 * 1024 * 1024,
-            plan.fallback_reason(),
+        let multi = include_str!("multi.rs");
+        assert!(
+            multi.contains(
+                "const MULTI_FALLBACK_TOAST: &str = \"Fell back to a single connection.\";"
+            ),
+            "src/download/multi.rs must keep the real fallback toast"
         );
-        assert_eq!(plan.fallback_reason(), Some("ranges_unsupported"));
-        assert!(second.toast.is_none(), "retry/resume must not re-toast");
-        assert_eq!(second.tick.active_connections, Some(1));
+        assert!(
+            multi.contains("(ctx.on_progress)(TransferEvent::Toast(MULTI_FALLBACK_TOAST.to_string()));"),
+            "src/download/multi.rs must still send MULTI_FALLBACK_TOAST"
+        );
     }
 
     #[tokio::test]
-    async fn run_transfer_large_file_without_ranges_toasts_once() {
+    async fn run_transfer_large_file_without_ranges_emits_no_toast() {
         let body = vec![b'x'; 64];
         let head = format!(
             "HTTP/1.1 200 OK\r\n\
@@ -881,8 +841,15 @@ Content-Length: {}\r\n\
                 _ => None,
             })
             .collect();
-        assert_eq!(toasts.len(), 1, "toast must be one-shot, got {toasts:?}");
-        assert_eq!(toasts[0], LARGE_FILE_MULTI_UNAVAILABLE_TOAST);
+        assert!(
+            toasts.is_empty(),
+            "large file without ranges must not toast, got {toasts:?}"
+        );
+        assert!(progress.events().iter().any(|event| matches!(
+            event,
+            TransferEvent::Tick(tick) if tick.active_connections == Some(1)
+        )));
+        assert_eq!(std::fs::read(&target).expect("final file"), body);
         assert!(progress
             .snapshots()
             .iter()

@@ -1,6 +1,8 @@
 mod appearance;
 mod browser;
 mod engine;
+
+pub(crate) use engine::{parse_speed_limit_input, speed_limit_input_text, SPEED_LIMIT_UNLIMITED};
 mod general;
 mod system;
 

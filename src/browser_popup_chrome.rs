@@ -17,6 +17,33 @@ use gpui_component::{h_flex, ActiveTheme, StyledExt};
 use gpui_component::{Icon, IconName, Sizable};
 
 pub const POPUP_TITLE_BAR_H: f32 = 34.0;
+
+/// Height of the AppKit standard window button frame (close/miniaturize/zoom).
+/// GPUI 0.2.2 reads it from the close button frame at runtime.
+pub const MACOS_TRAFFIC_LIGHT_FRAME_H: f32 = 14.0;
+
+/// Left inset of the traffic lights, unchanged from gpui-component's default.
+pub const MACOS_TRAFFIC_LIGHT_X: f32 = 9.0;
+
+/// traffic_light_position.y that vertically centers the macOS traffic lights
+/// in a custom title bar of height title_bar_h.
+///
+/// GPUI 0.2.2 (platform/mac/window.rs, move_traffic_light) places each button
+/// at AppKit origin y = titlebar_height - y - button_height inside the title
+/// bar container, whose origin is bottom-left. So the button's top edge sits
+/// y points below the top of the window, and its center sits at
+/// y + button_height / 2. Centering means y = (title_bar_h - button_height) / 2.
+pub fn macos_traffic_light_y(title_bar_h: f32) -> f32 {
+    ((title_bar_h - MACOS_TRAFFIC_LIGHT_FRAME_H) / 2.0).max(0.0)
+}
+
+/// Centered traffic light position for a custom title bar of height title_bar_h.
+pub fn macos_traffic_light_position(title_bar_h: f32) -> gpui::Point<gpui::Pixels> {
+    gpui::point(
+        gpui::px(MACOS_TRAFFIC_LIGHT_X),
+        gpui::px(macos_traffic_light_y(title_bar_h)),
+    )
+}
 /// Left padding on macOS so the popup title never collides with native traffic lights.
 #[cfg(any(target_os = "macos", test))]
 pub const MACOS_POPUP_TITLE_LEFT_PAD: f32 = 76.0;
@@ -108,5 +135,57 @@ mod tests {
     #[test]
     fn macos_popup_title_inset_clears_traffic_lights() {
         assert!(MACOS_POPUP_TITLE_LEFT_PAD >= 72.0);
+    }
+
+    #[test]
+    fn macos_traffic_lights_are_vertically_centered_in_each_title_bar() {
+        // Popup title bar: 34 pt tall, 14 pt button frame -> y = 10.
+        assert_eq!(
+            macos_traffic_light_y(POPUP_TITLE_BAR_H),
+            (POPUP_TITLE_BAR_H - MACOS_TRAFFIC_LIGHT_FRAME_H) / 2.0
+        );
+        assert_eq!(macos_traffic_light_y(POPUP_TITLE_BAR_H), 10.0);
+        // Main window title bar: 48 pt tall -> y = 17.
+        let main = crate::app::title_bar::MAIN_TITLE_BAR_H;
+        assert_eq!(main, 48.0);
+        assert_eq!(
+            macos_traffic_light_y(main),
+            (main - MACOS_TRAFFIC_LIGHT_FRAME_H) / 2.0
+        );
+        assert_eq!(macos_traffic_light_y(main), 17.0);
+
+        // GPUI puts the button's top edge y pt below the window top, so the
+        // button center is at y + frame/2 and must equal half the bar height.
+        for bar_h in [POPUP_TITLE_BAR_H, main] {
+            let position = macos_traffic_light_position(bar_h);
+            assert_eq!(position.x, gpui::px(MACOS_TRAFFIC_LIGHT_X));
+            assert_eq!(position.y, gpui::px(macos_traffic_light_y(bar_h)));
+            let center = macos_traffic_light_y(bar_h) + MACOS_TRAFFIC_LIGHT_FRAME_H / 2.0;
+            assert_eq!(center, bar_h / 2.0, "traffic lights centered in {bar_h} pt bar");
+        }
+        // The old gpui-component default left the center at 9 + 7 = 16 pt.
+        assert_eq!(9.0 + MACOS_TRAFFIC_LIGHT_FRAME_H / 2.0, 16.0);
+    }
+
+    #[test]
+    fn macos_windows_use_centered_traffic_light_positions() {
+        let main = include_str!("main.rs");
+        assert!(
+            main.contains(
+                "opts.traffic_light_position = Some(\n                    crate::browser_popup_chrome::macos_traffic_light_position(\n                        app::title_bar::MAIN_TITLE_BAR_H,\n                    ),\n                );"
+            ),
+            "main.rs must set traffic_light_position from macos_traffic_light_position(MAIN_TITLE_BAR_H)"
+        );
+        let popup = include_str!("prompt_window/open.rs");
+        assert!(
+            popup.contains(
+                "traffic_light_position: Some(crate::browser_popup_chrome::macos_traffic_light_position(\n                    crate::browser_popup_chrome::POPUP_TITLE_BAR_H,\n                )),"
+            ),
+            "prompt_window/open.rs must set traffic_light_position from macos_traffic_light_position(POPUP_TITLE_BAR_H)"
+        );
+        assert!(
+            !popup.contains("traffic_light_position: Some(gpui::point(px(9.0), px(9.0)))"),
+            "capture popups must not keep the (9, 9) traffic light position"
+        );
     }
 }

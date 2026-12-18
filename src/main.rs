@@ -171,6 +171,14 @@ fn main() {
                         titlebar: Some({
                             let mut opts = TitleBar::title_bar_options();
                             opts.title = Some(SharedString::from(APP_NAME));
+                            #[cfg(target_os = "macos")]
+                            {
+                                opts.traffic_light_position = Some(
+                                    crate::browser_popup_chrome::macos_traffic_light_position(
+                                        app::title_bar::MAIN_TITLE_BAR_H,
+                                    ),
+                                );
+                            }
                             opts
                         }),
                         window_decorations: Some(WindowDecorations::Client),

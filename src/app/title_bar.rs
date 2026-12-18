@@ -23,6 +23,9 @@ use crate::download::{EngineCommand, JobState};
 #[cfg(target_os = "linux")]
 use crate::hyprland;
 
+/// Height of the main window title bar on every platform.
+pub(crate) const MAIN_TITLE_BAR_H: f32 = 48.0;
+
 #[cfg(target_os = "linux")]
 fn hyprland_title_bar_drag_region() -> gpui::Stateful<gpui::Div> {
     div()
@@ -210,7 +213,7 @@ impl DownloadApp {
             return h_flex()
                 .id("title-bar")
                 .w_full()
-                .h(px(48.))
+                .h(px(MAIN_TITLE_BAR_H))
                 .flex_shrink_0()
                 .items_center()
                 .pl(px(TITLE_BAR_LEFT_PAD))
@@ -227,7 +230,7 @@ impl DownloadApp {
             return h_flex()
                 .id("title-bar")
                 .w_full()
-                .h(px(48.))
+                .h(px(MAIN_TITLE_BAR_H))
                 .flex_shrink_0()
                 .items_center()
                 .pr(px(TITLE_BAR_LEFT_PAD))
@@ -240,7 +243,7 @@ impl DownloadApp {
                 .into_any_element();
         }
 
-        let bar = TitleBar::new().h(px(48.));
+        let bar = TitleBar::new().h(px(MAIN_TITLE_BAR_H));
         #[cfg(not(target_os = "macos"))]
         let bar = bar.pl(px(TITLE_BAR_LEFT_PAD));
         #[cfg(target_os = "macos")]

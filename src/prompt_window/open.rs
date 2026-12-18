@@ -171,7 +171,9 @@ where
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some(SharedString::from(title)),
                 appears_transparent: !hyprland::is_hyprland(),
-                traffic_light_position: Some(gpui::point(px(9.0), px(9.0))),
+                traffic_light_position: Some(crate::browser_popup_chrome::macos_traffic_light_position(
+                    crate::browser_popup_chrome::POPUP_TITLE_BAR_H,
+                )),
             }),
             window_decorations: Some(WindowDecorations::Client),
             // Floor below every capture phase so fit_window_to_phase can shrink.

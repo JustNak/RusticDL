@@ -2374,13 +2374,18 @@ mod tests {
             job.fallback_reason.as_deref() == Some("ranges_unsupported")
                 && job.transfer_mode == Some(TransferMode::Single)
         }));
-        assert!(progress.events().iter().any(|event| {
-            matches!(
-                event,
-                TransferEvent::Toast(msg) if msg
-                    == "Multi-connection unavailable for this large file; using a single connection."
-            )
-        }));
+        let toasts: Vec<_> = progress
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                TransferEvent::Toast(msg) => Some(msg.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            toasts.is_empty(),
+            "Range ignored on a fresh large file must not toast, got {toasts:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

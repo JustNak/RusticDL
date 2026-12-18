@@ -17,7 +17,7 @@ mod settings_panel;
 mod shortcuts;
 mod sidebar;
 mod status_bar;
-mod title_bar;
+pub(crate) mod title_bar;
 mod toast;
 mod tray_lifecycle;
 mod update_flow;
@@ -104,8 +104,10 @@ impl SettingsForm {
         });
         let speed_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("0 = unlimited")
-                .default_value(settings.speed_limit_kib_per_second.to_string())
+                .placeholder(settings_panel::SPEED_LIMIT_UNLIMITED)
+                .default_value(settings_panel::speed_limit_input_text(
+                    settings.speed_limit_kib_per_second,
+                ))
         });
         let multi_max_segments_input = cx.new(|cx| {
             InputState::new(window, cx).default_value(settings.multi_max_segments.to_string())
@@ -319,6 +321,8 @@ pub struct DownloadApp {
     search_input: Entity<InputState>,
     settings_form: Option<SettingsForm>,
     draft_multi_connection_enabled: bool,
+    /// Download Engine "Advanced" disclosure; collapsed whenever Settings opens.
+    engine_advanced_open: bool,
     extension_settings_dirty: bool,
     extension_committed: ExtensionIntegrationSettings,
     extension_text_inputs_stale: bool,
@@ -524,6 +528,7 @@ impl DownloadApp {
 
         let extension_committed = settings.extension.clone();
         let draft_multi_connection_enabled = settings.multi_connection_enabled;
+        let engine_advanced_open = false;
         #[cfg(target_os = "macos")]
         crate::mac_hidden_buffers::install_unhide_observer(window);
         let mut app = Self {
@@ -546,6 +551,7 @@ impl DownloadApp {
             search_input,
             settings_form: None,
             draft_multi_connection_enabled,
+            engine_advanced_open,
             extension_settings_dirty: false,
             extension_committed,
             extension_text_inputs_stale: false,
@@ -631,7 +637,8 @@ impl DownloadApp {
                 .to_string();
             let concurrent = self.settings.max_concurrent_downloads.to_string();
             let retry = self.settings.auto_retry_attempts.to_string();
-            let speed = self.settings.speed_limit_kib_per_second.to_string();
+            let speed =
+                settings_panel::speed_limit_input_text(self.settings.speed_limit_kib_per_second);
             let multi_segs = self.settings.multi_max_segments.to_string();
             let multi_mib = (self.settings.multi_min_bytes / (1024 * 1024))
                 .max(1)
@@ -706,6 +713,7 @@ impl DownloadApp {
             // Always construct fresh from current settings (replaces any old form).
             self.settings_form = Some(SettingsForm::new(&self.settings, window, cx));
             self.draft_multi_connection_enabled = self.settings.multi_connection_enabled;
+            self.engine_advanced_open = false;
             self.extension_text_inputs_stale = false;
         } else if self.settings_form.take().is_some() {
             // Reclaim all Settings InputState/SliderState entities on leave.
