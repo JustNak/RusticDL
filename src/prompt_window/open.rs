@@ -217,6 +217,8 @@ where
             let _ = handle.update(cx, |_root, window, _cx| {
                 cascade_window(window, cascade_index);
                 window.set_window_title(&title_for_hypr);
+                #[cfg(target_os = "macos")]
+                crate::mac_window::present_independent_popup(window);
                 window.activate_window();
             });
             // Confirm / conflict / progress / complete all share this opener.

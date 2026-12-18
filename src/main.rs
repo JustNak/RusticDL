@@ -14,6 +14,8 @@ mod ipc;
 mod linux_restore;
 #[cfg(any(target_os = "macos", test))]
 mod mac_hidden_buffers;
+#[cfg(any(target_os = "macos", test))]
+mod mac_window;
 mod native_host_register;
 mod notifications;
 mod persistence;

@@ -299,10 +299,10 @@ pub fn hide_main_window(window: &gpui::Window, cx: &gpui::App) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        cx.hide();
+        let hidden = crate::mac_window::order_out_window(window);
         crate::mac_hidden_buffers::request_hide(window, cx);
         trim_process_memory_for_background();
-        true
+        hidden
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {

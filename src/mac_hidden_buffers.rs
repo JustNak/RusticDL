@@ -166,25 +166,29 @@ fn request_hide_cached(handle: gpui::AnyWindowHandle, cx: &gpui::App) {
 
 #[cfg(target_os = "macos")]
 fn shrink_task(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) {
-    let op = plan_shrink(&STATE, platform::app_is_hidden);
+    let view = match cached_view() {
+        Some(view) => Some(view),
+        None => handle
+            .update(cx, |_, window, _| platform::ns_view(window))
+            .ok()
+            .flatten(),
+    };
+    let op = plan_shrink(&STATE, || match view {
+        Some(view) => unsafe { platform::view_is_hidden(view) },
+        None => platform::app_is_hidden(),
+    });
     debug_assert_ne!(op, LayerOp::SetDrawableSizeToBackingSize);
     if op != LayerOp::SetDrawableSizeOneByOne {
         return;
     }
-    let view = match cached_view() {
-        Some(view) => view,
-        None => {
-            let Ok(Some(view)) = handle.update(cx, |_, window, _| platform::ns_view(window)) else {
-                return;
-            };
-            view
-        }
+    let Some(view) = view else {
+        return;
     };
     if unsafe { platform::shrink_drawables(view) } {
         state().shrunk();
-        // The app may have been unhidden between the isHidden sample and the
-        // shrink. If so, undo the shrink now instead of waiting for a frame.
-        if !platform::app_is_hidden() {
+        // The window may have been shown or unhidden between the hidden sample
+        // and the shrink. If so, undo the shrink now instead of waiting for a frame.
+        if !unsafe { platform::view_is_hidden(view) } {
             restore_view(view);
         }
     }
@@ -216,12 +220,13 @@ pub(crate) fn restore_now_cached() {
 pub(crate) fn restore_if_unhidden(window: &gpui::Window) {
     let view = platform::ns_view(window);
     remember_view(view);
-    if !state().is_shrunk() || platform::app_is_hidden() {
+    let Some(view) = view else {
+        return;
+    };
+    if !state().is_shrunk() || unsafe { platform::view_is_hidden(view) } {
         return;
     }
-    if let Some(view) = view {
-        restore_view(view);
-    }
+    restore_view(view);
 }
 
 /// Register the NSApplicationWillUnhideNotification observer once, so Cmd-Tab,
@@ -387,6 +392,27 @@ mod platform {
             let app = send_id(class, c"sharedApplication");
             !app.is_null() && send_bool(app, c"isHidden")
         }
+    }
+
+    /// Whether the main window backing `view` is hidden: either the entire
+    /// application is hidden (Cmd+H -> `[NSApp isHidden]`) or the main window
+    /// itself was ordered out for close-to-background (`![[view window] isVisible]`).
+    ///
+    /// # Safety
+    /// `view` must be a live `NSView`, called on the main thread.
+    pub(super) unsafe fn view_is_hidden(view: NonNull<c_void>) -> bool {
+        if app_is_hidden() {
+            return true;
+        }
+        let view = view.as_ptr();
+        if !responds_to(view, c"window") {
+            return false;
+        }
+        let win = send_id(view, c"window");
+        if win.is_null() || !responds_to(win, c"isVisible") {
+            return false;
+        }
+        !send_bool(win, c"isVisible")
     }
 
     /// Everything the restore needs: a Metal layer that takes setDrawableSize:,
@@ -1007,11 +1033,19 @@ mod tests {
         pin(
             "fn shrink_task(",
             &[
-                "let op = plan_shrink(&STATE, platform::app_is_hidden);",
+                "let op = plan_shrink(&STATE, || match view { Some(view) => unsafe { platform::view_is_hidden(view) }, None => platform::app_is_hidden(), });",
                 "if op != LayerOp::SetDrawableSizeOneByOne { return; }",
                 "if unsafe { platform::shrink_drawables(view) } {",
                 "state().shrunk();",
-                "if !platform::app_is_hidden() { restore_view(view); }",
+                "if !unsafe { platform::view_is_hidden(view) } { restore_view(view); }",
+            ],
+        );
+        pin(
+            "pub(super) unsafe fn view_is_hidden(",
+            &[
+                "if app_is_hidden() { return true; }",
+                "let win = send_id(view, c\"window\");",
+                "!send_bool(win, c\"isVisible\")",
             ],
         );
         pin(
@@ -1034,7 +1068,7 @@ mod tests {
         );
         pin(
             "pub(crate) fn restore_if_unhidden(",
-            &["if !state().is_shrunk() || platform::app_is_hidden() { return; }"],
+            &["if !state().is_shrunk() || unsafe { platform::view_is_hidden(view) } { return; }"],
         );
         pin(
             "pub(super) unsafe fn shrink_drawables(",
@@ -1419,6 +1453,84 @@ mod macos_runtime_tests {
                 "NSApplicationWillUnhideNotification must restore the drawables"
             );
             assert!(!state().is_shrunk());
+        }
+    }
+
+    #[test]
+    fn view_is_hidden_detects_ordered_out_window_when_app_is_not_hidden() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::OnceLock;
+
+        #[link(name = "objc")]
+        extern "C" {
+            fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
+            fn objc_registerClassPair(cls: Id);
+            fn class_addMethod(cls: Id, sel: Sel, imp: *const c_void, types: *const c_char) -> i8;
+        }
+
+        static WIN_VISIBLE: AtomicBool = AtomicBool::new(false);
+        static WIN_PTR: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn imp_is_visible(_this: Id, _cmd: Sel) -> i8 {
+            i8::from(WIN_VISIBLE.load(Ordering::SeqCst))
+        }
+
+        extern "C" fn imp_window(_this: Id, _cmd: Sel) -> Id {
+            WIN_PTR.load(Ordering::SeqCst) as Id
+        }
+
+        static CLASSES: OnceLock<(usize, usize)> = OnceLock::new();
+        let (win_cls, view_cls) = *CLASSES.get_or_init(|| unsafe {
+            let ns_object = class(c"NSObject");
+            let w = objc_allocateClassPair(ns_object, c"RusticdlTestHiddenWindow".as_ptr(), 0);
+            assert!(!w.is_null());
+            assert_ne!(
+                class_addMethod(
+                    w,
+                    sel(c"isVisible"),
+                    imp_is_visible as *const c_void,
+                    c"B@:".as_ptr(),
+                ),
+                0
+            );
+            objc_registerClassPair(w);
+
+            let v = objc_allocateClassPair(ns_object, c"RusticdlTestHiddenView".as_ptr(), 0);
+            assert!(!v.is_null());
+            assert_ne!(
+                class_addMethod(
+                    v,
+                    sel(c"window"),
+                    imp_window as *const c_void,
+                    c"@@:".as_ptr(),
+                ),
+                0
+            );
+            objc_registerClassPair(v);
+            (w as usize, v as usize)
+        });
+
+        unsafe {
+            let win = send(win_cls as Id, c"new");
+            let view = send(view_cls as Id, c"new");
+            WIN_PTR.store(win as usize, Ordering::SeqCst);
+
+            WIN_VISIBLE.store(false, Ordering::SeqCst);
+            assert!(
+                platform::view_is_hidden(NonNull::new(view).unwrap()),
+                "ordered-out window (isVisible == NO) must count as hidden"
+            );
+
+            WIN_VISIBLE.store(true, Ordering::SeqCst);
+            assert!(
+                !platform::view_is_hidden(NonNull::new(view).unwrap()),
+                "visible window with unhidden app must not count as hidden"
+            );
+
+            let release_f: unsafe extern "C" fn(Id, Sel) =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            release_f(view, sel(c"release"));
+            release_f(win, sel(c"release"));
         }
     }
 }
