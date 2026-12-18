@@ -135,11 +135,6 @@ impl DownloadApp {
             .cursor_pointer()
             .tab_index(0)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_engine_advanced(cx)))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.toggle_engine_advanced(cx);
-                }
-            }))
             .child(
                 Icon::new(if advanced_open {
                     IconName::ChevronDown
@@ -455,9 +450,19 @@ mod tests {
             "clicking the Advanced header must toggle it"
         );
         assert!(
-            header.contains(".on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {")
-                && header.contains("this.toggle_engine_advanced(cx);"),
-            "Enter or Space on the Advanced header must toggle it"
+            header.contains(".tab_index(0)"),
+            "the Advanced header must be keyboard-focusable"
+        );
+        assert!(
+            !header.contains(".on_key_down("),
+            "no key-down toggle: GPUI already turns Enter/Space on a focused, clickable \
+             element into a keyboard click on key up, so a key-down handler would \
+             toggle the header twice per keypress"
+        );
+        assert_eq!(
+            header.matches("this.toggle_engine_advanced(cx)").count(),
+            1,
+            "the Advanced header must toggle exactly once per activation"
         );
     }
 
