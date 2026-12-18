@@ -348,7 +348,15 @@ mod tests {
 
     #[test]
     fn speed_limit_reset_button_hides_only_for_default_text() {
-        for default in ["", "   ", "0", " 0 ", "Unlimited", "unlimited", " UNLIMITED "] {
+        for default in [
+            "",
+            "   ",
+            "0",
+            " 0 ",
+            "Unlimited",
+            "unlimited",
+            " UNLIMITED ",
+        ] {
             assert!(
                 speed_limit_is_default(default),
                 "{default:?} is the default speed limit"
@@ -447,8 +455,7 @@ mod tests {
             "clicking the Advanced header must toggle it"
         );
         assert!(
-            header.contains(
-                ".on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {")
+            header.contains(".on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {")
                 && header.contains("this.toggle_engine_advanced(cx);"),
             "Enter or Space on the Advanced header must toggle it"
         );
