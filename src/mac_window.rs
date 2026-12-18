@@ -501,12 +501,20 @@ mod tests {
         );
         pin(
             "pub(super) fn ns_window(",
-            &["responds_to(view, c\"window\")", "send_id(view, c\"window\")"],
+            &[
+                "responds_to(view, c\"window\")",
+                "send_id(view, c\"window\")",
+            ],
         );
     }
 }
 
-/// Real AppKit NSWindow tests run by the macOS CI job.
+/// Real Objective-C runtime tests run by the macOS CI job.
+///
+/// Uses an `NSObject` subclass rather than instantiating `NSWindow` because
+/// `cargo test` runs tests on worker threads and AppKit aborts if `NSWindow`
+/// is initialized off the main thread. This still exercises every real
+/// `objc_msgSend` / `respondsToSelector:` call in `platform`.
 #[cfg(all(test, target_os = "macos"))]
 mod macos_runtime_tests {
     use super::{
@@ -515,41 +523,51 @@ mod macos_runtime_tests {
     };
     use std::ffi::{c_char, c_void, CStr};
     use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
     type Bool = i8;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default)]
-    struct Point {
-        x: f64,
-        y: f64,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default)]
-    struct Size {
-        width: f64,
-        height: f64,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default)]
-    struct Rect {
-        origin: Point,
-        size: Size,
-    }
 
     #[link(name = "objc")]
     extern "C" {
         fn sel_registerName(name: *const c_char) -> Sel;
         fn objc_getClass(name: *const c_char) -> Id;
         fn objc_msgSend();
+        fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
+        fn objc_registerClassPair(cls: Id);
+        fn class_addMethod(cls: Id, sel: Sel, imp: *const c_void, types: *const c_char) -> Bool;
     }
 
-    #[link(name = "AppKit", kind = "framework")]
-    extern "C" {}
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    static RECORDED_COLLECTION_BEHAVIOR: AtomicUsize = AtomicUsize::new(0);
+    static RECORDED_CAN_HIDE: AtomicBool = AtomicBool::new(true);
+    static ORDER_FRONT_REGARDLESS_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static MAKE_KEY_AND_ORDER_FRONT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static ORDER_OUT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static VISIBLE: AtomicBool = AtomicBool::new(true);
+
+    extern "C" fn imp_set_collection_behavior(_this: Id, _cmd: Sel, behavior: usize) {
+        RECORDED_COLLECTION_BEHAVIOR.store(behavior, Ordering::SeqCst);
+    }
+
+    extern "C" fn imp_set_can_hide(_this: Id, _cmd: Sel, can_hide: Bool) {
+        RECORDED_CAN_HIDE.store(can_hide != 0, Ordering::SeqCst);
+    }
+
+    extern "C" fn imp_order_front_regardless(_this: Id, _cmd: Sel) {
+        ORDER_FRONT_REGARDLESS_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn imp_make_key_and_order_front(_this: Id, _cmd: Sel, _sender: Id) {
+        MAKE_KEY_AND_ORDER_FRONT_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn imp_order_out(_this: Id, _cmd: Sel, _sender: Id) {
+        ORDER_OUT_CALLS.fetch_add(1, Ordering::SeqCst);
+        VISIBLE.store(false, Ordering::SeqCst);
+    }
 
     unsafe fn sel(name: &CStr) -> Sel {
         sel_registerName(name.as_ptr())
@@ -561,107 +579,112 @@ mod macos_runtime_tests {
         f(receiver, sel(selector))
     }
 
-    unsafe fn send_bool(receiver: Id, selector: &CStr) -> bool {
-        let f: unsafe extern "C" fn(Id, Sel) -> Bool =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        f(receiver, sel(selector)) != 0
-    }
-
-    unsafe fn send_usize(receiver: Id, selector: &CStr) -> usize {
-        let f: unsafe extern "C" fn(Id, Sel) -> usize =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        f(receiver, sel(selector))
-    }
-
     unsafe fn send_void(receiver: Id, selector: &CStr) {
         let f: unsafe extern "C" fn(Id, Sel) =
             std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
         f(receiver, sel(selector));
     }
 
-    unsafe fn send_void_bool(receiver: Id, selector: &CStr, arg: bool) {
-        let f: unsafe extern "C" fn(Id, Sel, Bool) =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        f(receiver, sel(selector), if arg { 1 } else { 0 });
+    fn test_window_class() -> Id {
+        static CLS: OnceLock<usize> = OnceLock::new();
+        *CLS.get_or_init(|| unsafe {
+            let superclass = objc_getClass(c"NSObject".as_ptr());
+            assert!(!superclass.is_null(), "NSObject class");
+            let cls = objc_allocateClassPair(superclass, c"RusticdlTestMacWindow".as_ptr(), 0);
+            assert!(!cls.is_null(), "allocate RusticdlTestMacWindow");
+            assert_ne!(
+                class_addMethod(
+                    cls,
+                    sel(c"setCollectionBehavior:"),
+                    imp_set_collection_behavior as *const c_void,
+                    c"v@:Q".as_ptr(),
+                ),
+                0
+            );
+            assert_ne!(
+                class_addMethod(
+                    cls,
+                    sel(c"setCanHide:"),
+                    imp_set_can_hide as *const c_void,
+                    c"v@:B".as_ptr(),
+                ),
+                0
+            );
+            assert_ne!(
+                class_addMethod(
+                    cls,
+                    sel(c"orderFrontRegardless"),
+                    imp_order_front_regardless as *const c_void,
+                    c"v@:".as_ptr(),
+                ),
+                0
+            );
+            assert_ne!(
+                class_addMethod(
+                    cls,
+                    sel(c"makeKeyAndOrderFront:"),
+                    imp_make_key_and_order_front as *const c_void,
+                    c"v@:@".as_ptr(),
+                ),
+                0
+            );
+            assert_ne!(
+                class_addMethod(
+                    cls,
+                    sel(c"orderOut:"),
+                    imp_order_out as *const c_void,
+                    c"v@:@".as_ptr(),
+                ),
+                0
+            );
+            objc_registerClassPair(cls);
+            cls as usize
+        }) as Id
     }
 
     unsafe fn new_test_window() -> NonNull<c_void> {
-        let app_cls = objc_getClass(c"NSApplication".as_ptr());
-        assert!(!app_cls.is_null(), "NSApplication class");
-        let _ = send_id(app_cls, c"sharedApplication");
-
-        let win_cls = objc_getClass(c"NSWindow".as_ptr());
-        assert!(!win_cls.is_null(), "NSWindow class");
-        let alloc = send_id(win_cls, c"alloc");
-        assert!(!alloc.is_null(), "NSWindow alloc");
-        let rect = Rect {
-            origin: Point { x: 0.0, y: 0.0 },
-            size: Size {
-                width: 400.0,
-                height: 240.0,
-            },
-        };
-        // NSWindowStyleMaskTitled (1) | NSWindowStyleMaskClosable (2),
-        // NSBackingStoreBuffered (2), defer: YES (1).
-        let init: unsafe extern "C" fn(Id, Sel, Rect, usize, usize, Bool) -> Id =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        let win = init(
-            alloc,
-            sel(c"initWithContentRect:styleMask:backing:defer:"),
-            rect,
-            1 | 2,
-            2,
-            1,
-        );
-        assert!(!win.is_null(), "NSWindow initWithContentRect");
-        send_void_bool(win, c"setReleasedWhenClosed:", false);
-        NonNull::new(win).unwrap()
-    }
-
-    unsafe fn release_test_window(win: NonNull<c_void>) {
-        send_void(win.as_ptr(), c"close");
-        send_void(win.as_ptr(), c"release");
+        let obj = send_id(test_window_class(), c"new");
+        NonNull::new(obj).expect("new RusticdlTestMacWindow")
     }
 
     #[test]
-    fn apply_popup_presentation_sets_collection_behavior_and_disables_can_hide() {
+    fn apply_popup_presentation_dispatches_all_selectors_with_expected_values() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        RECORDED_COLLECTION_BEHAVIOR.store(0, Ordering::SeqCst);
+        RECORDED_CAN_HIDE.store(true, Ordering::SeqCst);
+        ORDER_FRONT_REGARDLESS_CALLS.store(0, Ordering::SeqCst);
+        MAKE_KEY_AND_ORDER_FRONT_CALLS.store(0, Ordering::SeqCst);
+
         unsafe {
             let win = new_test_window();
-            assert!(
-                send_bool(win.as_ptr(), c"canHide"),
-                "fresh NSWindow starts with canHide == YES"
-            );
-            // Skip ordering/activation in headless CI by keeping order flags false
-            // while still exercising the exact collectionBehavior + canHide path.
-            let mut plan = plan_popup_presentation(true);
-            plan.order_front_regardless = false;
-            plan.make_key_and_order_front = false;
+            let plan = plan_popup_presentation(true);
             platform::apply_popup_presentation(win, plan);
 
-            let behavior = send_usize(win.as_ptr(), c"collectionBehavior");
             assert_eq!(
-                behavior,
+                RECORDED_COLLECTION_BEHAVIOR.load(Ordering::SeqCst),
                 COLLECTION_BEHAVIOR_MOVE_TO_ACTIVE_SPACE
                     | COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY
             );
-            assert!(
-                !send_bool(win.as_ptr(), c"canHide"),
-                "popup NSWindow must have canHide == NO after presentation"
-            );
-            release_test_window(win);
+            assert!(!RECORDED_CAN_HIDE.load(Ordering::SeqCst));
+            assert_eq!(ORDER_FRONT_REGARDLESS_CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!(MAKE_KEY_AND_ORDER_FRONT_CALLS.load(Ordering::SeqCst), 1);
+
+            send_void(win.as_ptr(), c"release");
         }
     }
 
     #[test]
-    fn order_out_ns_window_leaves_window_not_visible() {
+    fn order_out_ns_window_dispatches_order_out_selector() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ORDER_OUT_CALLS.store(0, Ordering::SeqCst);
+        VISIBLE.store(true, Ordering::SeqCst);
+
         unsafe {
             let win = new_test_window();
             assert!(platform::order_out_ns_window(win));
-            assert!(
-                !send_bool(win.as_ptr(), c"isVisible"),
-                "ordered-out NSWindow must report isVisible == NO"
-            );
-            release_test_window(win);
+            assert_eq!(ORDER_OUT_CALLS.load(Ordering::SeqCst), 1);
+            assert!(!VISIBLE.load(Ordering::SeqCst));
+            send_void(win.as_ptr(), c"release");
         }
     }
 }

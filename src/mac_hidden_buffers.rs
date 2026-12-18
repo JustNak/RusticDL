@@ -1458,44 +1458,79 @@ mod macos_runtime_tests {
 
     #[test]
     fn view_is_hidden_detects_ordered_out_window_when_app_is_not_hidden() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::OnceLock;
+
+        #[link(name = "objc")]
+        extern "C" {
+            fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
+            fn objc_registerClassPair(cls: Id);
+            fn class_addMethod(cls: Id, sel: Sel, imp: *const c_void, types: *const c_char) -> i8;
+        }
+
+        static WIN_VISIBLE: AtomicBool = AtomicBool::new(false);
+        static WIN_PTR: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn imp_is_visible(_this: Id, _cmd: Sel) -> i8 {
+            i8::from(WIN_VISIBLE.load(Ordering::SeqCst))
+        }
+
+        extern "C" fn imp_window(_this: Id, _cmd: Sel) -> Id {
+            WIN_PTR.load(Ordering::SeqCst) as Id
+        }
+
+        static CLASSES: OnceLock<(usize, usize)> = OnceLock::new();
+        let (win_cls, view_cls) = *CLASSES.get_or_init(|| unsafe {
+            let ns_object = class(c"NSObject");
+            let w = objc_allocateClassPair(ns_object, c"RusticdlTestHiddenWindow".as_ptr(), 0);
+            assert!(!w.is_null());
+            assert_ne!(
+                class_addMethod(
+                    w,
+                    sel(c"isVisible"),
+                    imp_is_visible as *const c_void,
+                    c"B@:".as_ptr(),
+                ),
+                0
+            );
+            objc_registerClassPair(w);
+
+            let v = objc_allocateClassPair(ns_object, c"RusticdlTestHiddenView".as_ptr(), 0);
+            assert!(!v.is_null());
+            assert_ne!(
+                class_addMethod(
+                    v,
+                    sel(c"window"),
+                    imp_window as *const c_void,
+                    c"@@:".as_ptr(),
+                ),
+                0
+            );
+            objc_registerClassPair(v);
+            (w as usize, v as usize)
+        });
+
         unsafe {
-            let _ = send(class(c"NSApplication"), c"sharedApplication");
-            let alloc = send(class(c"NSWindow"), c"alloc");
-            assert!(!alloc.is_null());
-            let rect = Rect {
-                origin: Point { x: 0.0, y: 0.0 },
-                size: Size {
-                    width: 400.0,
-                    height: 300.0,
-                },
-            };
-            let init: unsafe extern "C" fn(Id, Sel, Rect, usize, usize, i8) -> Id =
-                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-            let win = init(
-                alloc,
-                sel(c"initWithContentRect:styleMask:backing:defer:"),
-                rect,
-                1 | 2,
-                2,
-                1,
-            );
-            assert!(!win.is_null());
-            send_with_bool(win, c"setReleasedWhenClosed:", false);
-            let content_view = send(win, c"contentView");
-            assert!(!content_view.is_null());
-            send_with_id(win, c"orderOut:", std::ptr::null_mut());
+            let win = send(win_cls as Id, c"new");
+            let view = send(view_cls as Id, c"new");
+            WIN_PTR.store(win as usize, Ordering::SeqCst);
+
+            WIN_VISIBLE.store(false, Ordering::SeqCst);
             assert!(
-                !platform::app_is_hidden(),
-                "app itself is not hidden when only the window is ordered out"
+                platform::view_is_hidden(NonNull::new(view).unwrap()),
+                "ordered-out window (isVisible == NO) must count as hidden"
             );
+
+            WIN_VISIBLE.store(true, Ordering::SeqCst);
             assert!(
-                platform::view_is_hidden(NonNull::new(content_view).unwrap()),
-                "ordered-out window must still count as hidden so drawables shrink"
+                !platform::view_is_hidden(NonNull::new(view).unwrap()),
+                "visible window with unhidden app must not count as hidden"
             );
-            let close_f: unsafe extern "C" fn(Id, Sel) =
+
+            let release_f: unsafe extern "C" fn(Id, Sel) =
                 std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-            close_f(win, sel(c"close"));
-            close_f(win, sel(c"release"));
+            release_f(view, sel(c"release"));
+            release_f(win, sel(c"release"));
         }
     }
 }
