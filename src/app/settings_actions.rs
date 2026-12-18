@@ -85,12 +85,8 @@ impl DownloadApp {
                 .value()
                 .parse::<u32>()
                 .unwrap_or(6);
-            let speed_limit = form
-                .speed_input
-                .read(cx)
-                .value()
-                .parse::<u32>()
-                .unwrap_or(0);
+            let speed_limit =
+                super::settings_panel::parse_speed_limit_input(&form.speed_input.read(cx).value());
             let multi_max_segments = form
                 .multi_max_segments_input
                 .read(cx)
@@ -168,6 +164,11 @@ impl DownloadApp {
                 .update(cx, |i, cx| i.set_value(concurrent, window, cx));
             form.retry_input
                 .update(cx, |i, cx| i.set_value(retry, window, cx));
+            let speed = super::settings_panel::speed_limit_input_text(
+                self.settings.speed_limit_kib_per_second,
+            );
+            form.speed_input
+                .update(cx, |i, cx| i.set_value(speed, window, cx));
             form.multi_max_segments_input
                 .update(cx, |i, cx| i.set_value(multi_segs, window, cx));
             form.multi_min_mib_input

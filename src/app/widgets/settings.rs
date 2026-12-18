@@ -133,14 +133,22 @@ fn bay_fill(theme: &Theme) -> Hsla {
 
 #[derive(IntoElement)]
 pub(crate) struct SettingsBay {
-    title: SharedString,
+    title: Option<SharedString>,
     children: Vec<AnyElement>,
 }
 
 impl SettingsBay {
     pub(crate) fn new(title: impl Into<SharedString>) -> Self {
         Self {
-            title: title.into(),
+            title: Some(title.into()),
+            children: Vec::new(),
+        }
+    }
+
+    /// A bay whose first child is its own header (for example a disclosure row).
+    pub(crate) fn untitled() -> Self {
+        Self {
+            title: None,
             children: Vec::new(),
         }
     }
@@ -164,7 +172,11 @@ impl SettingsBay {
 impl RenderOnce for SettingsBay {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let bay_id: SharedString = format!("settings-bay-{}", self.title).into();
+        let bay_id: SharedString = match &self.title {
+            Some(title) => format!("settings-bay-{title}"),
+            None => "settings-bay-untitled".to_string(),
+        }
+        .into();
 
         div()
             .id(bay_id)
@@ -177,13 +189,15 @@ impl RenderOnce for SettingsBay {
                     .px(px(16.))
                     .py(px(14.))
                     .gap_3()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(theme.foreground)
-                            .child(self.title),
-                    )
+                    .when_some(self.title, |el, title| {
+                        el.child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child(title),
+                        )
+                    })
                     .children(self.children),
             )
     }
