@@ -362,8 +362,12 @@ mod tests {
         );
     }
 
-    fn production(src: &str) -> &str {
-        src.split("#[cfg(test)]").next().expect("production code")
+    fn production(src: &str) -> String {
+        src.replace("\r\n", "\n")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production code")
+            .to_string()
     }
 
     #[test]
@@ -399,7 +403,8 @@ mod tests {
             assert!(at > advanced, "{label} must be inside the Advanced bay");
         }
         let adv = &src[advanced..];
-        assert!(adv.contains(".id(\"engine-advanced-toggle\")"));
+        assert!(src.contains(".id(\"engine-advanced-toggle\")"));
+        assert!(adv.contains(".child(advanced_header)"));
         assert!(adv.contains(".when(advanced_open, |bay| {"));
         let warn = adv
             .find(".when_some(budget_hint, |el, text| el.child(field_hint(text, cx)))")
@@ -428,7 +433,7 @@ mod tests {
 
     #[test]
     fn engine_advanced_starts_collapsed_each_time_settings_opens() {
-        let app = include_str!("../mod.rs");
+        let app = include_str!("../mod.rs").replace("\r\n", "\n");
         assert!(app.contains("    engine_advanced_open: bool,"));
         assert!(app.contains("        let engine_advanced_open = false;"));
         let open = app
@@ -441,7 +446,7 @@ mod tests {
 
     #[test]
     fn speed_limit_field_uses_friendly_text_everywhere_it_is_written() {
-        let app = include_str!("../mod.rs");
+        let app = include_str!("../mod.rs").replace("\r\n", "\n");
         assert!(app.contains(".placeholder(settings_panel::SPEED_LIMIT_UNLIMITED)"));
         assert!(app.contains(
             ".default_value(settings_panel::speed_limit_input_text(\n                    settings.speed_limit_kib_per_second,\n                ))"
@@ -450,7 +455,7 @@ mod tests {
             "settings_panel::speed_limit_input_text(self.settings.speed_limit_kib_per_second);"
         ));
         assert!(!app.contains(".placeholder(\"0 = unlimited\")"));
-        let actions = include_str!("../settings_actions.rs");
+        let actions = include_str!("../settings_actions.rs").replace("\r\n", "\n");
         assert!(actions.contains(
             "super::settings_panel::parse_speed_limit_input(&form.speed_input.read(cx).value());"
         ));
@@ -458,7 +463,7 @@ mod tests {
             "let speed = super::settings_panel::speed_limit_input_text(\n                self.settings.speed_limit_kib_per_second,\n            );"
         ));
         // Reset defaults and Save settings stay wired in the settings footer.
-        let panel = include_str!("mod.rs");
+        let panel = include_str!("mod.rs").replace("\r\n", "\n");
         assert!(panel.contains("Button::new(\"reset-settings-defaults\")"));
         assert!(panel.contains("this.confirm_reset_settings_defaults(window, cx);"));
         assert!(panel.contains("Button::new(\"save-settings\")"));

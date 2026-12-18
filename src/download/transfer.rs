@@ -769,22 +769,23 @@ Accept-Ranges: bytes\r\n\
             ("src/download/transfer.rs", include_str!("transfer.rs")),
             ("src/download/multi.rs", include_str!("multi.rs")),
         ] {
+            let src = src.replace("\r\n", "\n");
             let production = src.split("#[cfg(test)]").next().expect("production code");
             assert!(
                 !production.contains("Multi-connection unavailable for this large file"),
                 "{path} must not emit the multi-connection info toast"
             );
             assert!(
-                !src.contains("LARGE_FILE_MULTI_UNAVAILABLE_TOAST"),
+                !production.contains("LARGE_FILE_MULTI_UNAVAILABLE_TOAST"),
                 "{path} must not keep the removed toast constant"
             );
         }
-        let transfer = include_str!("transfer.rs");
+        let transfer = include_str!("transfer.rs").replace("\r\n", "\n");
         assert!(
             transfer.contains("active_connections: plan.visibility_connections(),"),
             "src/download/transfer.rs must still publish the planned connection count"
         );
-        let multi = include_str!("multi.rs");
+        let multi = include_str!("multi.rs").replace("\r\n", "\n");
         assert!(
             multi.contains(
                 "const MULTI_FALLBACK_TOAST: &str = \"Fell back to a single connection.\";"

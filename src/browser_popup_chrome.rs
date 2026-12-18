@@ -173,14 +173,14 @@ mod tests {
 
     #[test]
     fn macos_windows_use_centered_traffic_light_positions() {
-        let main = include_str!("main.rs");
+        let main = include_str!("main.rs").replace("\r\n", "\n");
         assert!(
             main.contains(
-                "opts.traffic_light_position = Some(\n                    crate::browser_popup_chrome::macos_traffic_light_position(\n                        app::title_bar::MAIN_TITLE_BAR_H,\n                    ),\n                );"
+                "opts.traffic_light_position = Some(\n                                    crate::browser_popup_chrome::macos_traffic_light_position(\n                                        app::title_bar::MAIN_TITLE_BAR_H,\n                                    ),\n                                );"
             ),
             "main.rs must set traffic_light_position from macos_traffic_light_position(MAIN_TITLE_BAR_H)"
         );
-        let popup = include_str!("prompt_window/open.rs");
+        let popup = include_str!("prompt_window/open.rs").replace("\r\n", "\n");
         assert!(
             popup.contains(
                 "traffic_light_position: Some(\n                    crate::browser_popup_chrome::macos_traffic_light_position(\n                        crate::browser_popup_chrome::POPUP_TITLE_BAR_H,\n                    ),\n                ),"
