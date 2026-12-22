@@ -145,12 +145,24 @@ fn assert_settings_about_exit_actions(sidebar: &str) {
     );
     let about = between(&menu, "\"brand-menu-about\"", "\"brand-menu-exit\"");
     assert!(
+        !menu.contains("APP_VERSION"),
+        "src/app/sidebar.rs render_app_brand_popover must not contain APP_VERSION"
+    );
+    assert!(
         about.contains("this.open_settings_about(window, cx);"),
         "src/app/sidebar.rs About must call open_settings_about(window, cx)"
     );
     assert!(
         about.contains("format!(\"About {APP_NAME}\")"),
         "src/app/sidebar.rs About label must be format!(\"About {{APP_NAME}}\")"
+    );
+    assert!(
+        about.contains("None,"),
+        "src/app/sidebar.rs About row must pass None as the right-side hint"
+    );
+    assert!(
+        !about.contains("Some("),
+        "src/app/sidebar.rs About row must not pass Some(...) as the right-side hint"
     );
     let exit = menu
         .find("\"brand-menu-exit\"")
