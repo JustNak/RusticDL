@@ -24,7 +24,7 @@ Preconditions:
 - Doctor is green.
 - You are willing to mutate `settings.json` under this run's `XDG_DATA_HOME` only.
 
-- **Open Settings.** Choose `Settings`. Run `.cursor/skills/verify-rusticdl/scripts/ui.sh click-sidebar 'Settings'` (sends Ctrl+,). The settings sidebar appears with categories; the main pane shows General on first open, then the last category viewed.
+- **Open Settings.** Choose `Settings`. Run `.cursor/skills/verify-rusticdl/scripts/ui.sh click-sidebar 'Settings'` (sends Ctrl+,) or `.cursor/skills/verify-rusticdl/scripts/ui.sh open-brand-menu` then choose `Settings…`. The settings sidebar appears with categories; the main pane shows General on first open, then the last category viewed.
 - **Open Appearance.** Choose `Appearance`. Run `.cursor/skills/verify-rusticdl/scripts/ui.sh click-sidebar 'Appearance'`. The Appearance panel is titled Appearance.
 - **Save.** Choose `Save settings` in the sticky footer. Run `.cursor/skills/verify-rusticdl/scripts/ui.sh click-save-settings`. A toast or unchanged footer confirms the write; `$XDG_DATA_HOME/RusticDL/settings.json` mtime updates.
 - **Leave.** Choose Back / leave settings. Run `.cursor/skills/verify-rusticdl/scripts/ui.sh leave-settings`. Queue chrome (search + Add download) returns.

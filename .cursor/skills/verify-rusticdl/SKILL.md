@@ -93,7 +93,7 @@ Harness name: **control-rusticdl** (scripts under `.cursor/skills/verify-rusticd
 .cursor/skills/verify-rusticdl/scripts/ui.sh focus
 .cursor/skills/verify-rusticdl/scripts/ui.sh click-add-download
 .cursor/skills/verify-rusticdl/scripts/ui.sh click-start-download
-.cursor/skills/verify-rusticdl/scripts/ui.sh click-sidebar 'Settings'
+.cursor/skills/verify-rusticdl/scripts/ui.sh open-brand-menu
 .cursor/skills/verify-rusticdl/scripts/screenshot.sh home.png
 ```
 

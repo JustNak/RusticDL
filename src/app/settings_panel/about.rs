@@ -92,11 +92,13 @@ impl DownloadApp {
 mod tests {
     #[test]
     fn about_view_keeps_everything_the_about_dialog_showed() {
-        let src = include_str!("about.rs");
+        // Normalize CRLF (Windows checkout) before splitting and matching.
+        let src = include_str!("about.rs").replace("\r\n", "\n");
         let view = src
             .split("#[cfg(test)]")
             .next()
-            .expect("production about.rs before tests");
+            .expect("production about.rs before tests")
+            .to_string();
         for token in [
             "field_hint(APP_TAGLINE, cx)",
             "\"Version\"",
