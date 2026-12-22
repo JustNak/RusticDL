@@ -15,7 +15,7 @@ use super::settings_category::SettingsCategory;
 use super::widgets::{library_parent_nav, nav_item, settings_nav_item, type_nav_item};
 use super::DownloadApp;
 use crate::appearance::{connected_chrome, sidebar_brand_logo};
-use crate::branding::{APP_LOGO_DARK, APP_LOGO_LIGHT, APP_NAME, APP_VERSION};
+use crate::branding::{APP_LOGO_DARK, APP_LOGO_LIGHT, APP_NAME};
 use crate::download::FileTypeKind;
 use crate::format::{count_jobs, count_jobs_by_type};
 use crate::settings::ThemePreset;
@@ -450,8 +450,6 @@ impl DownloadApp {
                 "Ctrl+,".into()
             }
         };
-        let about_hint: SharedString = format!("v{APP_VERSION}").into();
-
         v_flex()
             .id("app-brand-popover")
             .w(px(236.))
@@ -526,7 +524,7 @@ impl DownloadApp {
                 format!("About {APP_NAME}").into(),
                 foreground,
                 false,
-                Some(about_hint),
+                None,
                 hover,
                 false,
                 cx.listener(|this, _, window, cx| {
