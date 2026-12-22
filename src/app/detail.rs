@@ -594,6 +594,21 @@ fn detail_domain_char_budget(main_w: f32, narrow: bool) -> usize {
     path_chars_for_width((main_w - used).max(72.0))
 }
 
+/// Wide layout keeps `detail_name_char_budget`. Narrow 15px semibold is wider
+/// than that 8px/char estimate, so a long name's `...` was clipped to one dot.
+fn detail_filename_char_budget(main_w: f32, narrow: bool) -> usize {
+    if !narrow {
+        return detail_name_char_budget(main_w);
+    }
+    let tile = 36.0;
+    let head_gap = 10.0;
+    let used = PANEL_PAD_X + tile + head_gap * 2.0 + 28.0;
+    let name_px = (main_w - used).max(72.0);
+    ((name_px / 10.0).floor() as usize)
+        .saturating_sub(1)
+        .max(12)
+}
+
 fn with_facts(
     row: gpui::Div,
     facts: &[Fact],
@@ -682,7 +697,7 @@ pub(crate) fn render_detail(
     } else {
         job.filename.clone().into()
     };
-    let filename_label = ellipsize_name(&job.filename, detail_name_char_budget(main_w));
+    let filename_label = ellipsize_name(&job.filename, detail_filename_char_budget(main_w, narrow));
     let domain = url_domain(&job.url);
     let facts = detail_facts(job);
     let path = job.target_path.to_string_lossy().to_string();
@@ -738,32 +753,26 @@ pub(crate) fn render_detail(
         .child(filename_label)
         .tooltip(move |window, cx| soft_tooltip(filename_tip.clone(), tip_color, window, cx));
 
-    // Host + copy stay one unshrinkable unit so facts wrap instead of clipping
-    // the host. A long host is shortened in the string (GPUI overflow ellipsis
-    // does not paint `...`); `min_w_0` on the identity column is what lets that
-    // budget shrink. Copy sits after the host and still writes the full URL.
-    // Short hosts are unchanged.
+    // Host and copy are siblings of the wrapping facts row (as at 45def77).
+    // A nested host+copy flex sized to the host alone and painted the copy on
+    // the size text. Long hosts are ellipsized in the string; copy still writes
+    // the full URL. Short hosts are unchanged.
     let domain_shown = ellipsize_name(&domain, detail_domain_char_budget(main_w, narrow));
-    let domain_row = subtitle_row().text_color(secondary).child(
-        h_flex()
-            .id(SharedString::from(format!("detail-host-{}", job.id)))
-            .flex_shrink_0()
-            .gap(px(6.))
-            .items_center()
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .child(domain_shown),
-            )
-            .child(copy_button(
-                format!("copy-url-{}", job.id),
-                job.url.clone(),
-                "Copy full URL",
-                secondary,
-            )),
-    );
+    let domain_row = subtitle_row()
+        .text_color(secondary)
+        .child(
+            div()
+                .id(SharedString::from(format!("detail-host-{}", job.id)))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(domain_shown),
+        )
+        .child(copy_button(
+            format!("copy-url-{}", job.id),
+            job.url.clone(),
+            "Copy full URL",
+            secondary,
+        ));
     let identity = v_flex()
         .flex_1()
         .min_w_0()
@@ -1155,6 +1164,25 @@ mod tests {
         assert!(overflow.chars().count() <= wide);
         assert_eq!(ellipsize_name("example.com", wide).as_ref(), "example.com");
         assert_eq!(ellipsize_name("127.0.0.1", narrow).as_ref(), "127.0.0.1");
+    }
+
+    #[test]
+    fn narrow_filename_budget_keeps_a_full_ellipsis() {
+        let name = "Ardia-Setup-x64-very-long-release-name-dl.exe";
+        let wide = detail_filename_char_budget(960.0 - 220.0, false);
+        let narrow = detail_filename_char_budget(420.0, true);
+        assert_eq!(wide, detail_name_char_budget(960.0 - 220.0));
+        let shown = ellipsize_name(name, narrow);
+        assert!(
+            shown.as_ref().ends_with("..."),
+            "narrow name must keep three dots: {shown}"
+        );
+        assert!(shown.chars().count() <= narrow);
+        assert!(narrow < name.chars().count());
+        assert_eq!(
+            ellipsize_name("Ardia-Setup-x64.exe", narrow).as_ref(),
+            "Ardia-Setup-x64.exe"
+        );
     }
 
     #[test]
