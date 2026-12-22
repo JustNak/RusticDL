@@ -14,7 +14,7 @@ mod settings_actions;
 mod settings_category;
 mod settings_panel;
 mod shortcuts;
-mod sidebar;
+pub(crate) mod sidebar;
 mod status_bar;
 pub(crate) mod title_bar;
 mod toast;
@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     canvas, div, point, prelude::FluentBuilder, px, size, AppContext, Bounds, Context, Corners,
     Entity, Focusable, InteractiveElement, IntoElement, KeyDownEvent, KeystrokeEvent, MouseButton,
-    MouseDownEvent, NavigationDirection, ParentElement, Render, Styled, Subscription, Task, Window,
-    WindowHandle,
+    MouseDownEvent, NavigationDirection, ParentElement, Pixels, Render, Styled, Subscription, Task,
+    Window, WindowHandle,
 };
 use gpui_component::{
     h_flex,
@@ -337,6 +337,8 @@ pub struct DownloadApp {
     update_busy: bool,
     update_check_gen: u64,
     available_update: Option<UpdateInfo>,
+    logo_menu_open: bool,
+    logo_menu_trigger_bounds: Option<Bounds<Pixels>>,
     update_status: Option<UpdateStatus>,
     update_icon_pulse_opacity: f32,
     update_icon_pulse_alive: bool,
@@ -572,6 +574,8 @@ impl DownloadApp {
             update_busy: false,
             update_check_gen: 0,
             available_update: None,
+            logo_menu_open: false,
+            logo_menu_trigger_bounds: None,
             update_status: None,
             update_icon_pulse_opacity: 1.0,
             update_icon_pulse_alive: false,
@@ -767,7 +771,7 @@ impl DownloadApp {
         self.open_settings(Some(SettingsCategory::About), window, cx);
     }
 
-    /// Escape owner (keystroke interceptor): dialogs → leave Settings → clear selection.
+    /// Escape owner (keystroke interceptor): dialogs → logo menu → leave Settings → clear selection.
     ///
     /// Runs before Input/dialog keybindings so Settings Esc matches mouse-back.
     /// Leaves search-field `clean_on_escape` alone when not in Settings.
@@ -778,6 +782,11 @@ impl DownloadApp {
     ) -> bool {
         if window.has_active_dialog(cx) {
             window.close_dialog(cx);
+            return true;
+        }
+        if self.logo_menu_open {
+            self.logo_menu_open = false;
+            cx.notify();
             return true;
         }
         if self.filter == FilterKind::Settings {
@@ -997,6 +1006,8 @@ impl Render for DownloadApp {
 mod connected_chrome_layout_tests;
 #[cfg(test)]
 mod entry_points_tests;
+#[cfg(test)]
+mod logo_menu_tests;
 #[cfg(test)]
 mod update_icon_tests;
 
