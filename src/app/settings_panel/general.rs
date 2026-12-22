@@ -118,7 +118,7 @@ impl DownloadApp {
                     .child(settings_control_row(
                         "Check for updates",
                         Some(
-                            "Same check as the brand menu and About dialog."
+                            "Same check as the brand menu and About."
                                 .into(),
                         ),
                         Button::new("settings-check-updates")
