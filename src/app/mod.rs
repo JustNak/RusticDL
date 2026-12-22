@@ -322,6 +322,9 @@ pub struct DownloadApp {
     draft_multi_connection_enabled: bool,
     /// Download Engine "Advanced" disclosure; collapsed whenever Settings opens.
     engine_advanced_open: bool,
+    /// Job whose details panel has "More" expanded. Cleared whenever the
+    /// panel shows another job, so it never opens for a different download.
+    detail_more_open: Option<String>,
     extension_settings_dirty: bool,
     extension_committed: ExtensionIntegrationSettings,
     extension_text_inputs_stale: bool,
@@ -551,6 +554,7 @@ impl DownloadApp {
             settings_form: None,
             draft_multi_connection_enabled,
             engine_advanced_open,
+            detail_more_open: None,
             extension_settings_dirty: false,
             extension_committed,
             extension_text_inputs_stale: false,
