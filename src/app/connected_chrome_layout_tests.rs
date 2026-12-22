@@ -150,8 +150,8 @@ fn assert_queue_card_inset(queue_view: &str) {
         "queue card top inset must be 8px"
     );
     assert!(
-        card.contains(".mx(px(10.))"),
-        "queue card horizontal inset must be 10px"
+        card.contains(".mx(px(QUEUE_CARD_MARGIN_X))"),
+        "queue card horizontal inset must use QUEUE_CARD_MARGIN_X"
     );
     assert!(
         card.contains(".mb(px(4.))"),
@@ -196,6 +196,42 @@ fn assert_queue_card_inset(queue_view: &str) {
         queue_view.contains(".when(!show_true_empty, |el| {\n                        el.when_some(detail, |el, job| {"),
         "true-empty queue must not mount the details panel"
     );
+    assert!(
+        queue_view.contains(
+            "keep_more_open(\n            &mut self.detail_more_open,\n            detail\n                .as_ref()\n                .filter(|_| !show_true_empty)"
+        ),
+        "true-empty queue must pass None into keep_more_open"
+    );
+    assert_queue_card_width(queue_view);
+}
+
+fn assert_queue_card_width(queue_view: &str) {
+    assert!(
+        queue_view.contains(
+            "pub(crate) const QUEUE_CARD_INSET_X: f32 = (QUEUE_CARD_MARGIN_X + QUEUE_CARD_BORDER_X) * 2.0;"
+        ),
+        "queue card inset must be (margin + border) * 2"
+    );
+    assert!(
+        queue_view.contains("let card_w = (main_w - QUEUE_CARD_INSET_X).max(0.0);"),
+        "card_w must subtract QUEUE_CARD_INSET_X from main_w"
+    );
+    assert!(
+        queue_view.contains("QueueColumns::from_main_width(card_w)"),
+        "column collapse must use card_w, not main_w"
+    );
+    assert!(
+        !queue_view.contains("QueueColumns::from_main_width(main_w)"),
+        "column collapse must not use un-inset main_w"
+    );
+    assert!(
+        queue_view.contains("cols,\n                                            card_w,"),
+        "render_job_row must receive card_w"
+    );
+    assert!(
+        queue_view.contains("detail_max_h,\n                                card_w,"),
+        "render_detail must receive card_w"
+    );
 }
 
 fn assert_main_column_shell_is_queue_only(app_mod: &str) {
@@ -213,6 +249,13 @@ fn run_all(sidebar: &str, title_bar: &str, status_bar: &str, queue_view: &str, a
     assert_status_bar_connected_chrome(status_bar);
     assert_queue_card_inset(queue_view);
     assert_main_column_shell_is_queue_only(app_mod);
+}
+
+#[test]
+fn queue_card_inset_x_is_22px() {
+    assert_eq!(super::queue_view::QUEUE_CARD_MARGIN_X, 10.0);
+    assert_eq!(super::queue_view::QUEUE_CARD_BORDER_X, 1.0);
+    assert_eq!(super::queue_view::QUEUE_CARD_INSET_X, 22.0);
 }
 
 #[test]

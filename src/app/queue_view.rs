@@ -32,6 +32,12 @@ use crate::format::filter_jobs;
 use crate::settings::SortColumn;
 
 const BATCH_REVEAL_DIR_CAP: usize = 5;
+/// Horizontal margin on each side of `#queue-card`.
+pub(crate) const QUEUE_CARD_MARGIN_X: f32 = 10.0;
+/// 1px border on each side of `#queue-card`.
+pub(crate) const QUEUE_CARD_BORDER_X: f32 = 1.0;
+/// Total horizontal inset of `#queue-card` inside the main column (margins + borders).
+pub(crate) const QUEUE_CARD_INSET_X: f32 = (QUEUE_CARD_MARGIN_X + QUEUE_CARD_BORDER_X) * 2.0;
 
 impl DownloadApp {
     pub(crate) fn handle_external_paths_drop(
@@ -94,7 +100,8 @@ impl DownloadApp {
         let viewport = window.viewport_size();
         let sidebar_w = self.settings.ui_density.sidebar_w();
         let main_w = (viewport.width.to_f64() as f32 - sidebar_w).max(0.0);
-        let cols = QueueColumns::from_main_width(main_w);
+        let card_w = (main_w - QUEUE_CARD_INSET_X).max(0.0);
+        let cols = QueueColumns::from_main_width(card_w);
         let density = self.settings.ui_density;
         let progress_style = self.settings.progress_style;
         let detail_max_h = {
@@ -247,7 +254,7 @@ impl DownloadApp {
                                             job,
                                             is_selected,
                                             cols,
-                                            main_w,
+                                            card_w,
                                             density,
                                             progress_style,
                                             &row_theme,
@@ -273,7 +280,7 @@ impl DownloadApp {
                     .flex_1()
                     .min_h_0()
                     .mt(px(8.))
-                    .mx(px(10.))
+                    .mx(px(QUEUE_CARD_MARGIN_X))
                     .mb(px(4.))
                     .rounded(px(10.))
                     .border_1()
@@ -291,7 +298,7 @@ impl DownloadApp {
                             el.child(render_detail(
                                 &job,
                                 detail_max_h,
-                                main_w,
+                                card_w,
                                 detail_more_open,
                                 active_preset,
                                 cx,
