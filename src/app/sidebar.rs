@@ -1,10 +1,10 @@
 use gpui::{
-    div, img, prelude::FluentBuilder, px, Context, Corner, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, Window,
-    WindowControlArea,
+    div, img, prelude::FluentBuilder, px, rgb, Context, Corner, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ObjectFit, ParentElement, StatefulInteractiveElement, Styled,
+    StyledImage, Window, WindowControlArea,
 };
 use gpui_component::{
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     divider::Divider,
     h_flex,
     menu::{DropdownMenu, PopupMenuItem},
@@ -95,7 +95,10 @@ impl DownloadApp {
                             let view = view.clone();
                             move |_, window, cx| {
                                 view.update(cx, |app, cx| {
-                                    app.begin_update_action(window, cx);
+                                    app.open_settings_about(window, cx);
+                                    if app.available_update.is_none() {
+                                        app.begin_update_check(true, cx);
+                                    }
                                 });
                             }
                         }),
@@ -156,10 +159,19 @@ impl DownloadApp {
             }
         };
 
+        let update_icon_color: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x1d4ed8 }).into();
+        let update_icon_fill_alpha = if is_dark { 0.18 } else { 0.12 };
+        let update_icon_border_alpha = if is_dark { 0.45 } else { 0.40 };
+        let update_icon_fill = update_icon_color.opacity(update_icon_fill_alpha);
+        let update_icon_fill_hover = update_icon_color.opacity(update_icon_fill_alpha + 0.10);
+        let update_icon_border = update_icon_color.opacity(update_icon_border_alpha);
+        let update_icon_opacity = self.update_icon_pulse_opacity;
+
         h_flex()
             .id("sidebar-brand")
             .h(px(SIDEBAR_BRAND_H))
             .px_3()
+            .gap(px(4.))
             .flex_shrink_0()
             .items_center()
             .w_full()
@@ -193,6 +205,45 @@ impl DownloadApp {
                         brand_menu,
                     ),
             )
+            .when_some(self.available_update.as_ref(), |el, info| {
+                el.child(
+                    Button::new("sidebar-update-available")
+                        .custom(ButtonCustomVariant::new(cx))
+                        .compact()
+                        .w(px(24.))
+                        .h(px(24.))
+                        .p_0()
+                        .flex_shrink_0()
+                        .tooltip(format!("Update available: v{}", info.latest_version))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_settings_about(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .id("sidebar-update-badge")
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(update_icon_border)
+                                .bg(update_icon_fill)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(move |s| s.bg(update_icon_fill_hover))
+                                .opacity(update_icon_opacity)
+                                .child(
+                                    Icon::empty()
+                                        .path("icons/download.svg")
+                                        .with_size(px(13.))
+                                        .text_color(update_icon_color),
+                                ),
+                        ),
+                )
+            })
     }
 
     pub(crate) fn render_sidebar(

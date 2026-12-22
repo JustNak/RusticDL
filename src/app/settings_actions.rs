@@ -280,9 +280,10 @@ impl DownloadApp {
         }
         self.settings.update_channel = channel;
         self.available_update = None;
+        self.update_status = None;
         self.update_check_gen = self.update_check_gen.wrapping_add(1);
         self.update_busy = false;
-        self.clear_update_toast(cx);
+        self.sync_update_icon_pulse(cx);
         cx.notify();
     }
 

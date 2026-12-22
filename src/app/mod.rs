@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     canvas, div, point, prelude::FluentBuilder, px, size, AppContext, Bounds, Context, Corners,
     Entity, Focusable, InteractiveElement, IntoElement, KeyDownEvent, KeystrokeEvent, MouseButton,
-    MouseDownEvent, NavigationDirection, ParentElement, Render, Styled, Subscription, Window,
+    MouseDownEvent, NavigationDirection, ParentElement, Render, Styled, Subscription, Task, Window,
     WindowHandle,
 };
 use gpui_component::{
@@ -60,6 +60,7 @@ use crate::tray::show_main_window;
 use crate::tray::{main_window_hwnd, SystemTray, TrayEvent};
 use crate::updater::UpdateInfo;
 use toast::Toast;
+use update_flow::UpdateStatus;
 use widgets::render_vignette_overlay;
 
 /// Lazily constructed Settings form entities + subscriptions.
@@ -335,7 +336,10 @@ pub struct DownloadApp {
     update_busy: bool,
     update_check_gen: u64,
     available_update: Option<UpdateInfo>,
-    update_toast_id: Option<u64>,
+    update_status: Option<UpdateStatus>,
+    update_icon_pulse_opacity: f32,
+    update_icon_pulse_alive: bool,
+    update_icon_pulse_task: Option<Task<()>>,
     pending_whats_new: Option<PendingWhatsNew>,
     pending_show_whats_new: bool,
     system_tray: Option<SystemTray>,
@@ -567,7 +571,10 @@ impl DownloadApp {
             update_busy: false,
             update_check_gen: 0,
             available_update: None,
-            update_toast_id: None,
+            update_status: None,
+            update_icon_pulse_opacity: 1.0,
+            update_icon_pulse_alive: false,
+            update_icon_pulse_task: None,
             pending_whats_new: None,
             pending_show_whats_new: false,
             system_tray,
@@ -832,6 +839,7 @@ impl Render for DownloadApp {
         // window key must still get its drawables back. Only restores.
         #[cfg(target_os = "macos")]
         crate::mac_hidden_buffers::restore_if_unhidden(window);
+        self.sync_update_icon_pulse(cx);
         if self.window_hidden_to_tray {
             // Skip laying out/shaping/painting the full UI tree while the
             // window is hidden to the system tray.
@@ -983,6 +991,8 @@ impl Render for DownloadApp {
 
 #[cfg(test)]
 mod entry_points_tests;
+#[cfg(test)]
+mod update_icon_tests;
 
 #[cfg(test)]
 mod settings_route_tests {
