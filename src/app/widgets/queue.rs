@@ -2,9 +2,7 @@ use gpui::{
     div, prelude::FluentBuilder, px, rgb, Context, Hsla, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
-use gpui_component::{
-    h_flex, tag::Tag, tooltip::Tooltip, Icon, IconName, Sizable, StyledExt, Theme,
-};
+use gpui_component::{h_flex, tooltip::Tooltip, Icon, IconName, Sizable, StyledExt, Theme};
 
 use super::super::layout::{
     QueueColumns, COL_ACTIONS_W, COL_DATE_W, COL_ETA_W, COL_SIZE_W, COL_SPEED_W, FILE_ICON_W,
@@ -121,34 +119,6 @@ pub(crate) fn status_color(tone: i32, theme: &gpui_component::Theme, accent: Hsl
     }
 }
 
-pub(crate) fn status_tag(
-    status: &'static str,
-    tone: i32,
-    chrome: Option<crate::appearance::PresetChrome>,
-) -> Tag {
-    match tone {
-        1 => match chrome {
-            Some(c) => Tag::custom(c.accent, c.on_accent, c.accent),
-            None => Tag::primary(),
-        }
-        .small()
-        .child(status),
-        2 => Tag::success().small().child(status),
-        3 => Tag::warning().small().child(status),
-        4 => Tag::danger().small().child(status),
-        _ => Tag::secondary().small().child(status),
-    }
-}
-
-pub(crate) fn file_extension_label(filename: &str) -> String {
-    std::path::Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_else(|| "—".into())
-}
-
 /// Icon colour for a file-type group: its own colour for the mode, or the
 /// preset's `muted_foreground` for `Other`.
 pub(crate) fn file_type_icon_color(kind: FileTypeKind, is_dark: bool, muted: Hsla) -> Hsla {
@@ -229,7 +199,8 @@ pub(crate) fn name_char_budget(main_w: f32, cols: QueueColumns) -> usize {
 }
 
 pub(crate) fn detail_name_char_budget(main_w: f32) -> usize {
-    let used = 40.0 + 16.0 + 96.0 + 28.0 + 24.0;
+    // Panel padding, state tile and gap, close button and gap.
+    let used = 40.0 + 40.0 + 12.0 + 28.0 + 12.0;
     let name_px = (main_w - used).max(200.0);
     ((name_px / 8.0) as usize).clamp(40, 280)
 }
@@ -248,8 +219,8 @@ pub(crate) fn ellipsize_name(name: &str, max_chars: usize) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::{
-        detail_name_char_budget, ellipsize_name, file_extension_label, file_type_icon_color,
-        name_char_budget, tile_icon_color, QueueColumns,
+        detail_name_char_budget, ellipsize_name, file_type_icon_color, name_char_budget,
+        tile_icon_color, QueueColumns,
     };
     use crate::appearance::{hsla_to_hex, stock_theme};
     use crate::download::FileTypeKind;
@@ -285,14 +256,6 @@ mod tests {
         let name = "HELL.MODE.S02E02.A.NEW.FRIEND.1080p.HIDI.WEB-DL.AAC2.0.H.264-VARYG.mkv.zip";
         assert!(detail_name_char_budget(1100.0) >= name.chars().count());
         assert!(detail_name_char_budget(0.0) >= 40);
-    }
-
-    #[test]
-    fn file_extension_label_uses_last_segment() {
-        assert_eq!(file_extension_label("movie.mkv.zip"), "zip");
-        assert_eq!(file_extension_label("track.FLAC"), "flac");
-        assert_eq!(file_extension_label("song.mp3"), "mp3");
-        assert_eq!(file_extension_label("README"), "—");
     }
 
     #[test]

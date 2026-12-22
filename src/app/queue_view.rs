@@ -16,7 +16,7 @@ use gpui_component::{
 };
 
 use super::add_dialog::enqueue_urls;
-use super::detail::render_detail;
+use super::detail::{keep_more_open, render_detail, shows_more};
 use super::job_row::render_job_row;
 use super::layout::{
     QueueColumns, COL_ACTIONS_W, COL_DATE_W, COL_ETA_W, COL_SIZE_W, COL_SPEED_W, DETAIL_MAX_H,
@@ -107,6 +107,16 @@ impl DownloadApp {
         } else {
             self.selected_job().cloned()
         };
+        keep_more_open(
+            &mut self.detail_more_open,
+            detail
+                .as_ref()
+                .filter(|_| !show_true_empty)
+                .filter(|job| shows_more(job.state))
+                .map(|job| job.id.as_str()),
+        );
+        let detail_more_open = self.detail_more_open.is_some();
+        let active_preset = self.settings.active_preset();
         let bottom_open = multi_selected || detail.is_some();
         let sort_col = self.settings.sort_column;
         let sort_dir = self.settings.sort_direction;
@@ -273,9 +283,20 @@ impl DownloadApp {
                     .shadow_sm()
                     .child(header)
                     .child(list)
-                    .when(multi_selected, |el| el.child(self.render_batch_bar(cx)))
-                    .when_some(detail, |el, job| {
-                        el.child(render_detail(&job, detail_max_h, main_w, cx))
+                    .when(!show_true_empty && multi_selected, |el| {
+                        el.child(self.render_batch_bar(cx))
+                    })
+                    .when(!show_true_empty, |el| {
+                        el.when_some(detail, |el, job| {
+                            el.child(render_detail(
+                                &job,
+                                detail_max_h,
+                                main_w,
+                                detail_more_open,
+                                active_preset,
+                                cx,
+                            ))
+                        })
                     }),
             )
             .into_any_element()

@@ -186,6 +186,16 @@ fn assert_queue_card_inset(queue_view: &str) {
         header.contains(".border_color(chrome.header_hairline)"),
         "column header must use the connected-chrome hairline"
     );
+    assert!(
+        queue_view.contains(
+            ".when(!show_true_empty && multi_selected, |el| {\n                        el.child(self.render_batch_bar(cx))\n                    })"
+        ),
+        "true-empty queue must not mount the batch bar"
+    );
+    assert!(
+        queue_view.contains(".when(!show_true_empty, |el| {\n                        el.when_some(detail, |el, job| {"),
+        "true-empty queue must not mount the details panel"
+    );
 }
 
 fn assert_main_column_shell_is_queue_only(app_mod: &str) {

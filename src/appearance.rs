@@ -55,9 +55,22 @@ pub fn resolve_accent_color(settings: &Settings, is_dark: bool) -> Option<Hsla> 
     if settings.active_preset() != ThemePreset::Custom {
         return None;
     }
+    if settings.accent_preset == AccentPreset::Custom {
+        return Some(custom_accent_hsla(
+            settings.accent_hue,
+            settings.accent_saturation,
+            settings.accent_lightness,
+        ));
+    }
+    named_accent_color(settings.accent_preset, is_dark)
+}
+
+/// Color of a named Customize swatch for the mode. `None` for Default and
+/// Custom, which have no fixed swatch.
+pub fn named_accent_color(accent: AccentPreset, is_dark: bool) -> Option<Hsla> {
     let scale = if is_dark { 400 } else { 600 };
-    let color = match settings.accent_preset {
-        AccentPreset::Default => return None,
+    let color = match accent {
+        AccentPreset::Default | AccentPreset::Custom => return None,
         AccentPreset::Blue => ColorName::Blue.scale(scale),
         AccentPreset::Cyan => ColorName::Cyan.scale(scale),
         AccentPreset::Emerald => ColorName::Emerald.scale(scale),
@@ -66,13 +79,6 @@ pub fn resolve_accent_color(settings: &Settings, is_dark: bool) -> Option<Hsla> 
         AccentPreset::Violet => ColorName::Violet.scale(scale),
         AccentPreset::Orange => ColorName::Orange.scale(scale),
         AccentPreset::Slate => ColorName::Gray.scale(if is_dark { 300 } else { 700 }),
-        AccentPreset::Custom => {
-            return Some(custom_accent_hsla(
-                settings.accent_hue,
-                settings.accent_saturation,
-                settings.accent_lightness,
-            ));
-        }
     };
     Some(color)
 }
