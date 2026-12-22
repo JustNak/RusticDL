@@ -576,10 +576,22 @@ fn subtitle_row() -> gpui::Div {
     h_flex()
         .w_full()
         .min_w_0()
+        .flex_wrap()
         .gap(px(6.))
         .items_center()
         .text_xs()
         .line_height(px(18.))
+}
+
+/// Characters the host may occupy in the identity column. Longer hosts get a
+/// real `...` in the string; GPUI overflow ellipsis does not paint here. Copy
+/// sits after the host and is not counted in this budget.
+fn detail_domain_char_budget(main_w: f32, narrow: bool) -> usize {
+    let tile = if narrow { 36.0 } else { 40.0 };
+    let head_gap = if narrow { 10.0 } else { 12.0 };
+    // Panel padding, tile, both head gaps, close, copy, host-copy gap.
+    let used = PANEL_PAD_X + tile + head_gap * 2.0 + 28.0 + 20.0 + 6.0;
+    path_chars_for_width((main_w - used).max(72.0))
 }
 
 fn with_facts(
@@ -726,25 +738,32 @@ pub(crate) fn render_detail(
         .child(filename_label)
         .tooltip(move |window, cx| soft_tooltip(filename_tip.clone(), tip_color, window, cx));
 
-    // Do not flex-grow the domain: the copy control sits directly after it
-    // (mockup). min_w_0 lets a long host shrink instead of widening the panel.
-    let domain_row = subtitle_row()
-        .text_color(secondary)
-        .child(
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .when(!narrow, |d| d.flex_shrink_0().max_w(relative(0.5)))
-                .child(domain),
-        )
-        .child(copy_button(
-            format!("copy-url-{}", job.id),
-            job.url.clone(),
-            "Copy full URL",
-            secondary,
-        ));
+    // Host + copy stay one unshrinkable unit so facts wrap instead of clipping
+    // the host. A long host is shortened in the string (GPUI overflow ellipsis
+    // does not paint `...`); `min_w_0` on the identity column is what lets that
+    // budget shrink. Copy sits after the host and still writes the full URL.
+    // Short hosts are unchanged.
+    let domain_shown = ellipsize_name(&domain, detail_domain_char_budget(main_w, narrow));
+    let domain_row = subtitle_row().text_color(secondary).child(
+        h_flex()
+            .id(SharedString::from(format!("detail-host-{}", job.id)))
+            .flex_shrink_0()
+            .gap(px(6.))
+            .items_center()
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child(domain_shown),
+            )
+            .child(copy_button(
+                format!("copy-url-{}", job.id),
+                job.url.clone(),
+                "Copy full URL",
+                secondary,
+            )),
+    );
     let identity = v_flex()
         .flex_1()
         .min_w_0()
@@ -1108,6 +1127,34 @@ mod tests {
             shown,
             format!("data:application/octet-stream;base64,{}...", "A".repeat(40))
         );
+    }
+
+    #[test]
+    fn long_host_is_ellipsized_short_host_is_not() {
+        let host = "cdn-releases-very-long-product-hostname-assets.example.com";
+        let wide = detail_domain_char_budget(960.0 - 220.0, false);
+        let narrow = detail_domain_char_budget(420.0, true);
+        let wide_shown = ellipsize_name(host, wide);
+        let narrow_shown = ellipsize_name(host, narrow);
+        assert_eq!(
+            wide_shown.as_ref(),
+            host,
+            "this host fits the identity column at 960"
+        );
+        assert!(
+            narrow_shown.contains("..."),
+            "narrow host must ellipsize: {narrow_shown}"
+        );
+        assert!(narrow_shown.chars().count() <= narrow);
+        let too_long = format!("{host}.{host}");
+        let overflow = ellipsize_name(&too_long, wide);
+        assert!(
+            overflow.contains("..."),
+            "a host longer than the identity column must ellipsize: {overflow}"
+        );
+        assert!(overflow.chars().count() <= wide);
+        assert_eq!(ellipsize_name("example.com", wide).as_ref(), "example.com");
+        assert_eq!(ellipsize_name("127.0.0.1", narrow).as_ref(), "127.0.0.1");
     }
 
     #[test]
