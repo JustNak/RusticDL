@@ -45,20 +45,6 @@ fn is_path_sep(c: char) -> bool {
     c == '/' || c == '\\'
 }
 
-/// `(head, tail)` where `tail` is the last two segments of `path`.
-pub(crate) fn split_path_tail(path: &str) -> (&str, &str) {
-    let seps: Vec<usize> = path
-        .char_indices()
-        .filter(|(_, c)| is_path_sep(*c))
-        .map(|(i, _)| i)
-        .collect();
-    if seps.len() < 2 {
-        return ("", path);
-    }
-    let cut = seps[seps.len() - 2] + 1;
-    (&path[..cut], &path[cut..])
-}
-
 /// Keeps the root plus the first folder and the last two segments, eliding the
 /// middle: `C:\Users\...\Programs\setup.exe`. Paths with nothing worth eliding
 /// come back unchanged.
@@ -100,6 +86,117 @@ pub(crate) fn shorten_path_middle(path: &str) -> String {
         &path[..head_end],
         &path[tail_sep_at + 1..]
     )
+}
+
+/// 12px path text. A little wide so a fitted path still clears its slot.
+const PATH_CHAR_PX: f32 = 7.0;
+/// Panel `px_5` on both sides.
+const PANEL_PAD_X: f32 = 40.0;
+const LOC_GAP: f32 = 12.0;
+
+fn path_chars_for_width(px_w: f32) -> usize {
+    ((px_w / PATH_CHAR_PX).floor() as usize)
+        .saturating_sub(1)
+        .max(8)
+}
+
+fn action_button_width(action: DetailAction) -> f32 {
+    // Small button: 12px pad each side, 14px icon, 4px gap, label.
+    24.0 + 14.0 + 4.0 + action.label().chars().count() as f32 * 7.2
+}
+
+fn actions_row_width(actions: &[DetailAction]) -> f32 {
+    if actions.is_empty() {
+        return 0.0;
+    }
+    let buttons: f32 = actions.iter().copied().map(action_button_width).sum();
+    buttons + 8.0 * (actions.len() - 1) as f32
+}
+
+fn location_chrome(show_more: bool) -> f32 {
+    // Folder, gaps, copy button. More is the chevron, label, and padding.
+    let mut width = 14.0 + 6.0 + 20.0 + 6.0;
+    if show_more {
+        width += 4.0 + 58.0;
+    }
+    width
+}
+
+/// Wide layout puts the actions on the next row when the path and the buttons
+/// cannot share one row. The narrow layout already stacks them.
+pub(crate) fn detail_foot_wraps(
+    main_w: f32,
+    path: &str,
+    show_more: bool,
+    actions: &[DetailAction],
+) -> bool {
+    if detail_is_narrow(main_w) || actions.is_empty() {
+        return false;
+    }
+    let content = (main_w - PANEL_PAD_X).max(0.0);
+    let path_px = path.chars().count() as f32 * PATH_CHAR_PX;
+    let needed = location_chrome(show_more) + path_px + LOC_GAP + actions_row_width(actions);
+    needed > content
+}
+
+/// Characters the path may occupy. A wrapped or narrow foot gives the path the
+/// full content width; otherwise the actions keep their place on the right.
+pub(crate) fn detail_path_char_budget(
+    main_w: f32,
+    narrow: bool,
+    show_more: bool,
+    actions: &[DetailAction],
+    path: &str,
+) -> usize {
+    let content = (main_w - PANEL_PAD_X).max(0.0);
+    let mut slot = content - location_chrome(show_more);
+    if !narrow && !detail_foot_wraps(main_w, path, show_more, actions) {
+        slot -= LOC_GAP + actions_row_width(actions);
+    }
+    path_chars_for_width(slot.max(0.0))
+}
+
+/// Path text for the panel. A path that fits is unchanged. A longer path uses
+/// the mockup middle form when that fits, otherwise a visible `...` with the
+/// end of the file name kept. Never drops characters without the ellipsis.
+pub(crate) fn fit_path(path: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    let n = chars.len();
+    if n <= max_chars {
+        return path.to_string();
+    }
+    let mockup = shorten_path_middle(path);
+    if mockup != path && mockup.chars().count() <= max_chars {
+        return mockup;
+    }
+
+    let ell = PATH_ELLIPSIS.chars().count();
+    let filename: Vec<char> = chars
+        .iter()
+        .copied()
+        .rev()
+        .take_while(|c| !is_path_sep(*c))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let file_len = filename.len();
+
+    if max_chars <= ell || file_len + ell >= max_chars {
+        let tail_len = max_chars.saturating_sub(ell).max(1).min(file_len.max(1));
+        let tail: String = filename
+            .iter()
+            .skip(file_len.saturating_sub(tail_len))
+            .collect();
+        return format!("{PATH_ELLIPSIS}{tail}");
+    }
+
+    let keep = max_chars - ell;
+    let tail_len = file_len.max(keep / 2).min(keep.saturating_sub(1));
+    let head_len = keep - tail_len;
+    let head: String = chars.iter().take(head_len).collect();
+    let tail: String = chars.iter().skip(n - tail_len).collect();
+    format!("{head}{PATH_ELLIPSIS}{tail}")
 }
 
 /// One unlabeled fact in the subtitle.
@@ -334,6 +431,16 @@ pub(crate) fn download_blue(is_dark: bool) -> Hsla {
     named_accent_color(AccentPreset::Blue, is_dark).expect("Blue is a named swatch")
 }
 
+/// Downloaded-amount text. Indigo light uses the next darker Blue step so the
+/// amount clears 4.5:1 on that panel. Every other case keeps the swatch.
+pub(crate) fn downloaded_amount_blue(preset: ThemePreset, is_dark: bool) -> Hsla {
+    if preset == ThemePreset::Indigo && !is_dark {
+        rgb(0x1d4ed8).into()
+    } else {
+        download_blue(is_dark)
+    }
+}
+
 fn ink(hex: u32) -> Hsla {
     rgb(hex).into()
 }
@@ -533,7 +640,9 @@ pub(crate) fn render_detail(
     let fact_color = ink(colors.fact);
     let err = ink(colors.err);
     let blue = download_blue(is_dark);
+    let amount_blue = downloaded_amount_blue(preset, is_dark);
     let narrow = detail_is_narrow(main_w);
+    let content_w = (main_w - PANEL_PAD_X).max(0.0);
     let state = job.state;
     let completed = state == JobState::Completed;
 
@@ -659,12 +768,17 @@ pub(crate) fn render_detail(
                         false,
                         secondary,
                         fact_color,
-                        blue,
+                        amount_blue,
                     ))
                 })
             } else {
                 el.child(with_facts(
-                    domain_row, &facts, true, secondary, fact_color, blue,
+                    domain_row,
+                    &facts,
+                    true,
+                    secondary,
+                    fact_color,
+                    amount_blue,
                 ))
             }
         });
@@ -682,6 +796,7 @@ pub(crate) fn render_detail(
         .px_0()
         .mt(px(-2.))
         .mr(px(-6.))
+        .flex_shrink_0()
         .tooltip("Hide details")
         .on_click(cx.listener(|this, _, _, cx| {
             this.clear_selection();
@@ -689,7 +804,7 @@ pub(crate) fn render_detail(
         }));
 
     let head = h_flex()
-        .w_full()
+        .w(px(content_w))
         .min_w_0()
         .gap(px(head_gap))
         .items_start()
@@ -700,25 +815,27 @@ pub(crate) fn render_detail(
     let progress = bar_color.map(|color| {
         let value = job.progress.clamp(0.0, 100.0) as f32;
         let tip: SharedString = format!("{:.1}%", job.progress).into();
-        div()
-            .id("detail-progress")
-            .ml(px(indent))
-            .h(px(4.))
-            .rounded(px(2.))
-            .bg(theme.foreground.opacity(0.2))
-            .relative()
-            .overflow_hidden()
-            .tooltip(move |window, cx| soft_tooltip(tip.clone(), tip_color, window, cx))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .h_full()
-                    .w(relative(value / 100.0))
-                    .rounded(px(2.))
-                    .bg(color),
-            )
+        div().w(px(content_w)).pl(px(indent)).child(
+            div()
+                .id("detail-progress")
+                .w_full()
+                .h(px(4.))
+                .rounded(px(2.))
+                .bg(theme.foreground.opacity(0.2))
+                .relative()
+                .overflow_hidden()
+                .tooltip(move |window, cx| soft_tooltip(tip.clone(), tip_color, window, cx))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h_full()
+                        .w(relative(value / 100.0))
+                        .rounded(px(2.))
+                        .bg(color),
+                ),
+        )
     });
 
     let engine = more_open.then(|| {
@@ -726,7 +843,8 @@ pub(crate) fn render_detail(
         let count = fields.len();
         fields.into_iter().enumerate().fold(
             h_flex()
-                .ml(px(indent))
+                .w(px(content_w))
+                .pl(px(indent))
                 .gap_3()
                 .items_center()
                 .flex_wrap()
@@ -740,6 +858,7 @@ pub(crate) fn render_detail(
 
     let error = job.error.clone().map(|message| {
         h_flex()
+            .w(px(content_w))
             .pl(px(indent))
             .gap_2()
             .items_center()
@@ -754,34 +873,14 @@ pub(crate) fn render_detail(
             .child(div().flex_1().min_w_0().child(message))
     });
 
-    let path_text = if narrow {
-        div()
-            .min_w_0()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .child(shorten_path_middle(&path))
-            .into_any_element()
-    } else {
-        let (head, tail) = split_path_tail(&path);
-        h_flex()
-            .min_w_0()
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(head.to_string()),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .child(tail.to_string()),
-            )
-            .into_any_element()
-    };
+    let wrap_foot = detail_foot_wraps(main_w, &path, show_more, &actions);
+    let path_budget = detail_path_char_budget(main_w, narrow, show_more, &actions, &path);
+    let path_shown = fit_path(&path, path_budget);
+    let path_text = div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .child(path_shown)
+        .into_any_element();
 
     let more_toggle = show_more.then(|| {
         let id = id.clone();
@@ -820,9 +919,9 @@ pub(crate) fn render_detail(
     });
 
     let location = h_flex()
-        .flex_1()
+        .when(narrow || wrap_foot, |el| el.w_full())
+        .when(!narrow && !wrap_foot, |el| el.flex_1().min_w(px(300.)))
         .min_w_0()
-        .when(!narrow, |el| el.min_w(px(300.)))
         .gap(px(6.))
         .items_center()
         .text_xs()
@@ -886,18 +985,25 @@ pub(crate) fn render_detail(
 
     let foot = if narrow {
         v_flex()
-            .w_full()
+            .w(px(content_w))
             .min_w_0()
+            .gap_2()
             .child(action_row)
             .child(location)
             .into_any_element()
+    } else if wrap_foot {
+        v_flex()
+            .w(px(content_w))
+            .min_w_0()
+            .gap_2()
+            .child(location)
+            .child(action_row.w_full().justify_end())
+            .into_any_element()
     } else {
         h_flex()
-            .w_full()
+            .w(px(content_w))
             .min_w_0()
-            .flex_wrap()
             .gap_x_3()
-            .gap_y_2()
             .items_center()
             .child(location)
             .child(action_row)
@@ -906,6 +1012,7 @@ pub(crate) fn render_detail(
 
     v_flex()
         .id("job-detail")
+        .w(px(main_w))
         .flex_shrink_0()
         .max_h(px(max_h))
         .min_h_0()
@@ -915,6 +1022,7 @@ pub(crate) fn render_detail(
         .child(
             div()
                 .id("job-detail-scroll")
+                .w(px(main_w))
                 .max_h(px(max_h))
                 .min_h_0()
                 .overflow_y_scroll()
@@ -923,6 +1031,7 @@ pub(crate) fn render_detail(
                 .pb_3()
                 .child(
                     v_flex()
+                        .w(px(content_w))
                         .gap_3()
                         .child(head)
                         .children(progress)
@@ -1001,27 +1110,6 @@ mod tests {
     }
 
     #[test]
-    fn wide_path_splits_off_the_last_two_segments() {
-        assert_eq!(
-            split_path_tail(r"C:\Users\ZeusVeilmon\Downloads\Programs\Ardia-Setup-x64.exe"),
-            (
-                r"C:\Users\ZeusVeilmon\Downloads\",
-                r"Programs\Ardia-Setup-x64.exe"
-            )
-        );
-        assert_eq!(
-            split_path_tail("/home/zeus/Downloads/Programs/a.exe"),
-            ("/home/zeus/Downloads/", "Programs/a.exe")
-        );
-        assert_eq!(split_path_tail("a.exe"), ("", "a.exe"));
-        assert_eq!(split_path_tail("/a.exe"), ("", "/a.exe"));
-        assert_eq!(
-            split_path_tail("/home/Zoë/Téléchargements/文件夹/видео.mkv"),
-            ("/home/Zoë/Téléchargements/", "文件夹/видео.mkv")
-        );
-    }
-
-    #[test]
     fn narrow_path_is_middle_shortened() {
         assert_eq!(
             shorten_path_middle(r"C:\Users\ZeusVeilmon\Downloads\Programs\Ardia-Setup-x64.exe"),
@@ -1071,6 +1159,103 @@ mod tests {
             "/ü/é/文/字",
             "a one-char middle is not worth eliding"
         );
+    }
+
+    #[test]
+    fn path_that_fits_is_left_alone() {
+        let path = "/tmp/rusticdl-verify-panel-dark/downPrograms/Ardia-Setup-x64-dl (7).exe";
+        assert_eq!(fit_path(path, path.chars().count()), path);
+        assert_eq!(fit_path("a.exe", 40), "a.exe");
+    }
+
+    #[test]
+    fn path_that_does_not_fit_keeps_a_visible_ellipsis_and_the_filename_end() {
+        let path = "/tmp/rusticdl-verify-panel-dark/downPrograms/Ardia-Setup-x64-dl (7).exe";
+        assert_eq!(
+            fit_path(path, 56),
+            "/tmp/.../downPrograms/Ardia-Setup-x64-dl (7).exe"
+        );
+        let shown = fit_path(path, 40);
+        assert_eq!(shown, "/tmp/rustic...Ardia-Setup-x64-dl (7).exe");
+        assert!(shown.contains("..."));
+        assert!(shown.ends_with("Ardia-Setup-x64-dl (7).exe"));
+        assert!(shown.chars().count() <= 40);
+
+        let tight = fit_path(path, 16);
+        assert_eq!(tight, "...64-dl (7).exe");
+        assert!(tight.starts_with("..."));
+        assert!(tight.ends_with(".exe"));
+    }
+
+    #[test]
+    fn fitted_non_ascii_path_stays_on_char_boundaries() {
+        let path = "/home/Zoë/Téléchargements/文件夹/очень-длинное-имя-видео.mkv";
+        assert_eq!(
+            fit_path(path, 40),
+            "/home/Zoë/...очень-длинное-имя-видео.mkv"
+        );
+        assert_eq!(
+            shorten_path_middle(path),
+            "/home/.../文件夹/очень-длинное-имя-видео.mkv"
+        );
+        let shown = fit_path(path, 28);
+        assert_eq!(shown, "...ень-длинное-имя-видео.mkv");
+        assert!(shown.contains("..."));
+        assert!(shown.ends_with(".mkv"));
+        let tight = fit_path(path, 12);
+        assert_eq!(tight, "...видео.mkv");
+    }
+
+    #[test]
+    fn long_path_at_960_wraps_actions_and_keeps_the_filename() {
+        let main_w = 960.0 - 220.0;
+        let path = "/tmp/rusticdl-verify-panel-dark/very/long/downPrograms/folder/Ardia-Setup-x64-dl (7).exe";
+        for state in [
+            JobState::Queued,
+            JobState::Starting,
+            JobState::Downloading,
+            JobState::Paused,
+            JobState::Completed,
+            JobState::Failed,
+            JobState::Canceled,
+        ] {
+            let actions = detail_actions(&job(state));
+            let show_more = shows_more(state);
+            assert!(
+                detail_foot_wraps(main_w, path, show_more, &actions),
+                "{state:?} should wrap a long path at 960px"
+            );
+            let budget = detail_path_char_budget(main_w, false, show_more, &actions, path);
+            let shown = fit_path(path, budget);
+            assert!(
+                shown.ends_with("Ardia-Setup-x64-dl (7).exe"),
+                "{state:?} {shown}"
+            );
+            assert!(
+                shown == path || shown.contains("..."),
+                "{state:?} lost characters without an ellipsis: {shown}"
+            );
+            assert!(shown.chars().count() <= budget, "{state:?} {shown}");
+        }
+
+        let short = r"C:\Users\ZeusVeilmon\Downloads\Programs\Ardia-Setup-x64.exe";
+        let paused = detail_actions(&job(JobState::Paused));
+        assert!(
+            !detail_foot_wraps(1040.0, short, true, &paused),
+            "a short path and one action stay on one row"
+        );
+    }
+
+    #[test]
+    fn narrow_path_budget_uses_the_full_row() {
+        let path = r"C:\Users\ZeusVeilmon\Downloads\Programs\Ardia-Setup-x64.exe";
+        let actions = detail_actions(&job(JobState::Completed));
+        let budget = detail_path_char_budget(400.0, true, false, &actions, path);
+        assert_eq!(
+            fit_path(path, budget),
+            r"C:\Users\...\Programs\Ardia-Setup-x64.exe"
+        );
+        assert!(!detail_foot_wraps(400.0, path, false, &actions));
     }
 
     #[test]
@@ -1352,6 +1537,18 @@ mod tests {
     fn download_blue_is_the_customize_blue_swatch() {
         assert_eq!(hsla_to_hex(download_blue(true)), "#60a5fa");
         assert_eq!(hsla_to_hex(download_blue(false)), "#2563eb");
+        assert_eq!(
+            hsla_to_hex(downloaded_amount_blue(ThemePreset::Indigo, false)),
+            "#1d4ed8"
+        );
+        assert_eq!(
+            hsla_to_hex(downloaded_amount_blue(ThemePreset::Default, false)),
+            "#2563eb"
+        );
+        assert_eq!(
+            hsla_to_hex(downloaded_amount_blue(ThemePreset::Indigo, true)),
+            "#60a5fa"
+        );
     }
 
     /// The panel paints `secondary` at 28% over `background`.
@@ -1381,7 +1578,7 @@ mod tests {
                     ("ok", ink.ok),
                     ("warn", ink.warn),
                     ("err", ink.err),
-                    ("blue", hex_of(download_blue(is_dark))),
+                    ("blue", hex_of(downloaded_amount_blue(preset, is_dark))),
                 ];
                 for (role, color) in roles {
                     let ratio = contrast_ratio(color, bg);
@@ -1396,7 +1593,18 @@ mod tests {
                 }
             }
         }
-        // The required Blue light swatch (#2563eb) on Indigo light's panel.
-        assert_eq!(failures, ["Indigo light blue 4.47"]);
+        assert_eq!(failures, Vec::<String>::new());
+        let indigo_bg = panel_bg(ThemePreset::Indigo, false);
+        let amount = hex_of(downloaded_amount_blue(ThemePreset::Indigo, false));
+        assert_eq!(amount, 0x1d4ed8);
+        assert!(
+            contrast_ratio(amount, indigo_bg) >= 4.5,
+            "Indigo light downloaded amount {:.2}",
+            contrast_ratio(amount, indigo_bg)
+        );
+        assert!(
+            contrast_ratio(0x2563eb, indigo_bg) < 4.5,
+            "the lighter Blue step is the one that missed 4.5:1"
+        );
     }
 }
