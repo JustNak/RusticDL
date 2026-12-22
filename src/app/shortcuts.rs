@@ -31,7 +31,7 @@ impl DownloadApp {
         }
 
         if secondary_only && key == "," {
-            self.select_filter(FilterKind::Settings, window, cx);
+            self.open_settings(None, window, cx);
             cx.stop_propagation();
             return;
         }

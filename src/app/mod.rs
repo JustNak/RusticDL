@@ -1,4 +1,3 @@
-mod about_dialog;
 mod add_dialog;
 mod browser_capture;
 mod confirm_dialogs;
@@ -736,6 +735,26 @@ impl DownloadApp {
         self.select_filter(dest, window, cx);
     }
 
+    /// Shared landing for every Settings and About entry point (logo menu,
+    /// shortcuts, macOS app menu). `None` keeps the last-viewed category.
+    pub(crate) fn open_settings(
+        &mut self,
+        category: Option<SettingsCategory>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let route = settings_route(self.filter, self.settings_category, category);
+        if route.enter {
+            self.select_filter(FilterKind::Settings, window, cx);
+        }
+        self.settings_category = route.category;
+        cx.notify();
+    }
+
+    pub(crate) fn open_settings_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(Some(SettingsCategory::About), window, cx);
+    }
+
     /// Escape owner (keystroke interceptor): dialogs → leave Settings → clear selection.
     ///
     /// Runs before Input/dialog keybindings so Settings Esc matches mouse-back.
@@ -762,6 +781,25 @@ impl DownloadApp {
             return true;
         }
         false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettingsRoute {
+    /// Enter Settings (builds a fresh form). False when Settings is already
+    /// open, so a category switch keeps unsaved edits in the live form.
+    pub enter: bool,
+    pub category: SettingsCategory,
+}
+
+pub(crate) fn settings_route(
+    filter: FilterKind,
+    current: SettingsCategory,
+    target: Option<SettingsCategory>,
+) -> SettingsRoute {
+    SettingsRoute {
+        enter: filter != FilterKind::Settings,
+        category: target.unwrap_or(current),
     }
 }
 
@@ -936,5 +974,57 @@ impl Render for DownloadApp {
             .children(sheet_layer)
             .children(dialog_layer)
             .child(toast_layer)
+    }
+}
+
+#[cfg(test)]
+mod entry_points_tests;
+
+#[cfg(test)]
+mod settings_route_tests {
+    use super::*;
+
+    #[test]
+    fn about_from_the_queue_enters_settings_on_about() {
+        let route = settings_route(
+            FilterKind::All,
+            SettingsCategory::General,
+            Some(SettingsCategory::About),
+        );
+        assert_eq!(
+            route,
+            SettingsRoute {
+                enter: true,
+                category: SettingsCategory::About,
+            }
+        );
+    }
+
+    #[test]
+    fn about_inside_settings_switches_category_without_rebuilding_the_form() {
+        let route = settings_route(
+            FilterKind::Settings,
+            SettingsCategory::Appearance,
+            Some(SettingsCategory::About),
+        );
+        assert!(!route.enter);
+        assert_eq!(route.category, SettingsCategory::About);
+    }
+
+    #[test]
+    fn plain_settings_keeps_the_last_viewed_category() {
+        for filter in [
+            FilterKind::All,
+            FilterKind::Active,
+            FilterKind::Completed,
+            FilterKind::Failed,
+            FilterKind::FileType(FileTypeKind::Video),
+        ] {
+            let route = settings_route(filter, SettingsCategory::Browser, None);
+            assert!(route.enter, "{filter:?}");
+            assert_eq!(route.category, SettingsCategory::Browser, "{filter:?}");
+        }
+        let fresh = settings_route(FilterKind::All, SettingsCategory::default(), None);
+        assert_eq!(fresh.category, SettingsCategory::General);
     }
 }
