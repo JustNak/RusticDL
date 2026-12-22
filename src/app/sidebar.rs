@@ -117,13 +117,25 @@ impl DownloadApp {
                     )
                     .separator()
                     .item(
+                        PopupMenuItem::new("Settings…")
+                            .icon(IconName::Settings)
+                            .on_click({
+                                let view = view.clone();
+                                move |_, window, cx| {
+                                    view.update(cx, |app, cx| {
+                                        app.open_settings(None, window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .item(
                         PopupMenuItem::new(format!("About {APP_NAME}…  v{APP_VERSION}"))
                             .icon(IconName::Info)
                             .on_click({
                                 let view = view.clone();
                                 move |_, window, cx| {
                                     view.update(cx, |app, cx| {
-                                        app.open_about_dialog(window, cx);
+                                        app.open_settings_about(window, cx);
                                     });
                                 }
                             }),
@@ -190,7 +202,6 @@ impl DownloadApp {
     ) -> impl IntoElement {
         let (all, active, completed, failed) = count_jobs(&self.jobs);
         let type_counts = count_jobs_by_type(&self.jobs);
-        let theme = cx.theme().clone();
         let filter = self.filter;
         let library_expanded = self.settings.sidebar_library_expanded;
         let all_active = filter == FilterKind::All;
@@ -233,42 +244,7 @@ impl DownloadApp {
                     failed,
                     filter == FilterKind::Failed,
                     cx,
-                ))
-                .child(div().flex_1())
-                .child(nav_item(
-                    "Settings",
-                    FilterKind::Settings,
-                    -1,
-                    filter == FilterKind::Settings,
-                    cx,
-                ))
-                .child(
-                    h_flex()
-                        .id("nav-about")
-                        .h(px(36.))
-                        .px_2()
-                        .gap_2()
-                        .items_center()
-                        .rounded(theme.radius)
-                        .hover(|s| s.bg(theme.secondary.opacity(0.55)))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_about_dialog(window, cx);
-                        }))
-                        .child(
-                            Icon::empty()
-                                .path("icons/info.svg")
-                                .with_size(px(15.))
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .text_color(theme.sidebar_foreground)
-                                .child("About"),
-                        ),
-                ),
+                )),
         )
     }
 

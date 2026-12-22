@@ -1,3 +1,4 @@
+mod about;
 mod appearance;
 mod browser;
 mod engine;
@@ -82,6 +83,9 @@ impl DownloadApp {
                                 }
                                 SettingsCategory::Appearance => {
                                     self.render_settings_appearance(cx).into_any_element()
+                                }
+                                SettingsCategory::About => {
+                                    self.render_settings_about(cx).into_any_element()
                                 }
                             }),
                     ),

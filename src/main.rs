@@ -31,7 +31,7 @@ mod wake_diag;
 mod window_icon;
 mod window_placement;
 
-use app::{DownloadApp, FilterKind};
+use app::DownloadApp;
 use assets::Assets;
 #[cfg(windows)]
 use branding::APP_USER_MODEL_ID;
@@ -360,7 +360,7 @@ fn configure_macos_menus(cx: &mut App, main_slot: MainAppSlot) {
             };
             view.update(cx, |app, cx| app.restore_main_window_now(cx));
             let _ = main_handle.update(cx, |_, window, cx| {
-                view.update(cx, |app, cx| app.open_about_dialog(window, cx));
+                view.update(cx, |app, cx| app.open_settings_about(window, cx));
             });
         });
     }
@@ -372,9 +372,7 @@ fn configure_macos_menus(cx: &mut App, main_slot: MainAppSlot) {
             };
             view.update(cx, |app, cx| app.restore_main_window_now(cx));
             let _ = main_handle.update(cx, |_, window, cx| {
-                view.update(cx, |app, cx| {
-                    app.select_filter(FilterKind::Settings, window, cx)
-                });
+                view.update(cx, |app, cx| app.open_settings(None, window, cx));
             });
         });
     }
