@@ -74,7 +74,7 @@ fn assert_popover_geometry(sidebar: &str) {
     let row = between(
         sidebar,
         "fn logo_menu_row(",
-        ".when_some(hint, |el, hint| {",
+        "pub(crate) struct LogoMenuPalette",
     );
     assert!(
         row.contains(".h(px(32.))"),
@@ -136,18 +136,31 @@ fn assert_settings_about_exit_actions(sidebar: &str) {
         "src/app/sidebar.rs Settings label must be Settings"
     );
     assert!(
-        menu.contains("#[cfg(target_os = \"macos\")]") && menu.contains("\"⌘,\""),
-        "src/app/sidebar.rs Settings hint must be ⌘, on macOS"
+        !menu.contains("\"Ctrl+,\""),
+        "src/app/sidebar.rs render_app_brand_popover must not contain \"Ctrl+,\""
     );
     assert!(
-        menu.contains("#[cfg(not(target_os = \"macos\"))]") && menu.contains("\"Ctrl+,\""),
-        "src/app/sidebar.rs Settings hint must be Ctrl+, off macOS"
+        !menu.contains("\"⌘,\""),
+        "src/app/sidebar.rs render_app_brand_popover must not contain \"⌘,\""
     );
-    let about = between(&menu, "\"brand-menu-about\"", "\"brand-menu-exit\"");
     assert!(
         !menu.contains("APP_VERSION"),
         "src/app/sidebar.rs render_app_brand_popover must not contain APP_VERSION"
     );
+    let row = between(
+        sidebar,
+        "fn logo_menu_row(",
+        "pub(crate) struct LogoMenuPalette",
+    );
+    assert!(
+        !row.contains("hint:"),
+        "src/app/sidebar.rs logo_menu_row must not take a hint parameter"
+    );
+    assert!(
+        !row.contains(".when_some(hint"),
+        "src/app/sidebar.rs logo_menu_row must not render a right-side hint"
+    );
+    let about = between(&menu, "\"brand-menu-about\"", "\"brand-menu-exit\"");
     assert!(
         about.contains("this.open_settings_about(window, cx);"),
         "src/app/sidebar.rs About must call open_settings_about(window, cx)"
@@ -155,14 +168,6 @@ fn assert_settings_about_exit_actions(sidebar: &str) {
     assert!(
         about.contains("format!(\"About {APP_NAME}\")"),
         "src/app/sidebar.rs About label must be format!(\"About {{APP_NAME}}\")"
-    );
-    assert!(
-        about.contains("None,"),
-        "src/app/sidebar.rs About row must pass None as the right-side hint"
-    );
-    assert!(
-        !about.contains("Some("),
-        "src/app/sidebar.rs About row must not pass Some(...) as the right-side hint"
     );
     let exit = menu
         .find("\"brand-menu-exit\"")
