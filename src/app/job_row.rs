@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{
@@ -218,9 +219,7 @@ pub(crate) fn render_job_row(
                                 });
                                 let can_show_progress =
                                     job.is_some_and(|j| j.state.can_show_progress_popup());
-                                let can_open = job.is_some_and(|j| {
-                                    j.state == JobState::Completed && j.target_path.exists()
-                                });
+                                let can_open = job.is_some_and(can_open_file);
                                 let can_remove = job.is_some_and(|j| j.is_removable());
                                 let can_delete = job.is_some_and(|j| j.has_deletable_file());
 
@@ -293,16 +292,8 @@ pub(crate) fn render_job_row(
                                                 let view = view.clone();
                                                 let id = id.clone();
                                                 move |_, _window, cx| {
-                                                    let _ = view.update(cx, |app, cx| {
-                                                        if let Some(job) =
-                                                            app.jobs.iter().find(|j| j.id == id)
-                                                        {
-                                                            if let Err(msg) =
-                                                                open_path(&job.target_path)
-                                                            {
-                                                                app.show_toast(msg, cx);
-                                                            }
-                                                        }
+                                                    view.update(cx, |app, cx| {
+                                                        app.open_job_file(&id, cx);
                                                     });
                                                 }
                                             }),
@@ -316,19 +307,8 @@ pub(crate) fn render_job_row(
                                             let view = view.clone();
                                             let id = id.clone();
                                             move |_, _window, cx| {
-                                                let _ = view.update(cx, |app, cx| {
-                                                    if let Some(job) =
-                                                        app.jobs.iter().find(|j| j.id == id)
-                                                    {
-                                                        let path = if job.target_path.exists() {
-                                                            job.target_path.clone()
-                                                        } else {
-                                                            job.temp_path.clone()
-                                                        };
-                                                        if let Err(msg) = reveal_in_folder(&path) {
-                                                            app.show_toast(msg, cx);
-                                                        }
-                                                    }
+                                                view.update(cx, |app, cx| {
+                                                    app.reveal_job_in_folder(&id, cx);
                                                 });
                                             }
                                         }),
@@ -392,6 +372,39 @@ pub(crate) fn render_job_row(
                         }),
                 ),
         )
+}
+
+/// "Open file" is offered only for a completed download whose file is still
+/// on disk.
+pub(crate) fn can_open_file(job: &Job) -> bool {
+    job.state == JobState::Completed && job.target_path.exists()
+}
+
+/// "Show in folder" reveals the file, or its `.part` while the file is missing.
+fn reveal_target(job: &Job) -> &Path {
+    if job.target_path.exists() {
+        &job.target_path
+    } else {
+        &job.temp_path
+    }
+}
+
+impl DownloadApp {
+    pub(crate) fn open_job_file(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
+            if let Err(msg) = open_path(&job.target_path) {
+                self.show_toast(msg, cx);
+            }
+        }
+    }
+
+    pub(crate) fn reveal_job_in_folder(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
+            if let Err(msg) = reveal_in_folder(reveal_target(job)) {
+                self.show_toast(msg, cx);
+            }
+        }
+    }
 }
 
 pub(crate) fn restart_icon() -> Icon {
