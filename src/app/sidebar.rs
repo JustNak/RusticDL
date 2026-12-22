@@ -16,7 +16,7 @@ use super::layout::sidebar_on_right;
 use super::settings_category::SettingsCategory;
 use super::widgets::{library_parent_nav, nav_item, settings_nav_item, type_nav_item};
 use super::DownloadApp;
-use crate::appearance::sidebar_brand_logo;
+use crate::appearance::{connected_chrome, sidebar_brand_logo};
 use crate::branding::{APP_LOGO_DARK, APP_LOGO_LIGHT, APP_NAME, APP_VERSION};
 use crate::download::FileTypeKind;
 use crate::format::{count_jobs, count_jobs_by_type};
@@ -30,14 +30,19 @@ impl DownloadApp {
         let theme = cx.theme().clone();
         let sidebar_w = self.settings.ui_density.sidebar_w();
         let on_right = sidebar_on_right();
+        let connected = self.filter != FilterKind::Settings;
         v_flex()
             .w(px(sidebar_w))
             .flex_shrink_0()
             .h_full()
-            .bg(theme.sidebar)
-            .when(on_right, |el| el.border_l_1())
-            .when(!on_right, |el| el.border_r_1())
-            .border_color(theme.sidebar_border)
+            .bg(if connected {
+                connected_chrome(cx).shell
+            } else {
+                theme.sidebar
+            })
+            .when(!connected && on_right, |el| el.border_l_1())
+            .when(!connected && !on_right, |el| el.border_r_1())
+            .when(!connected, |el| el.border_color(theme.sidebar_border))
             .child(self.render_sidebar_brand(window, cx))
     }
 

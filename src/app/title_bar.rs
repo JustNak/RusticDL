@@ -18,7 +18,7 @@ use super::filter::FilterKind;
 #[cfg(target_os = "linux")]
 use super::layout::sidebar_on_right;
 use super::DownloadApp;
-use crate::appearance::preset_chrome;
+use crate::appearance::connected_chrome;
 use crate::download::{EngineCommand, JobState};
 #[cfg(target_os = "linux")]
 use crate::hyprland;
@@ -135,6 +135,7 @@ impl DownloadApp {
     ) -> gpui::AnyElement {
         let theme = cx.theme().clone();
         let show_queue_chrome = self.filter != FilterKind::Settings;
+        let chrome = connected_chrome(cx);
         let view = cx.entity();
         #[cfg(target_os = "linux")]
         let chrome_on_left = sidebar_on_right();
@@ -156,7 +157,8 @@ impl DownloadApp {
                     div().flex_1().min_w(px(180.)).child(
                         Input::new(&self.search_input)
                             .w_full()
-                            .when_some(preset_chrome(cx), |input, c| input.bg(c.surface))
+                            .bg(chrome.search_fill)
+                            .border_color(chrome.search_border)
                             .prefix(
                                 Icon::new(IconName::Search)
                                     .with_size(px(14.))
@@ -218,9 +220,14 @@ impl DownloadApp {
                 .items_center()
                 .pl(px(TITLE_BAR_LEFT_PAD))
                 .when(chrome_on_left, |el| el.pr(px(TITLE_BAR_LEFT_PAD)))
-                .border_b_1()
-                .border_color(theme.title_bar_border)
-                .bg(theme.title_bar)
+                .when(!show_queue_chrome, |el| {
+                    el.border_b_1().border_color(theme.title_bar_border)
+                })
+                .bg(if show_queue_chrome {
+                    chrome.shell
+                } else {
+                    theme.title_bar
+                })
                 .child(content)
                 .into_any_element();
         }
@@ -234,9 +241,14 @@ impl DownloadApp {
                 .flex_shrink_0()
                 .items_center()
                 .pr(px(TITLE_BAR_LEFT_PAD))
-                .border_b_1()
-                .border_color(theme.title_bar_border)
-                .bg(theme.title_bar)
+                .when(!show_queue_chrome, |el| {
+                    el.border_b_1().border_color(theme.title_bar_border)
+                })
+                .bg(if show_queue_chrome {
+                    chrome.shell
+                } else {
+                    theme.title_bar
+                })
                 .on_double_click(|_, window, _| window.zoom_window())
                 .child(linux_left_window_controls(window, cx))
                 .child(content)
@@ -250,6 +262,11 @@ impl DownloadApp {
         let bar = bar
             .pr(px(TITLE_BAR_LEFT_PAD))
             .when(window.is_fullscreen(), |el| el.pl(px(TITLE_BAR_LEFT_PAD)));
+        let bar = if show_queue_chrome {
+            bar.border_b_0().bg(chrome.shell)
+        } else {
+            bar
+        };
         bar.child(content).into_any_element()
     }
 

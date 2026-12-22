@@ -3,7 +3,7 @@ use gpui_component::{h_flex, ActiveTheme};
 
 use super::widgets::status_chip;
 use super::DownloadApp;
-use crate::appearance::{accent_text, preset_chrome, status_bar_bg};
+use crate::appearance::{accent_text, connected_chrome, preset_chrome};
 use crate::download::JobState;
 use crate::format::{
     count_jobs, format_bytes, format_speed, total_completed_bytes, total_download_speed,
@@ -24,15 +24,13 @@ impl DownloadApp {
         let chrome = preset_chrome(cx);
 
         h_flex()
-            .h(px(30.))
+            .h(px(24.))
             .flex_shrink_0()
             .px_4()
             .gap_3()
             .items_center()
             .overflow_x_hidden()
-            .border_t_1()
-            .border_color(theme.border)
-            .bg(status_bar_bg(&theme, chrome))
+            .bg(connected_chrome(cx).shell)
             .child(status_chip(format!("{all} total"), theme.muted_foreground))
             .child(status_chip(
                 format!("{active} active"),
