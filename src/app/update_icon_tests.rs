@@ -151,29 +151,33 @@ fn assert_icon_hidden_when_no_update(sidebar: &str) {
 fn assert_logo_menu_does_not_apply(sidebar: &str) {
     let menu = between(
         sidebar,
-        "let brand_menu = {",
-        "h_flex()\n            .id(\"sidebar-brand\")",
+        "fn render_app_brand_popover(",
+        "pub(crate) fn render_sidebar(",
     );
-    let update_item = between(&menu, "PopupMenuItem::new(if update_busy {", ".separator()");
-    assert!(
-        update_item.contains("app.open_settings_about(window, cx);"),
-        "src/app/sidebar.rs brand menu Check for updates / Update available must open Settings > About"
-    );
-    assert!(
-        update_item.contains("if app.available_update.is_none()"),
-        "src/app/sidebar.rs brand menu must start a check only when no update is already available"
+    let update_item = between(
+        &menu,
+        ".when(self.available_update.is_some(), |el| {",
+        "\"brand-menu-settings\"",
     );
     assert!(
-        update_item.contains("app.begin_update_check(true, cx);"),
-        "src/app/sidebar.rs brand menu Check for updates must call begin_update_check"
+        update_item.contains("\"Update available\""),
+        "src/app/sidebar.rs brand menu must label the update row Update available"
+    );
+    assert!(
+        update_item.contains("this.open_settings_about(window, cx);"),
+        "src/app/sidebar.rs brand menu Update available must open Settings > About"
     );
     assert!(
         !update_item.contains("begin_apply_update"),
         "src/app/sidebar.rs brand menu must not call begin_apply_update"
     );
     assert!(
-        menu.contains("PopupMenuItem::new(\"Open releases on GitHub\")"),
-        "src/app/sidebar.rs brand menu must keep Open releases on GitHub"
+        !update_item.contains("begin_update_check"),
+        "src/app/sidebar.rs brand menu must not call begin_update_check"
+    );
+    assert!(
+        !menu.contains("Open releases on GitHub"),
+        "src/app/sidebar.rs brand menu must not show Open releases on GitHub"
     );
 }
 

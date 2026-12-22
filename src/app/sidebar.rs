@@ -1,14 +1,12 @@
 use gpui::{
-    div, img, prelude::FluentBuilder, px, rgb, Context, Corner, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ObjectFit, ParentElement, StatefulInteractiveElement, Styled,
-    StyledImage, Window, WindowControlArea,
+    anchored, canvas, deferred, div, hsla, img, point, prelude::FluentBuilder, px, rgb, BoxShadow,
+    Context, Corner, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, WindowControlArea,
 };
 use gpui_component::{
     button::{Button, ButtonCustomVariant, ButtonVariants},
     divider::Divider,
-    h_flex,
-    menu::{DropdownMenu, PopupMenuItem},
-    v_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt,
+    h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt,
 };
 
 use super::filter::FilterKind;
@@ -20,10 +18,65 @@ use crate::appearance::{connected_chrome, sidebar_brand_logo};
 use crate::branding::{APP_LOGO_DARK, APP_LOGO_LIGHT, APP_NAME, APP_VERSION};
 use crate::download::FileTypeKind;
 use crate::format::{count_jobs, count_jobs_by_type};
-use crate::updater::{open_release_page, open_url};
+use crate::settings::ThemePreset;
 
 /// Matches the main-pane title bar so brand and toolbar share one horizontal band.
 const SIDEBAR_BRAND_H: f32 = 48.0;
+
+fn logo_menu_separator(color: Hsla) -> impl IntoElement {
+    div().h(px(1.)).mx(px(4.)).my(px(5.)).w_full().bg(color)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn logo_menu_row(
+    id: &'static str,
+    icon: Icon,
+    icon_color: Hsla,
+    label: SharedString,
+    label_color: Hsla,
+    medium: bool,
+    hint: Option<SharedString>,
+    hover: Hsla,
+    disabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .h(px(32.))
+        .px(px(10.))
+        .rounded(px(6.))
+        .w_full()
+        .items_center()
+        .justify_between()
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(on_click)
+        })
+        .when(disabled, |el| el.opacity(0.55))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .size(px(16.))
+                        .flex_shrink_0()
+                        .child(icon.with_size(px(16.)).text_color(icon_color)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .when(medium, |el| el.font_medium())
+                        .when(!medium, |el| el.font_normal())
+                        .text_color(label_color)
+                        .child(label),
+                ),
+        )
+        .when_some(hint, |el, hint| {
+            el.child(div().text_xs().text_color(icon_color).child(hint))
+        })
+}
 
 impl DownloadApp {
     fn sidebar_frame(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
@@ -52,12 +105,7 @@ impl DownloadApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let update_busy = self.update_busy;
-        let update_action_label = self.update_action_label();
-        let release_page_url = self
-            .available_update
-            .as_ref()
-            .map(|info| info.html_url.clone());
+        let logo_menu_open = self.logo_menu_open;
         let view = cx.entity();
         let is_dark = theme.is_dark();
         let logo_img = match sidebar_brand_logo(is_dark) {
@@ -81,89 +129,6 @@ impl DownloadApp {
             .object_fit(ObjectFit::Cover)
             .into_any_element(),
         };
-        let brand_menu = {
-            let view = view.clone();
-            move |menu: gpui_component::menu::PopupMenu,
-                  _window: &mut gpui::Window,
-                  _menu_cx: &mut gpui::Context<gpui_component::menu::PopupMenu>| {
-                let view = view.clone();
-                menu.min_w(px(200.))
-                    .item(
-                        PopupMenuItem::new(if update_busy {
-                            "Updating…".to_string()
-                        } else {
-                            update_action_label.clone()
-                        })
-                        .icon(Icon::empty().path("icons/rotate-cw.svg"))
-                        .disabled(update_busy)
-                        .on_click({
-                            let view = view.clone();
-                            move |_, window, cx| {
-                                view.update(cx, |app, cx| {
-                                    app.open_settings_about(window, cx);
-                                    if app.available_update.is_none() {
-                                        app.begin_update_check(true, cx);
-                                    }
-                                });
-                            }
-                        }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Open releases on GitHub")
-                            .icon(IconName::ExternalLink)
-                            .on_click({
-                                let release_page_url = release_page_url.clone();
-                                move |_, _, _| {
-                                    if let Some(url) = &release_page_url {
-                                        let _ = open_url(url);
-                                    } else {
-                                        let _ = open_release_page();
-                                    }
-                                }
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Settings…")
-                            .icon(IconName::Settings)
-                            .on_click({
-                                let view = view.clone();
-                                move |_, window, cx| {
-                                    view.update(cx, |app, cx| {
-                                        app.open_settings(None, window, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(format!("About {APP_NAME}…  v{APP_VERSION}"))
-                            .icon(IconName::Info)
-                            .on_click({
-                                let view = view.clone();
-                                move |_, window, cx| {
-                                    view.update(cx, |app, cx| {
-                                        app.open_settings_about(window, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Exit")
-                            .icon(IconName::WindowClose)
-                            .on_click({
-                                let view = view.clone();
-                                move |_, _, cx| {
-                                    view.update(cx, |app, cx| {
-                                        app.force_quit_app(cx);
-                                    });
-                                }
-                            }),
-                    )
-            }
-        };
-
         let update_icon_color: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x1d4ed8 }).into();
         let update_icon_fill_alpha = if is_dark { 0.18 } else { 0.12 };
         let update_icon_border_alpha = if is_dark { 0.45 } else { 0.40 };
@@ -183,32 +148,55 @@ impl DownloadApp {
             .overflow_hidden()
             .window_control_area(WindowControlArea::Drag)
             .child(
-                Button::new("app-brand-menu")
-                    .ghost()
-                    .compact()
-                    .tooltip("App menu")
+                div()
+                    .relative()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().w(px(32.)).h(px(32.)).flex_shrink_0().child(logo_img))
+                        canvas(
+                            {
+                                let view = view.clone();
+                                move |bounds, _, cx| {
+                                    view.update(cx, |app, _| {
+                                        app.logo_menu_trigger_bounds = Some(bounds);
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(
+                        Button::new("app-brand-menu")
+                            .ghost()
+                            .compact()
+                            .when(!self.logo_menu_open, |el| el.tooltip("App menu"))
+                            .on_mouse_down(MouseButton::Left, {
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.logo_menu_open = !logo_menu_open;
+                                    cx.notify();
+                                })
+                            })
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(theme.sidebar_foreground)
-                                    .overflow_hidden()
-                                    .child(APP_NAME),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div().w(px(32.)).h(px(32.)).flex_shrink_0().child(logo_img),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(theme.sidebar_foreground)
+                                            .overflow_hidden()
+                                            .child(APP_NAME),
+                                    ),
                             ),
                     )
-                    .dropdown_menu_with_anchor(
-                        if sidebar_on_right() {
-                            Corner::BottomRight
-                        } else {
-                            Corner::BottomLeft
-                        },
-                        brand_menu,
-                    ),
+                    .when(self.logo_menu_open, |el| {
+                        el.child(self.render_logo_menu_overlay(cx))
+                    }),
             )
             .when_some(self.available_update.as_ref(), |el, info| {
                 el.child(
@@ -249,6 +237,175 @@ impl DownloadApp {
                         ),
                 )
             })
+    }
+
+    fn render_logo_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Attach ~5px below #app-brand-menu. DropdownMenu used the trigger
+        // corner (BottomLeft / BottomRight); anchored() names the popover's
+        // own corner, so BottomLeft maps to TopLeft (hangs below, left-aligned).
+        let trigger_anchor = if sidebar_on_right() {
+            Corner::BottomRight
+        } else {
+            Corner::BottomLeft
+        };
+        let popover_anchor = match trigger_anchor {
+            Corner::BottomRight => Corner::TopRight,
+            _ => Corner::TopLeft,
+        };
+        let position = self.logo_menu_trigger_bounds.map(|bounds| {
+            let origin = match trigger_anchor {
+                Corner::BottomRight => point(
+                    bounds.origin.x + bounds.size.width,
+                    bounds.origin.y + bounds.size.height,
+                ),
+                _ => point(bounds.origin.x, bounds.origin.y + bounds.size.height),
+            };
+            origin + point(px(0.), px(5.))
+        });
+        deferred(
+            anchored()
+                .anchor(popover_anchor)
+                .when_some(position, |el, pos| el.position(pos))
+                .snap_to_window_with_margin(px(8.))
+                .child(self.render_app_brand_popover(cx)),
+        )
+        .with_priority(1)
+    }
+
+    fn render_app_brand_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let default_preset = self.settings.active_preset() == ThemePreset::Default;
+        let border: Hsla = if default_preset {
+            rgb(if is_dark { 0x2e2e2e } else { 0xe5e5e5 }).into()
+        } else {
+            theme.border
+        };
+        let fill = if is_dark {
+            theme.secondary
+        } else {
+            theme.background
+        };
+        let separator: Hsla = if default_preset {
+            rgb(if is_dark { 0x2a2a2a } else { 0xeeeeee }).into()
+        } else {
+            theme.border
+        };
+        let hover = theme.accent;
+        let muted = theme.muted_foreground;
+        let foreground = theme.foreground;
+        let update_accent: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x1d4ed8 }).into();
+        let update_busy = self.update_busy;
+        let settings_hint: SharedString = {
+            #[cfg(target_os = "macos")]
+            {
+                "⌘,".into()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                "Ctrl+,".into()
+            }
+        };
+        let about_hint: SharedString = format!("v{APP_VERSION}").into();
+
+        v_flex()
+            .id("app-brand-popover")
+            .w(px(236.))
+            .p(px(6.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(border)
+            .bg(fill)
+            .shadow(vec![
+                BoxShadow {
+                    color: hsla(0.0, 0.0, 0.0, if is_dark { 0.70 } else { 0.16 }),
+                    offset: point(px(0.), px(12.)),
+                    blur_radius: px(32.),
+                    spread_radius: px(-8.),
+                },
+                BoxShadow {
+                    color: hsla(0.0, 0.0, 0.0, if is_dark { 0.40 } else { 0.06 }),
+                    offset: point(px(0.), px(2.)),
+                    blur_radius: px(6.),
+                    spread_radius: px(0.),
+                },
+            ])
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.logo_menu_open = false;
+                cx.notify();
+            }))
+            .when(self.available_update.is_some(), |el| {
+                el.child(logo_menu_row(
+                    "brand-menu-update",
+                    Icon::empty().path("icons/download.svg"),
+                    update_accent,
+                    if update_busy {
+                        "Updating…".into()
+                    } else {
+                        "Update available".into()
+                    },
+                    update_accent,
+                    true,
+                    None,
+                    hover,
+                    update_busy,
+                    cx.listener(|this, _, window, cx| {
+                        if this.update_busy {
+                            return;
+                        }
+                        this.logo_menu_open = false;
+                        this.open_settings_about(window, cx);
+                    }),
+                ))
+                .child(logo_menu_separator(separator))
+            })
+            .child(logo_menu_row(
+                "brand-menu-settings",
+                Icon::new(IconName::Settings),
+                muted,
+                "Settings".into(),
+                foreground,
+                false,
+                Some(settings_hint),
+                hover,
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.logo_menu_open = false;
+                    this.open_settings(None, window, cx);
+                }),
+            ))
+            .child(logo_menu_row(
+                "brand-menu-about",
+                Icon::new(IconName::Info),
+                muted,
+                format!("About {APP_NAME}").into(),
+                foreground,
+                false,
+                Some(about_hint),
+                hover,
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.logo_menu_open = false;
+                    this.open_settings_about(window, cx);
+                }),
+            ))
+            .child(logo_menu_separator(separator))
+            .child(logo_menu_row(
+                "brand-menu-exit",
+                Icon::new(IconName::WindowClose),
+                muted,
+                "Exit".into(),
+                foreground,
+                false,
+                None,
+                hover,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.logo_menu_open = false;
+                    this.force_quit_app(cx);
+                }),
+            ))
     }
 
     pub(crate) fn render_sidebar(

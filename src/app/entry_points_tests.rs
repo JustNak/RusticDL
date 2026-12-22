@@ -79,33 +79,33 @@ fn assert_queue_sidebar_has_no_settings_or_about_rows(sidebar: &str) {
 fn assert_brand_menu_settings_item_opens_settings(sidebar: &str) {
     let menu = between(
         sidebar,
-        "let brand_menu = {",
-        "h_flex()\n            .id(\"sidebar-brand\")",
+        "fn render_app_brand_popover(",
+        "pub(crate) fn render_sidebar(",
     );
     let item = menu
-        .find("PopupMenuItem::new(\"Settings…\")")
-        .expect("src/app/sidebar.rs brand menu has no PopupMenuItem::new(\"Settings…\")");
+        .find("\"brand-menu-settings\"")
+        .expect("src/app/sidebar.rs brand menu has no \"brand-menu-settings\"");
     let call = menu[item..]
-        .find("app.open_settings(None, window, cx);")
-        .expect("brand menu Settings… must call app.open_settings(None, window, cx)");
+        .find("this.open_settings(None, window, cx);")
+        .expect("brand menu Settings must call this.open_settings(None, window, cx)");
     let about = menu
-        .find("PopupMenuItem::new(format!(\"About {APP_NAME}…  v{APP_VERSION}\"))")
+        .find("\"brand-menu-about\"")
         .expect("src/app/sidebar.rs brand menu lost the About item");
     assert!(
         item + call < about,
-        "Settings… handler must belong to the Settings… item"
+        "Settings handler must belong to the Settings item"
     );
 }
 
 fn assert_brand_menu_about_item_opens_settings_about(sidebar: &str) {
-    let menu = between(
-        sidebar,
-        "PopupMenuItem::new(format!(\"About {APP_NAME}…  v{APP_VERSION}\"))",
-        "PopupMenuItem::new(\"Exit\")",
+    let menu = between(sidebar, "\"brand-menu-about\"", "\"brand-menu-exit\"");
+    assert!(
+        menu.contains("this.open_settings_about(window, cx);"),
+        "src/app/sidebar.rs brand menu About must call this.open_settings_about(window, cx)"
     );
     assert!(
-        menu.contains("app.open_settings_about(window, cx);"),
-        "src/app/sidebar.rs brand menu About must call app.open_settings_about(window, cx)"
+        menu.contains("format!(\"About {APP_NAME}\")"),
+        "src/app/sidebar.rs brand menu About must use format!(\"About {{APP_NAME}}\")"
     );
     assert!(
         !menu.contains("open_about_dialog"),
