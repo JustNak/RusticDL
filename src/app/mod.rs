@@ -43,8 +43,9 @@ use gpui_component::{
 };
 
 use crate::appearance::{
-    apply_appearance, clear_film_grain_cache, film_grain_image_with_eviction, noise_enabled,
-    resolve_theme_mode, seed_mixer_from_accent, vignette_edge_alpha, vignette_enabled,
+    apply_appearance, clear_film_grain_cache, connected_chrome, film_grain_image_with_eviction,
+    noise_enabled, resolve_theme_mode, seed_mixer_from_accent, vignette_edge_alpha,
+    vignette_enabled,
 };
 use crate::download::{EngineEvent, EngineHandle, FileTypeKind, Job};
 use crate::extension_settings::ExtensionIntegrationSettings;
@@ -906,6 +907,9 @@ impl Render for DownloadApp {
                             .flex_1()
                             .h_full()
                             .min_w_0()
+                            .when(self.filter != FilterKind::Settings, |el| {
+                                el.bg(connected_chrome(cx).shell)
+                            })
                             .child(self.render_title_bar(window, cx))
                             .child(
                                 v_flex()
@@ -977,6 +981,8 @@ impl Render for DownloadApp {
     }
 }
 
+#[cfg(test)]
+mod connected_chrome_layout_tests;
 #[cfg(test)]
 mod entry_points_tests;
 

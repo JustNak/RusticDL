@@ -24,6 +24,7 @@ use super::layout::{
 };
 use super::widgets::{empty_state_badge, sortable_header};
 use super::DownloadApp;
+use crate::appearance::connected_chrome;
 use crate::download::{
     extract_urls_from_dropped_paths, reveal_in_folder, EngineCommand, Job, JobState,
 };
@@ -77,17 +78,18 @@ impl DownloadApp {
         cx: &mut Context<DownloadApp>,
     ) -> gpui::AnyElement {
         let theme = cx.theme().clone();
+        let chrome = connected_chrome(cx);
         let jobs = Arc::clone(&self.jobs);
         let filtered = self.visible_jobs_in(&jobs, cx);
         let query = self.search_query(cx);
         let has_query = !query.trim().is_empty();
-        if filtered.is_empty() && !has_query {
+        let show_true_empty = if filtered.is_empty() && !has_query {
             let type_empty =
                 matches!(self.filter, super::FilterKind::FileType(_)) && !jobs.is_empty();
-            if !type_empty && filter_jobs(&jobs, self.filter.queue_filter()).is_empty() {
-                return self.render_empty(cx).into_any_element();
-            }
-        }
+            !type_empty && filter_jobs(&jobs, self.filter.queue_filter()).is_empty()
+        } else {
+            false
+        };
 
         let viewport = window.viewport_size();
         let sidebar_w = self.settings.ui_density.sidebar_w();
@@ -109,155 +111,173 @@ impl DownloadApp {
         let sort_col = self.settings.sort_column;
         let sort_dir = self.settings.sort_direction;
 
+        let header = h_flex()
+            .w_full()
+            .h(px(32.))
+            .px_4()
+            .gap_3()
+            .items_center()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(chrome.header_hairline)
+            .child(div().w(px(STATUS_DOT)).flex_shrink_0())
+            .child(sortable_header(
+                "Name",
+                SortColumn::Name,
+                true,
+                None,
+                false,
+                sort_col,
+                sort_dir,
+                &theme,
+                cx,
+            ))
+            .when(cols.date, |el| {
+                el.child(sortable_header(
+                    "Date",
+                    SortColumn::Date,
+                    false,
+                    Some(px(COL_DATE_W)),
+                    true,
+                    sort_col,
+                    sort_dir,
+                    &theme,
+                    cx,
+                ))
+            })
+            .when(cols.speed, |el| {
+                el.child(sortable_header(
+                    "Speed",
+                    SortColumn::Speed,
+                    false,
+                    Some(px(COL_SPEED_W)),
+                    true,
+                    sort_col,
+                    sort_dir,
+                    &theme,
+                    cx,
+                ))
+            })
+            .when(cols.eta, |el| {
+                el.child(sortable_header(
+                    "ETA",
+                    SortColumn::Eta,
+                    false,
+                    Some(px(COL_ETA_W)),
+                    true,
+                    sort_col,
+                    sort_dir,
+                    &theme,
+                    cx,
+                ))
+            })
+            .child(sortable_header(
+                "Size",
+                SortColumn::Size,
+                false,
+                Some(px(COL_SIZE_W)),
+                true,
+                sort_col,
+                sort_dir,
+                &theme,
+                cx,
+            ))
+            .child(div().w(px(COL_ACTIONS_W)).flex_shrink_0());
+
+        let list = if show_true_empty {
+            self.render_empty(cx).into_any_element()
+        } else {
+            div()
+                .id("queue-scroll")
+                .flex_1()
+                .min_h_0()
+                .when(bottom_open, |el| el.min_h(px(LIST_MIN_H)))
+                .overflow_hidden()
+                .can_drop(|drag, _, _| drag.is::<ExternalPaths>())
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.handle_external_paths_drop(paths, cx);
+                }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.selected_ids.is_empty() {
+                        this.clear_selection();
+                        cx.notify();
+                    }
+                }))
+                .when(filtered.is_empty(), |el| {
+                    el.child(self.render_filter_empty(has_query, cx))
+                })
+                .when(!filtered.is_empty(), |el| {
+                    // Reuse the already filtered+sorted order inside `uniform_list`
+                    // instead of re-filtering and re-sorting `self.jobs` a second
+                    // time on every frame.
+                    let base_ptr = jobs.as_ptr() as usize;
+                    let stride = std::mem::size_of::<Job>();
+                    let visible_indices: Vec<usize> = filtered
+                        .iter()
+                        .map(|job| ((*job as *const Job) as usize - base_ptr) / stride)
+                        .collect();
+                    let item_count = visible_indices.len();
+                    let list_jobs = Arc::clone(&jobs);
+                    el.child(
+                        uniform_list(
+                            "queue-rows",
+                            item_count,
+                            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                                let row_theme = cx.theme().clone();
+                                range
+                                    .map(|ix| {
+                                        let Some(&job_ix) = visible_indices.get(ix) else {
+                                            return div().into_any_element();
+                                        };
+                                        let Some(job) = list_jobs.get(job_ix) else {
+                                            return div().into_any_element();
+                                        };
+                                        let is_selected = this.is_selected(job.id.as_str());
+                                        render_job_row(
+                                            job,
+                                            is_selected,
+                                            cols,
+                                            main_w,
+                                            density,
+                                            progress_style,
+                                            &row_theme,
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .size_full(),
+                    )
+                })
+                .into_any_element()
+        };
+
         v_flex()
             .size_full()
-            .bg(theme.background)
+            .bg(chrome.shell)
             .child(
-                h_flex()
-                    .w_full()
-                    .h(px(28.))
-                    .px_4()
-                    .gap_3()
-                    .items_center()
-                    .flex_shrink_0()
-                    .bg(theme.list_head)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(div().w(px(STATUS_DOT)).flex_shrink_0())
-                    .child(sortable_header(
-                        "Name",
-                        SortColumn::Name,
-                        true,
-                        None,
-                        false,
-                        sort_col,
-                        sort_dir,
-                        &theme,
-                        cx,
-                    ))
-                    .when(cols.date, |el| {
-                        el.child(sortable_header(
-                            "Date",
-                            SortColumn::Date,
-                            false,
-                            Some(px(COL_DATE_W)),
-                            true,
-                            sort_col,
-                            sort_dir,
-                            &theme,
-                            cx,
-                        ))
-                    })
-                    .when(cols.speed, |el| {
-                        el.child(sortable_header(
-                            "Speed",
-                            SortColumn::Speed,
-                            false,
-                            Some(px(COL_SPEED_W)),
-                            true,
-                            sort_col,
-                            sort_dir,
-                            &theme,
-                            cx,
-                        ))
-                    })
-                    .when(cols.eta, |el| {
-                        el.child(sortable_header(
-                            "ETA",
-                            SortColumn::Eta,
-                            false,
-                            Some(px(COL_ETA_W)),
-                            true,
-                            sort_col,
-                            sort_dir,
-                            &theme,
-                            cx,
-                        ))
-                    })
-                    .child(sortable_header(
-                        "Size",
-                        SortColumn::Size,
-                        false,
-                        Some(px(COL_SIZE_W)),
-                        true,
-                        sort_col,
-                        sort_dir,
-                        &theme,
-                        cx,
-                    ))
-                    .child(div().w(px(COL_ACTIONS_W)).flex_shrink_0()),
-            )
-            .child(
-                div()
-                    .id("queue-scroll")
+                v_flex()
+                    .id("queue-card")
                     .flex_1()
                     .min_h_0()
-                    .when(bottom_open, |el| el.min_h(px(LIST_MIN_H)))
+                    .mt(px(8.))
+                    .mx(px(10.))
+                    .mb(px(4.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(chrome.card_border)
+                    .bg(chrome.card_fill)
                     .overflow_hidden()
-                    .bg(theme.list)
-                    .can_drop(|drag, _, _| drag.is::<ExternalPaths>())
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                        this.handle_external_paths_drop(paths, cx);
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.selected_ids.is_empty() {
-                            this.clear_selection();
-                            cx.notify();
-                        }
-                    }))
-                    .when(filtered.is_empty(), |el| {
-                        el.child(self.render_filter_empty(has_query, cx))
-                    })
-                    .when(!filtered.is_empty(), |el| {
-                        // Reuse the already filtered+sorted order inside `uniform_list`
-                        // instead of re-filtering and re-sorting `self.jobs` a second
-                        // time on every frame.
-                        let base_ptr = jobs.as_ptr() as usize;
-                        let stride = std::mem::size_of::<Job>();
-                        let visible_indices: Vec<usize> = filtered
-                            .iter()
-                            .map(|job| ((*job as *const Job) as usize - base_ptr) / stride)
-                            .collect();
-                        let item_count = visible_indices.len();
-                        let list_jobs = Arc::clone(&jobs);
-                        el.child(
-                            uniform_list(
-                                "queue-rows",
-                                item_count,
-                                cx.processor(move |this, range: Range<usize>, _window, cx| {
-                                    let row_theme = cx.theme().clone();
-                                    range
-                                        .map(|ix| {
-                                            let Some(&job_ix) = visible_indices.get(ix) else {
-                                                return div().into_any_element();
-                                            };
-                                            let Some(job) = list_jobs.get(job_ix) else {
-                                                return div().into_any_element();
-                                            };
-                                            let is_selected = this.is_selected(job.id.as_str());
-                                            render_job_row(
-                                                job,
-                                                is_selected,
-                                                cols,
-                                                main_w,
-                                                density,
-                                                progress_style,
-                                                &row_theme,
-                                                cx,
-                                            )
-                                            .into_any_element()
-                                        })
-                                        .collect::<Vec<_>>()
-                                }),
-                            )
-                            .size_full(),
-                        )
+                    .shadow_sm()
+                    .child(header)
+                    .child(list)
+                    .when(multi_selected, |el| el.child(self.render_batch_bar(cx)))
+                    .when_some(detail, |el, job| {
+                        el.child(render_detail(&job, detail_max_h, main_w, cx))
                     }),
             )
-            .when(multi_selected, |el| el.child(self.render_batch_bar(cx)))
-            .when_some(detail, |el, job| {
-                el.child(render_detail(&job, detail_max_h, main_w, cx))
-            })
             .into_any_element()
     }
 
@@ -550,11 +570,12 @@ impl DownloadApp {
 
         div()
             .id("queue-empty")
+            .flex_1()
+            .min_h_0()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme.background)
             .can_drop(|drag, _, _| drag.is::<ExternalPaths>())
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.handle_external_paths_drop(paths, cx);

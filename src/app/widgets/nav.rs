@@ -7,7 +7,7 @@ use gpui_component::{h_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt};
 use super::super::filter::FilterKind;
 use super::super::settings_category::SettingsCategory;
 use super::super::DownloadApp;
-use crate::appearance::preset_chrome;
+use crate::appearance::{connected_chrome, preset_chrome};
 use crate::download::FileTypeKind;
 
 /// Nav item fills. A preset (not Default or Customize) paints the active item
@@ -20,7 +20,30 @@ struct NavFill {
 
 impl NavFill {
     fn new(active: bool, cx: &App) -> Self {
+        Self::build(active, false, cx)
+    }
+
+    fn queue(active: bool, cx: &App) -> Self {
+        Self::build(active, true, cx)
+    }
+
+    fn build(active: bool, connected: bool, cx: &App) -> Self {
         let theme = cx.theme();
+        if connected {
+            let chrome = connected_chrome(cx);
+            if !active {
+                return Self {
+                    bg: theme.transparent,
+                    hover: chrome.nav_hover,
+                    marker: None,
+                };
+            }
+            return Self {
+                bg: chrome.nav_active,
+                hover: chrome.nav_active,
+                marker: preset_chrome(cx).map(|c| c.accent),
+            };
+        }
         let idle_hover = theme.secondary.opacity(0.45);
         if !active {
             return Self {
@@ -75,7 +98,7 @@ pub(crate) fn nav_item(
     cx: &mut Context<DownloadApp>,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let fill = NavFill::new(active, cx);
+    let fill = NavFill::queue(active, cx);
     let fg = if active {
         theme.sidebar_accent_foreground
     } else {
@@ -142,7 +165,7 @@ pub(crate) fn library_parent_nav(
     cx: &mut Context<DownloadApp>,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let fill = NavFill::new(active, cx);
+    let fill = NavFill::queue(active, cx);
     let fg = if active {
         theme.sidebar_accent_foreground
     } else {
@@ -239,7 +262,7 @@ pub(crate) fn type_nav_item(
     cx: &mut Context<DownloadApp>,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let fill = NavFill::new(active, cx);
+    let fill = NavFill::queue(active, cx);
     let fg = if active {
         theme.sidebar_accent_foreground
     } else {

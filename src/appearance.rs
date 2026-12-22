@@ -424,10 +424,118 @@ pub fn accent_text(theme: &Theme, chrome: Option<PresetChrome>) -> Hsla {
 /// Status bar background. A named preset paints its sidebar color (read from
 /// the applied theme so window transparency still compensates it); Default
 /// and Customize keep the stock `secondary` wash.
+///
+/// Queue view paints [`ConnectedChrome::shell`] instead; this helper remains
+/// for the preset-token tests that pin the pre-connected-chrome wash.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn status_bar_bg(theme: &Theme, chrome: Option<PresetChrome>) -> Hsla {
     match chrome {
         Some(_) => theme.sidebar,
         None => theme.secondary.opacity(0.4),
+    }
+}
+
+/// Queue-view connected chrome: L-shaped shell, floating downloads card, nav
+/// pills and search field. Mix amounts reproduce the approved Default Dark /
+/// Default Light mockup when applied to Default's `bg`/`text` (dark: mix toward
+/// foreground; light: slightly darker than `bg`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConnectedChrome {
+    pub shell: Hsla,
+    pub card_fill: Hsla,
+    pub card_border: Hsla,
+    pub header_hairline: Hsla,
+    pub nav_active: Hsla,
+    pub nav_hover: Hsla,
+    pub search_fill: Hsla,
+    pub search_border: Hsla,
+}
+
+/// Dark: `bg` mixed toward `text`. Light: `bg` mixed toward black.
+const SHELL_DARK_T: f32 = 0.02;
+const CARD_FILL_DARK_T: f32 = 0.05;
+const NAV_HOVER_DARK_T: f32 = 0.068;
+const NAV_ACTIVE_DARK_T: f32 = 0.077;
+const HAIRLINE_DARK_T: f32 = 0.111;
+const CARD_BORDER_DARK_T: f32 = 0.136;
+const SEARCH_BORDER_DARK_T: f32 = 0.162;
+
+const SHELL_LIGHT_T: f32 = 0.043;
+const HAIRLINE_LIGHT_T: f32 = 0.059;
+const NAV_HOVER_LIGHT_T: f32 = 0.078;
+const NAV_ACTIVE_LIGHT_T: f32 = 0.086;
+const CARD_BORDER_LIGHT_T: f32 = 0.114;
+const SEARCH_BORDER_LIGHT_T: f32 = 0.137;
+
+impl ConnectedChrome {
+    /// Derive connected-chrome tokens from a background/foreground pair.
+    pub fn from_bg_fg(bg: u32, fg: u32, is_dark: bool) -> Self {
+        if is_dark {
+            Self {
+                shell: token(mix_hex(bg, fg, SHELL_DARK_T)),
+                card_fill: token(mix_hex(bg, fg, CARD_FILL_DARK_T)),
+                card_border: token(mix_hex(bg, fg, CARD_BORDER_DARK_T)),
+                header_hairline: token(mix_hex(bg, fg, HAIRLINE_DARK_T)),
+                nav_active: token(mix_hex(bg, fg, NAV_ACTIVE_DARK_T)),
+                nav_hover: token(mix_hex(bg, fg, NAV_HOVER_DARK_T)),
+                search_fill: token(bg),
+                search_border: token(mix_hex(bg, fg, SEARCH_BORDER_DARK_T)),
+            }
+        } else {
+            let black = 0x000000;
+            Self {
+                shell: token(mix_hex(bg, black, SHELL_LIGHT_T)),
+                card_fill: token(bg),
+                card_border: token(mix_hex(bg, black, CARD_BORDER_LIGHT_T)),
+                header_hairline: token(mix_hex(bg, black, HAIRLINE_LIGHT_T)),
+                nav_active: token(mix_hex(bg, black, NAV_ACTIVE_LIGHT_T)),
+                nav_hover: token(mix_hex(bg, black, NAV_HOVER_LIGHT_T)),
+                search_fill: token(bg),
+                search_border: token(mix_hex(bg, black, SEARCH_BORDER_LIGHT_T)),
+            }
+        }
+    }
+
+    fn resolve(preset: ThemePreset, theme: &Theme) -> Self {
+        let is_dark = theme.is_dark();
+        match preset {
+            ThemePreset::Custom => Self::from_bg_fg(
+                hsla_rgb(Hsla {
+                    a: 1.0,
+                    ..theme.background
+                }),
+                hsla_rgb(Hsla {
+                    a: 1.0,
+                    ..theme.foreground
+                }),
+                is_dark,
+            ),
+            other => {
+                let t = preset_tokens(other, is_dark).expect("preset has connected-chrome tokens");
+                Self::from_bg_fg(t.bg, t.text, is_dark)
+            }
+        }
+    }
+
+    fn apply_surface_opacity(self, alpha: f32) -> Self {
+        #[cfg(not(windows))]
+        if hyprland::is_hyprland() {
+            return self;
+        }
+        if (alpha - 1.0).abs() < 0.001 {
+            return self;
+        }
+        let elevated = (alpha + 0.08).min(1.0);
+        Self {
+            shell: self.shell.divide(alpha),
+            card_fill: self.card_fill.divide(elevated),
+            card_border: self.card_border,
+            header_hairline: self.header_hairline,
+            nav_active: self.nav_active.divide(elevated),
+            nav_hover: self.nav_hover.divide(elevated),
+            search_fill: self.search_fill.divide(elevated),
+            search_border: self.search_border,
+        }
     }
 }
 
@@ -438,6 +546,19 @@ impl Global for ActivePresetChrome {}
 
 pub fn preset_chrome(cx: &App) -> Option<PresetChrome> {
     cx.try_global::<ActivePresetChrome>().and_then(|g| g.0)
+}
+
+#[derive(Clone, Copy)]
+struct ActiveConnectedChrome(ConnectedChrome);
+
+impl Global for ActiveConnectedChrome {}
+
+/// Connected-chrome tokens for the active theme (queue view).
+pub fn connected_chrome(cx: &App) -> ConnectedChrome {
+    cx.try_global::<ActiveConnectedChrome>().map_or_else(
+        || ConnectedChrome::from_bg_fg(0x0A0A0A, 0xF5F5F5, true),
+        |g| g.0,
+    )
 }
 
 /// Theme tokens for the active preset and variant, or `None` for Default and
@@ -563,19 +684,26 @@ fn resolve_window_background_appearance(
 
 /// Paint `settings` onto a freshly mode-changed theme. Pure, so tests can run
 /// the same pipeline `apply_appearance` does.
-fn paint_theme(theme: &mut Theme, settings: &Settings, tokens: Option<&PresetTokens>) {
+fn paint_theme(
+    theme: &mut Theme,
+    settings: &Settings,
+    tokens: Option<&PresetTokens>,
+) -> ConnectedChrome {
     match tokens {
         Some(t) => apply_preset(theme, t),
         None => apply_accent(theme, settings),
     }
     apply_shape_and_density(theme, settings);
+    let mut chrome = ConnectedChrome::resolve(settings.active_preset(), theme);
     // On Windows, layered alpha handles translucency — keep surfaces solid.
     // Elsewhere, fade theme surfaces for per-pixel glass.
     #[cfg(not(windows))]
     {
         let effective = effective_window_opacity_alpha(settings.window_transparency);
         apply_surface_opacity(theme, effective);
+        chrome = chrome.apply_surface_opacity(effective);
     }
+    chrome
 }
 
 /// Full appearance apply: theme → accent → density/radius → chrome.
@@ -588,7 +716,8 @@ pub fn apply_appearance(settings: &Settings, window: Option<&mut Window>, cx: &m
     let tokens = applied_preset_tokens(settings.active_preset(), mode.is_dark());
     cx.set_global(ActivePresetChrome(tokens.map(PresetChrome::from_tokens)));
 
-    paint_theme(Theme::global_mut(cx), &settings, tokens);
+    let connected = paint_theme(Theme::global_mut(cx), &settings, tokens);
+    cx.set_global(ActiveConnectedChrome(connected));
 
     if let Some(window) = window {
         apply_window_opacity(window, settings.window_transparency, settings.backdrop_blur);
@@ -1054,6 +1183,144 @@ mod tests {
                 assert!((bar.a - 0.4).abs() < 1e-6, "{preset:?} dark={dark}");
             }
         }
+    }
+
+    fn connected_hex(c: Hsla) -> String {
+        hsla_to_hex(c).to_uppercase()
+    }
+
+    #[test]
+    fn connected_chrome_default_tokens_match_mockup() {
+        let dark = ConnectedChrome::from_bg_fg(0x0A0A0A, 0xF5F5F5, true);
+        assert_eq!(connected_hex(dark.shell), "#0F0F0F");
+        assert_eq!(connected_hex(dark.card_fill), "#161616");
+        assert_eq!(connected_hex(dark.card_border), "#2A2A2A");
+        assert_eq!(connected_hex(dark.header_hairline), "#242424");
+        assert_eq!(connected_hex(dark.nav_active), "#1C1C1C");
+        assert_eq!(connected_hex(dark.nav_hover), "#1A1A1A");
+        assert_eq!(connected_hex(dark.search_fill), "#0A0A0A");
+        assert_eq!(connected_hex(dark.search_border), "#303030");
+        assert_ne!(
+            connected_hex(dark.shell),
+            connected_hex(dark.card_fill),
+            "Default Dark shell vs card"
+        );
+        assert!(contrast_ratio(0xF5F5F5, 0x0F0F0F) >= 4.5);
+        assert!(contrast_ratio(0xF5F5F5, 0x161616) >= 4.5);
+
+        let light = ConnectedChrome::from_bg_fg(0xFFFFFF, 0x171717, false);
+        assert_eq!(connected_hex(light.shell), "#F4F4F4");
+        assert_eq!(connected_hex(light.card_fill), "#FFFFFF");
+        assert_eq!(connected_hex(light.card_border), "#E2E2E2");
+        assert_eq!(connected_hex(light.header_hairline), "#F0F0F0");
+        assert_eq!(connected_hex(light.nav_active), "#E9E9E9");
+        assert_eq!(connected_hex(light.nav_hover), "#EBEBEB");
+        assert_eq!(connected_hex(light.search_fill), "#FFFFFF");
+        assert_eq!(connected_hex(light.search_border), "#DCDCDC");
+        assert_ne!(
+            connected_hex(light.shell),
+            connected_hex(light.card_fill),
+            "Default Light shell vs card"
+        );
+        assert!(contrast_ratio(0x171717, 0xF4F4F4) >= 4.5);
+        assert!(contrast_ratio(0x171717, 0xFFFFFF) >= 4.5);
+    }
+
+    #[test]
+    fn connected_chrome_named_preset_has_shell_card_contrast_and_aa_text() {
+        for dark in [true, false] {
+            let tokens =
+                preset_tokens(ThemePreset::GraphiteAmber, dark).expect("Graphite Amber tokens");
+            let chrome = ConnectedChrome::from_bg_fg(tokens.bg, tokens.text, dark);
+            let shell = hex_u32(chrome.shell);
+            let card = hex_u32(chrome.card_fill);
+            assert_ne!(
+                shell, card,
+                "GraphiteAmber dark={dark} shell vs card must differ"
+            );
+            assert!(
+                contrast_ratio(tokens.text, shell) >= 4.5,
+                "GraphiteAmber dark={dark} text on shell"
+            );
+            assert!(
+                contrast_ratio(tokens.text, card) >= 4.5,
+                "GraphiteAmber dark={dark} text on card"
+            );
+            assert_ne!(
+                hex_u32(chrome.nav_active),
+                shell,
+                "nav pill must contrast the shell, dark={dark}"
+            );
+            assert_ne!(
+                hex_u32(chrome.search_border),
+                shell,
+                "search border must contrast the shell, dark={dark}"
+            );
+        }
+    }
+
+    #[test]
+    fn connected_chrome_default_tokens_match_preset_table() {
+        for dark in [true, false] {
+            let t = preset_tokens(ThemePreset::Default, dark).expect("Default tokens");
+            let from_table = ConnectedChrome::from_bg_fg(t.bg, t.text, dark);
+            let expected = ConnectedChrome::from_bg_fg(
+                if dark { 0x0A0A0A } else { 0xFFFFFF },
+                if dark { 0xF5F5F5 } else { 0x171717 },
+                dark,
+            );
+            assert_eq!(from_table, expected, "dark={dark}");
+        }
+    }
+
+    #[test]
+    fn connected_chrome_apply_pipeline_paints_default_and_named() {
+        for dark in [true, false] {
+            let mut theme = stock_theme(dark);
+            let settings = Settings {
+                theme: if dark {
+                    crate::settings::AppTheme::Dark
+                } else {
+                    crate::settings::AppTheme::Light
+                },
+                ..Settings::default()
+            };
+            let chrome = paint_theme(&mut theme, &settings, None);
+            let want = ConnectedChrome::from_bg_fg(
+                if dark { 0x0A0A0A } else { 0xFFFFFF },
+                if dark { 0xF5F5F5 } else { 0x171717 },
+                dark,
+            );
+            assert_eq!(chrome, want, "Default dark={dark}");
+
+            let tokens =
+                applied_preset_tokens(ThemePreset::GraphiteAmber, dark).expect("named tokens");
+            let named_settings = Settings {
+                theme_preset: Some(ThemePreset::GraphiteAmber),
+                theme: if dark {
+                    crate::settings::AppTheme::Dark
+                } else {
+                    crate::settings::AppTheme::Light
+                },
+                ..Settings::default()
+            };
+            let mut named_theme = stock_theme(dark);
+            let named = paint_theme(&mut named_theme, &named_settings, Some(tokens));
+            let derived = ConnectedChrome::from_bg_fg(tokens.bg, tokens.text, dark);
+            assert_eq!(named, derived, "GraphiteAmber dark={dark}");
+        }
+    }
+
+    #[test]
+    fn connected_chrome_respects_surface_opacity() {
+        let opaque = ConnectedChrome::from_bg_fg(0x0A0A0A, 0xF5F5F5, true);
+        let faded = opaque.apply_surface_opacity(0.8);
+        assert_ne!(faded.shell, opaque.shell);
+        assert_ne!(faded.card_fill, opaque.card_fill);
+        assert_eq!(faded.card_border, opaque.card_border);
+        assert_eq!(faded.search_border, opaque.search_border);
+        let still = opaque.apply_surface_opacity(1.0);
+        assert_eq!(still, opaque);
     }
 
     /// (preset, dark, [accent_text, ink, ok, warn, err, hover], bold) from themes-v2/_gen/presets.py,
@@ -2118,6 +2385,10 @@ pub fn extension_accent_hex(settings: &Settings, is_dark: bool) -> Option<String
 /// Resolve the active accent to `#RRGGBB` when a non-Default preset is chosen.
 pub fn resolved_accent_hex(settings: &Settings, is_dark: bool) -> Option<String> {
     resolve_accent_color(settings, is_dark).map(hsla_to_hex)
+}
+
+fn hsla_rgb(color: Hsla) -> u32 {
+    u32::from_str_radix(hsla_to_hex(color).trim_start_matches('#'), 16).unwrap_or(0)
 }
 
 pub(crate) fn hsla_to_hex(color: Hsla) -> String {
