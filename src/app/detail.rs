@@ -622,10 +622,20 @@ pub(crate) fn render_detail(
         .text_color(secondary)
         .child(
             div()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
+                .when(narrow, |d| {
+                    d.flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                })
+                .when(!narrow, |d| {
+                    d.flex_shrink_0()
+                        .max_w(relative(0.5))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                })
                 .child(domain),
         )
         .child(copy_button(
@@ -845,16 +855,18 @@ pub(crate) fn render_detail(
         let button = Button::new(action.element_id())
             .small()
             .icon(action.icon())
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .line_height(relative(1.))
-                    .child(action.label()),
-            );
+            .label(action.label())
+            .text_size(px(13.));
+        // The label and icon take the text colour set on the button itself:
+        // without it they inherit the window foreground, which is invisible
+        // on the filled primary button in dark mode.
         let button = if action.is_primary() {
-            button.primary().font_medium()
+            button
+                .primary()
+                .font_medium()
+                .text_color(theme.primary_foreground)
         } else {
-            button.outline()
+            button.outline().text_color(theme.foreground)
         };
         button
             .when(action == DetailAction::Cancel, |b| b.text_color(err))
