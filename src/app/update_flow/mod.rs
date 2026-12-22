@@ -13,7 +13,6 @@ use gpui_component::{
 };
 
 use super::dialog_layout::dialog_margin_top_in;
-use super::toast::{ToastActionKind, ToastKind};
 use super::DownloadApp;
 use crate::branding::{APP_VERSION, UPDATER_NAME};
 use crate::persistence::{clear_pending_whats_new, save_pending_whats_new, PendingWhatsNew};
@@ -24,6 +23,61 @@ use crate::updater::{
 
 use changelog::{changelog_notes_height, changelog_text_style, format_changelog_notes};
 
+pub(crate) const UPDATE_ICON_PULSE_PERIOD: Duration = Duration::from_secs(2);
+pub(crate) const UPDATE_ICON_PULSE_STEP: Duration = Duration::from_millis(100);
+pub(crate) const UPDATE_ICON_PULSE_MIN: f32 = 0.45;
+pub(crate) const UPDATE_ICON_PULSE_MAX: f32 = 1.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpdateStatus {
+    Checking,
+    UpToDate,
+    Available { latest_version: String },
+    HandingOff,
+    Error(String),
+}
+
+impl UpdateStatus {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Checking => "Checking for update…".to_string(),
+            Self::UpToDate => "You're up to date".to_string(),
+            Self::Available { latest_version } => {
+                format!("Update available: v{latest_version}")
+            }
+            Self::HandingOff => format!("Handing off to {UPDATER_NAME}…"),
+            Self::Error(message) => message.clone(),
+        }
+    }
+
+    pub(crate) fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+}
+
+pub(crate) fn update_icon_pulse_wanted(
+    has_update: bool,
+    window_hidden_to_tray: bool,
+    reduce_motion: bool,
+) -> bool {
+    has_update && !window_hidden_to_tray && !reduce_motion
+}
+
+pub(crate) fn update_icon_pulse_opacity(elapsed: Duration) -> f32 {
+    let period_ms = UPDATE_ICON_PULSE_PERIOD.as_millis();
+    if period_ms == 0 {
+        return UPDATE_ICON_PULSE_MAX;
+    }
+    let t = (elapsed.as_millis() % period_ms) as f32 / period_ms as f32;
+    if t <= 0.5 {
+        let u = t * 2.0;
+        UPDATE_ICON_PULSE_MAX + (UPDATE_ICON_PULSE_MIN - UPDATE_ICON_PULSE_MAX) * u
+    } else {
+        let u = (t - 0.5) * 2.0;
+        UPDATE_ICON_PULSE_MIN + (UPDATE_ICON_PULSE_MAX - UPDATE_ICON_PULSE_MIN) * u
+    }
+}
+
 impl DownloadApp {
     pub(crate) fn update_action_label(&self) -> String {
         if let Some(info) = &self.available_update {
@@ -33,17 +87,74 @@ impl DownloadApp {
         }
     }
 
+    fn update_icon_pulse_wanted(&self) -> bool {
+        update_icon_pulse_wanted(
+            self.available_update.is_some(),
+            self.window_hidden_to_tray,
+            self.settings.reduce_motion,
+        )
+    }
+
+    pub(crate) fn sync_update_icon_pulse(&mut self, cx: &mut Context<Self>) {
+        if self.update_icon_pulse_wanted() {
+            if !self.update_icon_pulse_alive {
+                self.update_icon_pulse_task = None;
+                self.spawn_update_icon_pulse(cx);
+            }
+        } else {
+            self.update_icon_pulse_task = None;
+            self.update_icon_pulse_alive = false;
+            self.update_icon_pulse_opacity = UPDATE_ICON_PULSE_MAX;
+        }
+    }
+
+    fn spawn_update_icon_pulse(&mut self, cx: &mut Context<Self>) {
+        if self.update_icon_pulse_alive {
+            return;
+        }
+        if self.update_icon_pulse_task.is_some() {
+            return;
+        }
+        self.update_icon_pulse_alive = true;
+        let started = std::time::Instant::now();
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(UPDATE_ICON_PULSE_STEP).await;
+                let keep = this
+                    .update(cx, |app, cx| {
+                        if !app.update_icon_pulse_wanted() {
+                            app.update_icon_pulse_opacity = UPDATE_ICON_PULSE_MAX;
+                            cx.notify();
+                            return false;
+                        }
+                        app.update_icon_pulse_opacity =
+                            update_icon_pulse_opacity(started.elapsed());
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |app, _cx| {
+                app.update_icon_pulse_alive = false;
+            });
+        });
+        self.update_icon_pulse_task = Some(task);
+    }
+
     pub(crate) fn begin_update_action(
         &mut self,
-        _window: &mut gpui::Window,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
         if self.update_busy {
             self.show_toast("An update is already in progress…", cx);
             return;
         }
-        if let Some(info) = self.available_update.clone() {
-            self.show_update_available_toast(&info, cx);
+        self.open_settings_about(window, cx);
+        if self.available_update.is_some() {
             return;
         }
         self.begin_update_check(true, cx);
@@ -60,7 +171,7 @@ impl DownloadApp {
         let check_gen = self.update_check_gen;
         self.update_busy = true;
         if interactive {
-            self.replace_update_toast("Checking for update…", ToastKind::Info, None, cx);
+            self.update_status = Some(UpdateStatus::Checking);
         }
         cx.notify();
         let channel = self.settings.update_channel;
@@ -82,51 +193,27 @@ impl DownloadApp {
                 self.available_update = None;
                 self.update_busy = false;
                 if interactive {
-                    self.replace_update_toast("You're up to date", ToastKind::Info, None, cx);
+                    self.update_status = Some(UpdateStatus::UpToDate);
                 } else {
-                    self.clear_update_toast(cx);
+                    self.update_status = None;
                 }
             }
             Ok(UpdateCheck::Available(info)) => {
                 self.available_update = Some(info.clone());
                 self.update_busy = false;
-                self.show_update_available_toast(&info, cx);
+                self.update_status = Some(UpdateStatus::Available {
+                    latest_version: info.latest_version.clone(),
+                });
             }
             Err(message) => {
                 self.update_busy = false;
                 if interactive {
-                    self.replace_update_toast(message, ToastKind::Error, None, cx);
-                } else {
-                    self.clear_update_toast(cx);
+                    self.update_status = Some(UpdateStatus::Error(message));
                 }
             }
         }
+        self.sync_update_icon_pulse(cx);
         cx.notify();
-    }
-
-    pub(crate) fn show_update_available_toast(
-        &mut self,
-        info: &UpdateInfo,
-        cx: &mut Context<Self>,
-    ) {
-        self.replace_update_toast(
-            format!("Update available v{}", info.latest_version),
-            ToastKind::Info,
-            Some(("Update", ToastActionKind::ApplyUpdate)),
-            cx,
-        );
-    }
-
-    pub(crate) fn on_update_toast_action(&mut self, kind: ToastActionKind, cx: &mut Context<Self>) {
-        match kind {
-            ToastActionKind::ApplyUpdate => {
-                let Some(info) = self.available_update.clone() else {
-                    self.show_toast("No update is ready to install.", cx);
-                    return;
-                };
-                self.begin_apply_update(info, cx);
-            }
-        }
     }
 
     pub(crate) fn apply_pending_whats_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -255,12 +342,7 @@ impl DownloadApp {
     }
 
     pub(crate) fn begin_apply_update_inner(&mut self, info: UpdateInfo, cx: &mut Context<Self>) {
-        self.replace_update_toast(
-            format!("Handing off to {UPDATER_NAME}…"),
-            ToastKind::Info,
-            None,
-            cx,
-        );
+        self.update_status = Some(UpdateStatus::HandingOff);
         cx.notify();
 
         self.flush_window_layout_now();
@@ -298,7 +380,7 @@ impl DownloadApp {
         if let Err(message) = launch_updater(&opts) {
             let _ = clear_pending_whats_new(&self.paths);
             self.update_busy = false;
-            self.replace_update_toast(message, ToastKind::Error, None, cx);
+            self.update_status = Some(UpdateStatus::Error(message));
             cx.notify();
             return;
         }
@@ -352,4 +434,62 @@ pub(crate) fn spawn_update_check(
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pulse_wanted_only_when_update_visible_and_motion_allowed() {
+        assert!(update_icon_pulse_wanted(true, false, false));
+        assert!(
+            !update_icon_pulse_wanted(false, false, false),
+            "pulse must not run when no update is available"
+        );
+        assert!(
+            !update_icon_pulse_wanted(true, true, false),
+            "pulse must not run while window_hidden_to_tray"
+        );
+        assert!(
+            !update_icon_pulse_wanted(true, false, true),
+            "pulse must not run when settings.reduce_motion is on"
+        );
+        assert!(!update_icon_pulse_wanted(true, true, true));
+        assert!(!update_icon_pulse_wanted(false, true, true));
+    }
+
+    #[test]
+    fn pulse_opacity_goes_full_to_min_to_full_over_two_seconds() {
+        let at = |ms: u64| update_icon_pulse_opacity(Duration::from_millis(ms));
+        assert!((at(0) - UPDATE_ICON_PULSE_MAX).abs() < 1e-5);
+        assert!((at(1000) - UPDATE_ICON_PULSE_MIN).abs() < 1e-5);
+        assert!((at(2000) - UPDATE_ICON_PULSE_MAX).abs() < 1e-5);
+        assert!((at(3000) - UPDATE_ICON_PULSE_MIN).abs() < 1e-5);
+        assert!(at(100) < UPDATE_ICON_PULSE_MAX);
+        assert!(at(100) > UPDATE_ICON_PULSE_MIN);
+    }
+
+    #[test]
+    fn update_status_copy_matches_the_former_toasts() {
+        assert_eq!(UpdateStatus::Checking.message(), "Checking for update…");
+        assert_eq!(UpdateStatus::UpToDate.message(), "You're up to date");
+        assert_eq!(
+            UpdateStatus::Available {
+                latest_version: "1.2.3".into()
+            }
+            .message(),
+            "Update available: v1.2.3"
+        );
+        assert_eq!(
+            UpdateStatus::HandingOff.message(),
+            format!("Handing off to {UPDATER_NAME}…")
+        );
+        assert_eq!(
+            UpdateStatus::Error("could not launch".into()).message(),
+            "could not launch"
+        );
+        assert!(UpdateStatus::Error("x".into()).is_error());
+        assert!(!UpdateStatus::Checking.is_error());
+    }
 }
