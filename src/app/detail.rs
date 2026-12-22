@@ -642,7 +642,6 @@ pub(crate) fn render_detail(
     let blue = download_blue(is_dark);
     let amount_blue = downloaded_amount_blue(preset, is_dark);
     let narrow = detail_is_narrow(main_w);
-    let content_w = (main_w - PANEL_PAD_X).max(0.0);
     let state = job.state;
     let completed = state == JobState::Completed;
 
@@ -727,24 +726,17 @@ pub(crate) fn render_detail(
         .child(filename_label)
         .tooltip(move |window, cx| soft_tooltip(filename_tip.clone(), tip_color, window, cx));
 
+    // Do not flex-grow the domain: the copy control sits directly after it
+    // (mockup). min_w_0 lets a long host shrink instead of widening the panel.
     let domain_row = subtitle_row()
         .text_color(secondary)
         .child(
             div()
-                .when(narrow, |d| {
-                    d.flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                })
-                .when(!narrow, |d| {
-                    d.flex_shrink_0()
-                        .max_w(relative(0.5))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                })
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .when(!narrow, |d| d.flex_shrink_0().max_w(relative(0.5)))
                 .child(domain),
         )
         .child(copy_button(
@@ -804,7 +796,7 @@ pub(crate) fn render_detail(
         }));
 
     let head = h_flex()
-        .w(px(content_w))
+        .w_full()
         .min_w_0()
         .gap(px(head_gap))
         .items_start()
@@ -815,7 +807,7 @@ pub(crate) fn render_detail(
     let progress = bar_color.map(|color| {
         let value = job.progress.clamp(0.0, 100.0) as f32;
         let tip: SharedString = format!("{:.1}%", job.progress).into();
-        div().w(px(content_w)).pl(px(indent)).child(
+        div().w_full().min_w_0().pl(px(indent)).child(
             div()
                 .id("detail-progress")
                 .w_full()
@@ -843,7 +835,8 @@ pub(crate) fn render_detail(
         let count = fields.len();
         fields.into_iter().enumerate().fold(
             h_flex()
-                .w(px(content_w))
+                .w_full()
+                .min_w_0()
                 .pl(px(indent))
                 .gap_3()
                 .items_center()
@@ -858,7 +851,8 @@ pub(crate) fn render_detail(
 
     let error = job.error.clone().map(|message| {
         h_flex()
-            .w(px(content_w))
+            .w_full()
+            .min_w_0()
             .pl(px(indent))
             .gap_2()
             .items_center()
@@ -877,7 +871,8 @@ pub(crate) fn render_detail(
     let path_budget = detail_path_char_budget(main_w, narrow, show_more, &actions, &path);
     let path_shown = fit_path(&path, path_budget);
     let path_text = div()
-        .flex_shrink_0()
+        .min_w_0()
+        .overflow_hidden()
         .whitespace_nowrap()
         .child(path_shown)
         .into_any_element();
@@ -985,7 +980,7 @@ pub(crate) fn render_detail(
 
     let foot = if narrow {
         v_flex()
-            .w(px(content_w))
+            .w_full()
             .min_w_0()
             .gap_2()
             .child(action_row)
@@ -993,7 +988,7 @@ pub(crate) fn render_detail(
             .into_any_element()
     } else if wrap_foot {
         v_flex()
-            .w(px(content_w))
+            .w_full()
             .min_w_0()
             .gap_2()
             .child(location)
@@ -1001,7 +996,7 @@ pub(crate) fn render_detail(
             .into_any_element()
     } else {
         h_flex()
-            .w(px(content_w))
+            .w_full()
             .min_w_0()
             .gap_x_3()
             .items_center()
@@ -1010,9 +1005,13 @@ pub(crate) fn render_detail(
             .into_any_element()
     };
 
+    // Stretch to the main column. A pixel width of `main_w` (viewport minus
+    // sidebar) is larger than that column (sidebar border) and, with Taffy's
+    // default min-size: auto, nowrap children grow the panel past the window.
     v_flex()
         .id("job-detail")
-        .w(px(main_w))
+        .w_full()
+        .min_w_0()
         .flex_shrink_0()
         .max_h(px(max_h))
         .min_h_0()
@@ -1022,7 +1021,8 @@ pub(crate) fn render_detail(
         .child(
             div()
                 .id("job-detail-scroll")
-                .w(px(main_w))
+                .w_full()
+                .min_w_0()
                 .max_h(px(max_h))
                 .min_h_0()
                 .overflow_y_scroll()
@@ -1031,7 +1031,8 @@ pub(crate) fn render_detail(
                 .pb_3()
                 .child(
                     v_flex()
-                        .w(px(content_w))
+                        .w_full()
+                        .min_w_0()
                         .gap_3()
                         .child(head)
                         .children(progress)
