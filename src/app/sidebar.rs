@@ -35,7 +35,6 @@ fn logo_menu_row(
     label: SharedString,
     label_color: Hsla,
     medium: bool,
-    hint: Option<SharedString>,
     hover: Hsla,
     disabled: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -47,7 +46,7 @@ fn logo_menu_row(
         .rounded(px(6.))
         .w_full()
         .items_center()
-        .justify_between()
+        .gap(px(10.))
         .when(!disabled, |el| {
             el.cursor_pointer()
                 .hover(move |s| s.bg(hover))
@@ -55,27 +54,19 @@ fn logo_menu_row(
         })
         .when(disabled, |el| el.opacity(0.55))
         .child(
-            h_flex()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .size(px(16.))
-                        .flex_shrink_0()
-                        .child(icon.with_size(px(16.)).text_color(icon_color)),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .when(medium, |el| el.font_medium())
-                        .when(!medium, |el| el.font_normal())
-                        .text_color(label_color)
-                        .child(label),
-                ),
+            div()
+                .size(px(16.))
+                .flex_shrink_0()
+                .child(icon.with_size(px(16.)).text_color(icon_color)),
         )
-        .when_some(hint, |el, hint| {
-            el.child(div().text_xs().text_color(icon_color).child(hint))
-        })
+        .child(
+            div()
+                .text_sm()
+                .when(medium, |el| el.font_medium())
+                .when(!medium, |el| el.font_normal())
+                .text_color(label_color)
+                .child(label),
+        )
 }
 
 /// Popover chrome. Stock Default Dark paints `theme.accent == theme.secondary`
@@ -440,16 +431,6 @@ impl DownloadApp {
         let foreground = theme.foreground;
         let update_accent: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x1d4ed8 }).into();
         let update_busy = self.update_busy;
-        let settings_hint: SharedString = {
-            #[cfg(target_os = "macos")]
-            {
-                "⌘,".into()
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                "Ctrl+,".into()
-            }
-        };
         v_flex()
             .id("app-brand-popover")
             .w(px(236.))
@@ -489,7 +470,6 @@ impl DownloadApp {
                     },
                     update_accent,
                     true,
-                    None,
                     hover,
                     update_busy,
                     cx.listener(|this, _, window, cx| {
@@ -509,7 +489,6 @@ impl DownloadApp {
                 "Settings".into(),
                 foreground,
                 false,
-                Some(settings_hint),
                 hover,
                 false,
                 cx.listener(|this, _, window, cx| {
@@ -524,7 +503,6 @@ impl DownloadApp {
                 format!("About {APP_NAME}").into(),
                 foreground,
                 false,
-                None,
                 hover,
                 false,
                 cx.listener(|this, _, window, cx| {
@@ -540,7 +518,6 @@ impl DownloadApp {
                 "Exit".into(),
                 foreground,
                 false,
-                None,
                 hover,
                 false,
                 cx.listener(|this, _, _, cx| {
