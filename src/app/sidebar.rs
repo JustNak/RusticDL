@@ -6,7 +6,7 @@ use gpui::{
 use gpui_component::{
     button::{Button, ButtonCustomVariant, ButtonVariants},
     divider::Divider,
-    h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt,
+    h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt, Theme,
 };
 
 use super::filter::FilterKind;
@@ -76,6 +76,49 @@ fn logo_menu_row(
         .when_some(hint, |el, hint| {
             el.child(div().text_xs().text_color(icon_color).child(hint))
         })
+}
+
+/// Popover chrome. Stock Default Dark paints `theme.accent == theme.secondary`
+/// (`#171717`), so using accent as the row hover would be invisible on the
+/// fill. Default / Customize (and any theme where accent equals fill) use the
+/// Default hover token instead; named presets keep `theme.accent`.
+#[derive(Clone, Copy)]
+pub(crate) struct LogoMenuPalette {
+    pub fill: Hsla,
+    pub hover: Hsla,
+    pub border: Hsla,
+    pub separator: Hsla,
+}
+
+pub(crate) fn logo_menu_palette(theme: &Theme, preset: ThemePreset) -> LogoMenuPalette {
+    let is_dark = theme.is_dark();
+    let fill = if is_dark {
+        theme.secondary
+    } else {
+        theme.background
+    };
+    let default_hover: Hsla = rgb(if is_dark { 0x262626 } else { 0xeaeaea }).into();
+    let hover =
+        if matches!(preset, ThemePreset::Default | ThemePreset::Custom) || theme.accent == fill {
+            default_hover
+        } else {
+            theme.accent
+        };
+    let default_chrome = preset == ThemePreset::Default;
+    LogoMenuPalette {
+        fill,
+        hover,
+        border: if default_chrome {
+            rgb(if is_dark { 0x2e2e2e } else { 0xe5e5e5 }).into()
+        } else {
+            theme.border
+        },
+        separator: if default_chrome {
+            rgb(if is_dark { 0x2a2a2a } else { 0xeeeeee }).into()
+        } else {
+            theme.border
+        },
+    }
 }
 
 impl DownloadApp {
@@ -239,6 +282,118 @@ impl DownloadApp {
             })
     }
 
+    pub(crate) fn render_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (all, active, completed, failed) = count_jobs(&self.jobs);
+        let type_counts = count_jobs_by_type(&self.jobs);
+        let filter = self.filter;
+        let library_expanded = self.settings.sidebar_library_expanded;
+        let all_active = filter == FilterKind::All;
+
+        self.sidebar_frame(window, cx).child(
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .p_3()
+                .pt_1()
+                .gap_0p5()
+                .child(library_parent_nav(all, all_active, library_expanded, cx))
+                .when(library_expanded, |el| {
+                    el.children(FileTypeKind::ALL.into_iter().map(|kind| {
+                        type_nav_item(
+                            kind,
+                            type_counts[kind.index()],
+                            filter == FilterKind::FileType(kind),
+                            cx,
+                        )
+                    }))
+                })
+                .child(nav_item(
+                    "Active",
+                    FilterKind::Active,
+                    active,
+                    filter == FilterKind::Active,
+                    cx,
+                ))
+                .child(nav_item(
+                    "Completed",
+                    FilterKind::Completed,
+                    completed,
+                    filter == FilterKind::Completed,
+                    cx,
+                ))
+                .child(nav_item(
+                    "Failed",
+                    FilterKind::Failed,
+                    failed,
+                    filter == FilterKind::Failed,
+                    cx,
+                )),
+        )
+    }
+
+    pub(crate) fn render_settings_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let category = self.settings_category;
+
+        self.sidebar_frame(window, cx).id("settings-sidebar").child(
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .p_3()
+                .pt_1()
+                .gap_0p5()
+                .child(
+                    h_flex()
+                        .id("settings-nav-back")
+                        .h(px(36.))
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(theme.radius)
+                        .hover(|s| s.bg(theme.secondary.opacity(0.55)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.leave_settings(window, cx);
+                        }))
+                        .child(
+                            Icon::new(IconName::ChevronLeft)
+                                .with_size(px(15.))
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(theme.sidebar_foreground)
+                                .child("Back"),
+                        ),
+                )
+                .child(Divider::horizontal().my_2())
+                .child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child("SETTINGS"),
+                )
+                .children(
+                    SettingsCategory::ALL
+                        .into_iter()
+                        .map(|cat| settings_nav_item(cat, category == cat, cx)),
+                ),
+        )
+    }
+
     fn render_logo_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Attach ~5px below #app-brand-menu. DropdownMenu used the trigger
         // corner (BottomLeft / BottomRight); anchored() names the popover's
@@ -275,23 +430,12 @@ impl DownloadApp {
     fn render_app_brand_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let is_dark = theme.is_dark();
-        let default_preset = self.settings.active_preset() == ThemePreset::Default;
-        let border: Hsla = if default_preset {
-            rgb(if is_dark { 0x2e2e2e } else { 0xe5e5e5 }).into()
-        } else {
-            theme.border
-        };
-        let fill = if is_dark {
-            theme.secondary
-        } else {
-            theme.background
-        };
-        let separator: Hsla = if default_preset {
-            rgb(if is_dark { 0x2a2a2a } else { 0xeeeeee }).into()
-        } else {
-            theme.border
-        };
-        let hover = theme.accent;
+        let LogoMenuPalette {
+            fill,
+            hover,
+            border,
+            separator,
+        } = logo_menu_palette(&theme, self.settings.active_preset());
         let muted = theme.muted_foreground;
         let foreground = theme.foreground;
         let update_accent: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x1d4ed8 }).into();
@@ -406,117 +550,5 @@ impl DownloadApp {
                     this.force_quit_app(cx);
                 }),
             ))
-    }
-
-    pub(crate) fn render_sidebar(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (all, active, completed, failed) = count_jobs(&self.jobs);
-        let type_counts = count_jobs_by_type(&self.jobs);
-        let filter = self.filter;
-        let library_expanded = self.settings.sidebar_library_expanded;
-        let all_active = filter == FilterKind::All;
-
-        self.sidebar_frame(window, cx).child(
-            v_flex()
-                .flex_1()
-                .min_h_0()
-                .p_3()
-                .pt_1()
-                .gap_0p5()
-                .child(library_parent_nav(all, all_active, library_expanded, cx))
-                .when(library_expanded, |el| {
-                    el.children(FileTypeKind::ALL.into_iter().map(|kind| {
-                        type_nav_item(
-                            kind,
-                            type_counts[kind.index()],
-                            filter == FilterKind::FileType(kind),
-                            cx,
-                        )
-                    }))
-                })
-                .child(nav_item(
-                    "Active",
-                    FilterKind::Active,
-                    active,
-                    filter == FilterKind::Active,
-                    cx,
-                ))
-                .child(nav_item(
-                    "Completed",
-                    FilterKind::Completed,
-                    completed,
-                    filter == FilterKind::Completed,
-                    cx,
-                ))
-                .child(nav_item(
-                    "Failed",
-                    FilterKind::Failed,
-                    failed,
-                    filter == FilterKind::Failed,
-                    cx,
-                )),
-        )
-    }
-
-    pub(crate) fn render_settings_sidebar(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let category = self.settings_category;
-
-        self.sidebar_frame(window, cx).id("settings-sidebar").child(
-            v_flex()
-                .flex_1()
-                .min_h_0()
-                .p_3()
-                .pt_1()
-                .gap_0p5()
-                .child(
-                    h_flex()
-                        .id("settings-nav-back")
-                        .h(px(36.))
-                        .px_2()
-                        .gap_2()
-                        .items_center()
-                        .rounded(theme.radius)
-                        .hover(|s| s.bg(theme.secondary.opacity(0.55)))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.leave_settings(window, cx);
-                        }))
-                        .child(
-                            Icon::new(IconName::ChevronLeft)
-                                .with_size(px(15.))
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .text_color(theme.sidebar_foreground)
-                                .child("Back"),
-                        ),
-                )
-                .child(Divider::horizontal().my_2())
-                .child(
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.muted_foreground)
-                        .child("SETTINGS"),
-                )
-                .children(
-                    SettingsCategory::ALL
-                        .into_iter()
-                        .map(|cat| settings_nav_item(cat, category == cat, cx)),
-                ),
-        )
     }
 }

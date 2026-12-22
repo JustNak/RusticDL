@@ -77,23 +77,10 @@ fn assert_queue_sidebar_has_no_settings_or_about_rows(sidebar: &str) {
 }
 
 fn assert_brand_menu_settings_item_opens_settings(sidebar: &str) {
-    let menu = between(
-        sidebar,
-        "fn render_app_brand_popover(",
-        "pub(crate) fn render_sidebar(",
-    );
-    let item = menu
-        .find("\"brand-menu-settings\"")
-        .expect("src/app/sidebar.rs brand menu has no \"brand-menu-settings\"");
-    let call = menu[item..]
-        .find("this.open_settings(None, window, cx);")
-        .expect("brand menu Settings must call this.open_settings(None, window, cx)");
-    let about = menu
-        .find("\"brand-menu-about\"")
-        .expect("src/app/sidebar.rs brand menu lost the About item");
+    let item = between(sidebar, "\"brand-menu-settings\"", "\"brand-menu-about\"");
     assert!(
-        item + call < about,
-        "Settings handler must belong to the Settings item"
+        item.contains("this.open_settings(None, window, cx);"),
+        "brand menu Settings must call this.open_settings(None, window, cx)"
     );
 }
 

@@ -26,6 +26,16 @@ fn between(src: &str, start: &str, end: &str) -> String {
     rest[..to].to_string()
 }
 
+/// Overlay helpers live after `render_sidebar`, so the popover is the rest of
+/// the file from `render_app_brand_popover`.
+fn popover(src: &str) -> String {
+    let start = "fn render_app_brand_popover(";
+    let from = src
+        .find(start)
+        .unwrap_or_else(|| panic!("missing start token: {start}"));
+    src[from..].to_string()
+}
+
 fn sidebar() -> String {
     production(include_str!("sidebar.rs"))
 }
@@ -39,6 +49,15 @@ fn crlf(src: &str) -> String {
 }
 
 fn assert_popover_geometry(sidebar: &str) {
+    let popover_fn = popover(sidebar);
+    assert!(
+        popover_fn.contains("logo_menu_palette(&theme, self.settings.active_preset())"),
+        "src/app/sidebar.rs popover must take fill/hover/border/separator from logo_menu_palette"
+    );
+    assert!(
+        !popover_fn.contains("let hover = theme.accent"),
+        "src/app/sidebar.rs popover must not use theme.accent as hover (invisible on Default Dark)"
+    );
     let popover = between(sidebar, ".id(\"app-brand-popover\")", ".occlude()");
     assert!(
         popover.contains(".w(px(236.))"),
@@ -76,11 +95,7 @@ fn assert_popover_geometry(sidebar: &str) {
 }
 
 fn assert_update_row_gated_and_opens_about(sidebar: &str) {
-    let menu = between(
-        sidebar,
-        "fn render_app_brand_popover(",
-        "pub(crate) fn render_sidebar(",
-    );
+    let menu = popover(sidebar);
     let update = between(
         &menu,
         ".when(self.available_update.is_some(), |el| {",
@@ -110,11 +125,7 @@ fn assert_update_row_gated_and_opens_about(sidebar: &str) {
 }
 
 fn assert_settings_about_exit_actions(sidebar: &str) {
-    let menu = between(
-        sidebar,
-        "fn render_app_brand_popover(",
-        "pub(crate) fn render_sidebar(",
-    );
+    let menu = popover(sidebar);
     let settings = between(&menu, "\"brand-menu-settings\"", "\"brand-menu-about\"");
     assert!(
         settings.contains("this.open_settings(None, window, cx);"),
@@ -250,6 +261,37 @@ fn escape_closes_logo_menu_before_leaving_settings_or_clearing_selection() {
 #[test]
 fn stock_popup_menu_is_gone() {
     assert_no_stock_popup_menu(&sidebar());
+}
+
+#[test]
+fn default_dark_and_light_row_hover_differs_from_fill() {
+    use crate::appearance::{hsla_to_hex, stock_theme};
+    use crate::settings::ThemePreset;
+
+    for (dark, hover_hex) in [(true, "#262626"), (false, "#eaeaea")] {
+        let theme = stock_theme(dark);
+        let palette = super::sidebar::logo_menu_palette(&theme, ThemePreset::Default);
+        let label = if dark { "Dark" } else { "Light" };
+        assert_ne!(
+            palette.hover, palette.fill,
+            "Default {label} row hover must differ from popover fill"
+        );
+        assert_eq!(
+            hsla_to_hex(palette.hover),
+            hover_hex,
+            "Default {label} row hover must be {hover_hex}"
+        );
+        let custom = super::sidebar::logo_menu_palette(&theme, ThemePreset::Custom);
+        assert_ne!(
+            custom.hover, custom.fill,
+            "Customize {label} row hover must differ from popover fill"
+        );
+        assert_eq!(
+            hsla_to_hex(custom.hover),
+            hover_hex,
+            "Customize {label} row hover must be {hover_hex}"
+        );
+    }
 }
 
 #[test]

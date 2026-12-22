@@ -146,13 +146,30 @@ fn assert_icon_hidden_when_no_update(sidebar: &str) {
         icon.contains("cx.stop_propagation();"),
         "src/app/sidebar.rs update icon must stop mouse-down so it does not drag the window"
     );
+    assert!(
+        !icon.contains("brand-menu-update")
+            && !icon.contains("app-brand-popover")
+            && !icon.contains("render_app_brand_popover")
+            && !icon.contains("render_logo_menu_overlay"),
+        "src/app/sidebar.rs badge region must not span the logo popover"
+    );
+    let overlay = sidebar
+        .find("fn render_logo_menu_overlay(")
+        .expect("src/app/sidebar.rs lost render_logo_menu_overlay");
+    let sidebar_fn = sidebar
+        .find("pub(crate) fn render_sidebar(")
+        .expect("src/app/sidebar.rs lost render_sidebar");
+    assert!(
+        overlay > sidebar_fn,
+        "render_logo_menu_overlay must sit below render_sidebar so badge pins cannot match popover"
+    );
 }
 
 fn assert_logo_menu_does_not_apply(sidebar: &str) {
     let menu = between(
         sidebar,
         "fn render_app_brand_popover(",
-        "pub(crate) fn render_sidebar(",
+        "this.force_quit_app(cx);",
     );
     let update_item = between(
         &menu,

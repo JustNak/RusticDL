@@ -14,7 +14,7 @@ mod settings_actions;
 mod settings_category;
 mod settings_panel;
 mod shortcuts;
-mod sidebar;
+pub(crate) mod sidebar;
 mod status_bar;
 pub(crate) mod title_bar;
 mod toast;
@@ -771,7 +771,7 @@ impl DownloadApp {
         self.open_settings(Some(SettingsCategory::About), window, cx);
     }
 
-    /// Escape owner (keystroke interceptor): dialogs → leave Settings → clear selection.
+    /// Escape owner (keystroke interceptor): dialogs → logo menu → leave Settings → clear selection.
     ///
     /// Runs before Input/dialog keybindings so Settings Esc matches mouse-back.
     /// Leaves search-field `clean_on_escape` alone when not in Settings.
