@@ -28,6 +28,88 @@ fn between(src: &str, start: &str, end: &str) -> String {
     rest[..to].to_string()
 }
 
+/// Collapse whitespace so Windows/indent differences cannot hide a missing
+/// `.when(show_sidebar_filter(...), |el| el.child(nav_item(...)))` binding.
+fn norm(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn matching_paren_end(src: &str, open_idx: usize) -> usize {
+    let bytes = src.as_bytes();
+    assert_eq!(
+        bytes.get(open_idx).copied(),
+        Some(b'('),
+        "matching_paren_end must start on '('"
+    );
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    panic!("unclosed '(' at {open_idx}");
+}
+
+fn when_block_containing<'a>(src: &'a str, token: &str) -> (usize, usize, &'a str) {
+    let mut search_from = 0usize;
+    while let Some(rel) = src[search_from..].find(".when(") {
+        let start = search_from + rel;
+        let open = start + ".when".len();
+        let end = matching_paren_end(src, open);
+        let block = &src[start..end];
+        if block.contains(token) {
+            return (start, end, block);
+        }
+        search_from = end;
+    }
+    panic!("no .when(...) block contains {token}");
+}
+
+fn nav_item_span(src: &str, label: &str) -> (usize, usize) {
+    let needle = format!("\"{label}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = src[search_from..].find("nav_item(") {
+        let start = search_from + rel;
+        let open = start + "nav_item".len();
+        let end = matching_paren_end(src, open);
+        if src[start..end].contains(&needle) {
+            return (start, end);
+        }
+        search_from = end;
+    }
+    panic!("missing nav_item(\"{label}\")");
+}
+
+/// Production `.when(show_sidebar_filter(...), |el| el.child(nav_item(...)))`
+/// for Active, after whitespace normalization (trailing rustfmt commas kept).
+const ACTIVE_WHEN_NORM: &str = ".when( show_sidebar_filter(FilterKind::Active, active as usize, failed as usize), |el| { el.child(nav_item( \"Active\", FilterKind::Active, active, filter == FilterKind::Active, cx, )) }, )";
+
+/// Same bound `.when(...)` for Failed.
+const FAILED_WHEN_NORM: &str = ".when( show_sidebar_filter(FilterKind::Failed, active as usize, failed as usize), |el| { el.child(nav_item( \"Failed\", FilterKind::Failed, failed, filter == FilterKind::Failed, cx, )) }, )";
+
 fn sidebar() -> String {
     production(include_str!("sidebar.rs"))
 }
@@ -47,46 +129,51 @@ fn assert_render_sidebar_uses_show_helpers(sidebar: &str) {
         "pub(crate) fn render_settings_sidebar(",
     );
     assert!(
-        body.contains("show_sidebar_filter(FilterKind::Active, active as usize, failed as usize)"),
-        "render_sidebar must gate Active with show_sidebar_filter"
-    );
-    assert!(
-        body.contains("show_sidebar_filter(FilterKind::Failed, active as usize, failed as usize)"),
-        "render_sidebar must gate Failed with show_sidebar_filter"
-    );
-    assert!(
-        body.contains(
-            "el.child(nav_item(\n                            \"Active\",\n                            FilterKind::Active,\n                            active,\n                            filter == FilterKind::Active,\n                            cx,\n                        ))"
-        ),
-        "Active nav_item call must stay at its original position and arguments"
-    );
-    assert!(
-        body.contains(
-            ".child(nav_item(\n                    \"Completed\",\n                    FilterKind::Completed,\n                    completed,\n                    filter == FilterKind::Completed,\n                    cx,\n                ))"
-        ),
-        "Completed nav_item must stay unconditional and unchanged"
-    );
-    assert!(
-        body.contains(
-            "el.child(nav_item(\n                            \"Failed\",\n                            FilterKind::Failed,\n                            failed,\n                            filter == FilterKind::Failed,\n                            cx,\n                        ))"
-        ),
-        "Failed nav_item call must stay at its original position and arguments"
-    );
-    let completed_at = body
-        .find("\"Completed\"")
-        .expect("render_sidebar lost Completed");
-    let completed_region = &body[completed_at.saturating_sub(80)..completed_at];
-    assert!(
-        !completed_region.contains("show_sidebar_filter"),
-        "Completed must not be wrapped in show_sidebar_filter"
-    );
-    assert!(
         body.contains("library_parent_nav(all, all_active, library_expanded, cx)"),
         "All downloads parent nav must stay unchanged"
     );
     assert!(
         body.contains("FileTypeKind::ALL.into_iter().map(|kind| {"),
         "FileTypeKind::ALL category rows must stay unchanged"
+    );
+
+    let library_pos = body
+        .find("library_parent_nav(")
+        .expect("render_sidebar lost library_parent_nav");
+    let (active_pos, active_end, active_block) =
+        when_block_containing(&body, "show_sidebar_filter(FilterKind::Active");
+    let (failed_pos, _failed_end, failed_block) =
+        when_block_containing(&body, "show_sidebar_filter(FilterKind::Failed");
+    let (completed_pos, completed_end) = nav_item_span(&body, "Completed");
+
+    assert_eq!(
+        norm(active_block),
+        ACTIVE_WHEN_NORM,
+        "Active must be the contiguous .when(show_sidebar_filter(...), |el| el.child(nav_item(\"Active\", ...))) block"
+    );
+    assert_eq!(
+        norm(failed_block),
+        FAILED_WHEN_NORM,
+        "Failed must be the contiguous .when(show_sidebar_filter(...), |el| el.child(nav_item(\"Failed\", ...))) block"
+    );
+
+    assert!(
+        library_pos < active_pos,
+        "Active/Failed/Completed rows must come after library_parent_nav"
+    );
+    assert!(
+        active_pos < completed_pos && completed_pos < failed_pos,
+        "sidebar sibling order must be Active, then Completed, then Failed (got active={active_pos} completed={completed_pos} failed={failed_pos})"
+    );
+
+    let completed_slice = &body[active_end..completed_end];
+    assert!(
+        norm(completed_slice).contains(".child(nav_item( \"Completed\""),
+        "Completed must be a direct .child(nav_item(\"Completed\", ...)) after the Active .when(...) block"
+    );
+    assert!(
+        !completed_slice.contains(".when(") && !completed_slice.contains("show_sidebar_filter"),
+        "Completed must stay unconditional: the slice after Active .when(...) must not contain .when( or show_sidebar_filter"
     );
 }
 
@@ -178,6 +265,119 @@ fn select_filter_resolves_hidden_filters() {
 #[test]
 fn leave_settings_resolves_hidden_filters() {
     assert_leave_settings_resolves_hidden_filters(&app_mod());
+}
+
+const ACTIVE_WHEN: &str = r#".when(
+                    show_sidebar_filter(FilterKind::Active, active as usize, failed as usize),
+                    |el| {
+                        el.child(nav_item(
+                            "Active",
+                            FilterKind::Active,
+                            active,
+                            filter == FilterKind::Active,
+                            cx,
+                        ))
+                    },
+                )"#;
+
+const COMPLETED_CHILD: &str = r#".child(nav_item(
+                    "Completed",
+                    FilterKind::Completed,
+                    completed,
+                    filter == FilterKind::Completed,
+                    cx,
+                ))"#;
+
+const FAILED_WHEN: &str = r#".when(
+                    show_sidebar_filter(FilterKind::Failed, active as usize, failed as usize),
+                    |el| {
+                        el.child(nav_item(
+                            "Failed",
+                            FilterKind::Failed,
+                            failed,
+                            filter == FilterKind::Failed,
+                            cx,
+                        ))
+                    },
+                )"#;
+
+fn sidebar_with_rows(active: &str, completed: &str, failed: &str) -> String {
+    format!(
+        r#"
+pub(crate) fn render_sidebar(
+        self.sidebar_frame(window, cx).child(
+            v_flex()
+                .child(library_parent_nav(all, all_active, library_expanded, cx))
+                .when(library_expanded, |el| {{
+                    el.children(FileTypeKind::ALL.into_iter().map(|kind| {{
+                        type_nav_item(
+                            kind,
+                            type_counts[kind.index()],
+                            filter == FilterKind::FileType(kind),
+                            cx,
+                        )
+                    }}))
+                }})
+                {active}
+                {completed}
+                {failed},
+        )
+    }}
+
+pub(crate) fn render_settings_sidebar(
+"#
+    )
+}
+
+fn helper_must_reject(mutant: &str, why: &str) {
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_render_sidebar_uses_show_helpers(mutant);
+    }));
+    assert!(
+        panicked.is_err(),
+        "assert_render_sidebar_uses_show_helpers must reject mutant: {why}"
+    );
+}
+
+#[test]
+fn render_sidebar_helper_rejects_order_wrap_and_unbound_when_mutants() {
+    let good = sidebar_with_rows(ACTIVE_WHEN, COMPLETED_CHILD, FAILED_WHEN);
+    assert_render_sidebar_uses_show_helpers(&good);
+
+    helper_must_reject(
+        &sidebar_with_rows(FAILED_WHEN, COMPLETED_CHILD, ACTIVE_WHEN),
+        "swapped Active/Failed sibling order",
+    );
+
+    let wrapped_completed = r#".when(true, |el| {
+                    el.child(nav_item(
+                    "Completed",
+                    FilterKind::Completed,
+                    completed,
+                    filter == FilterKind::Completed,
+                    cx,
+                ))
+                })"#;
+    helper_must_reject(
+        &sidebar_with_rows(ACTIVE_WHEN, wrapped_completed, FAILED_WHEN),
+        "Completed wrapped in .when(",
+    );
+
+    let unbound_active = r#".when(true, |el| {
+                    let _ = show_sidebar_filter(FilterKind::Active, active as usize, failed as usize);
+                    el.child(nav_item(
+                            "Active",
+                            FilterKind::Active,
+                            active,
+                            filter == FilterKind::Active,
+                            cx,
+                        ))
+                    },
+                )"#;
+    helper_must_reject(
+        &sidebar_with_rows(unbound_active, COMPLETED_CHILD, FAILED_WHEN),
+        "show_sidebar_filter(Active) called inside .when but not bound as the predicate",
+    );
 }
 
 /// CRLF copies of the same sources (what a Windows checkout feeds
