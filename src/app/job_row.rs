@@ -115,6 +115,7 @@ pub(crate) fn render_job_row(
             &job.filename,
             status,
             accent,
+            row_bg,
             theme,
         ))
         .child(

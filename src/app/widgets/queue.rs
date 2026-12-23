@@ -125,12 +125,31 @@ pub(crate) fn file_type_icon_color(kind: FileTypeKind, is_dark: bool, muted: Hsl
     file_type_color(kind, is_dark).map_or(muted, |hex| Hsla::from(rgb(hex)))
 }
 
-/// Icon colour the download-list status tile paints for `kind`: the group's
-/// colour for the theme's mode, or the theme's `muted_foreground` for `Other`.
-/// Takes the theme so the dark/light choice is made here, where a test can
-/// check it against real light and dark themes.
+/// Download-list row icon hex for a typed group: brighter on dark rows,
+/// deeper on light rows, independent of the sidebar `file_type_color` tokens.
+pub(crate) fn tile_file_type_hex(kind: FileTypeKind, is_dark: bool) -> Option<u32> {
+    let (dark, light) = match kind {
+        FileTypeKind::Video => (0xFFA45C, 0x7A3200),
+        FileTypeKind::Audio => (0xC5C4FF, 0x4338A8),
+        FileTypeKind::Compressed => (0xD9A6F2, 0x5A2374),
+        FileTypeKind::Images => (0x4FE3E4, 0x005659),
+        FileTypeKind::Documents => (0xA6E6FF, 0x085A80),
+        FileTypeKind::Programs => (0xFFC2E4, 0x8A2F62),
+        FileTypeKind::Other => return None,
+    };
+    Some(if is_dark { dark } else { light })
+}
+
+/// Icon colour the download-list status tile paints for `kind`. Typed groups
+/// use high-contrast row hues; `Other` uses a crisp foreground at 85% (dark)
+/// or 82% (light) so it still reads on both normal and selected rows.
 pub(crate) fn tile_icon_color(kind: FileTypeKind, theme: &Theme) -> Hsla {
-    file_type_icon_color(kind, theme.is_dark(), theme.muted_foreground)
+    let other = theme
+        .foreground
+        .opacity(if theme.is_dark() { 0.85 } else { 0.82 });
+    tile_file_type_hex(kind, theme.is_dark())
+        .map(|hex| Hsla::from(rgb(hex)))
+        .unwrap_or_else(|| file_type_icon_color(kind, theme.is_dark(), other))
 }
 
 pub(crate) fn file_type_status_tile(
@@ -138,6 +157,7 @@ pub(crate) fn file_type_status_tile(
     filename: &str,
     status: &'static str,
     status_color: Hsla,
+    row_bg: Hsla,
     theme: &Theme,
 ) -> impl IntoElement {
     let kind = FileTypeKind::from_filename(filename);
@@ -146,8 +166,6 @@ pub(crate) fn file_type_status_tile(
     let tile = px(FILE_ICON_W);
     let badge = px(STATUS_BADGE);
     let icon_color = tile_icon_color(kind, theme);
-    let fill = theme.secondary.opacity(0.55);
-    let ring = theme.border.opacity(0.5);
 
     div()
         .id(SharedString::from(format!("file-type-{job_id}")))
@@ -155,10 +173,6 @@ pub(crate) fn file_type_status_tile(
         .flex_shrink_0()
         .w(tile)
         .h(tile)
-        .rounded(theme.radius)
-        .bg(fill)
-        .border_1()
-        .border_color(ring)
         .flex()
         .items_center()
         .justify_center()
@@ -166,20 +180,20 @@ pub(crate) fn file_type_status_tile(
         .child(
             Icon::empty()
                 .path(kind.icon_path())
-                .with_size(px(14.))
+                .with_size(px(20.))
                 .text_color(icon_color),
         )
         .child(
             div()
                 .absolute()
-                .right(px(-2.))
-                .bottom(px(-2.))
+                .right(px(1.))
+                .bottom(px(1.))
                 .w(badge)
                 .h(badge)
                 .rounded_full()
                 .bg(status_color)
                 .border_1()
-                .border_color(theme.background.opacity(0.9)),
+                .border_color(row_bg),
         )
 }
 
@@ -220,10 +234,11 @@ pub(crate) fn ellipsize_name(name: &str, max_chars: usize) -> SharedString {
 mod tests {
     use super::{
         detail_name_char_budget, ellipsize_name, file_type_icon_color, name_char_budget,
-        tile_icon_color, QueueColumns,
+        tile_file_type_hex, tile_icon_color, QueueColumns,
     };
-    use crate::appearance::{hsla_to_hex, stock_theme};
+    use crate::appearance::{contrast_ratio, hsla_to_hex, mix_hex, stock_theme};
     use crate::download::FileTypeKind;
+    use crate::theme_presets::file_type_color;
     use gpui::{rgb, Hsla};
 
     #[test]
@@ -338,14 +353,56 @@ mod tests {
         hsla_to_hex(c).to_uppercase()
     }
 
+    fn hex_u32(c: Hsla) -> u32 {
+        u32::from_str_radix(hsla_to_hex(c).trim_start_matches('#'), 16).unwrap()
+    }
+
+    fn painted_on(fg: Hsla, bg: Hsla) -> u32 {
+        mix_hex(hex_u32(bg), hex_u32(Hsla { a: 1.0, ..fg }), fg.a)
+    }
+
+    fn lf(src: &str) -> String {
+        src.replace("\r\n", "\n")
+    }
+
+    fn production(src: &str) -> String {
+        let src = lf(src);
+        src.split("#[cfg(test)]")
+            .next()
+            .expect("source before #[cfg(test)]")
+            .to_string()
+    }
+
+    fn between(src: &str, start: &str, end: &str) -> String {
+        let from = src
+            .find(start)
+            .unwrap_or_else(|| panic!("missing start token: {start}"));
+        let rest = &src[from..];
+        let to = rest[start.len()..]
+            .find(end)
+            .map(|i| i + start.len())
+            .unwrap_or_else(|| panic!("missing end token after {start}: {end}"));
+        rest[..to].to_string()
+    }
+
+    /// `(file name, kind, dark hex, light hex)` the download-list tile paints.
+    const TILE_HEX: [(&str, FileTypeKind, &str, &str); 6] = [
+        ("clip.mkv", FileTypeKind::Video, "#FFA45C", "#7A3200"),
+        ("song.flac", FileTypeKind::Audio, "#C5C4FF", "#4338A8"),
+        ("pack.zip", FileTypeKind::Compressed, "#D9A6F2", "#5A2374"),
+        ("photo.jpg", FileTypeKind::Images, "#4FE3E4", "#005659"),
+        ("report.pdf", FileTypeKind::Documents, "#A6E6FF", "#085A80"),
+        ("setup.exe", FileTypeKind::Programs, "#FFC2E4", "#8A2F62"),
+    ];
+
     /// The tile's own colour choice, read from a real stock dark theme and a
-    /// real stock light theme (`theme.is_dark()` + `theme.muted_foreground`).
+    /// real stock light theme (`theme.is_dark()`).
     #[test]
     fn tile_icon_colour_follows_the_theme_mode_per_kind() {
         let dark = stock_theme(true);
         let light = stock_theme(false);
         assert!(dark.is_dark() && !light.is_dark());
-        for (name, kind, want_dark, want_light) in ICON_HEX {
+        for (name, kind, want_dark, want_light) in TILE_HEX {
             assert_eq!(FileTypeKind::from_filename(name), kind, "{name}");
             assert_eq!(
                 hex(tile_icon_color(kind, &dark)),
@@ -357,24 +414,204 @@ mod tests {
                 want_light,
                 "{kind:?} on the light theme"
             );
+            assert_eq!(
+                tile_file_type_hex(kind, true)
+                    .map(|h| format!("#{h:06X}"))
+                    .as_deref(),
+                Some(want_dark),
+            );
+            assert_eq!(
+                tile_file_type_hex(kind, false)
+                    .map(|h| format!("#{h:06X}"))
+                    .as_deref(),
+                Some(want_light),
+            );
         }
     }
 
     #[test]
-    fn tile_icon_colour_for_other_is_the_theme_muted_foreground() {
+    fn tile_icon_colour_for_other_is_crisp_foreground_not_muted() {
         for is_dark in [true, false] {
             let theme = stock_theme(is_dark);
+            let got = tile_icon_color(FileTypeKind::Other, &theme);
+            let want_a = if is_dark { 0.85 } else { 0.82 };
+            assert!(
+                (got.a - want_a).abs() < 1e-4,
+                "Other on the {} theme uses foreground opacity {want_a}, got {}",
+                if is_dark { "dark" } else { "light" },
+                got.a
+            );
             assert_eq!(
-                hex(tile_icon_color(FileTypeKind::Other, &theme)),
-                hex(theme.muted_foreground),
-                "Other on the {} theme keeps muted_foreground",
+                hex(Hsla { a: 1.0, ..got }),
+                hex(theme.foreground),
+                "Other on the {} theme is the theme foreground (not muted)",
                 if is_dark { "dark" } else { "light" }
             );
             assert_ne!(
                 hex(theme.muted_foreground),
-                hex(tile_icon_color(FileTypeKind::Video, &theme)),
-                "the muted colour is not Video's colour, so the check above can fail"
+                hex(theme.foreground),
+                "muted and foreground must differ so the Other check can fail"
             );
         }
+    }
+
+    #[test]
+    fn tile_icon_colours_beat_sidebar_file_type_color_contrast() {
+        let dark = stock_theme(true);
+        let light = stock_theme(false);
+        let dark_sel = 0x262626;
+        let light_row = 0xFFFFFF;
+        for kind in FileTypeKind::ALL {
+            if kind == FileTypeKind::Other {
+                continue;
+            }
+            let old_dark = file_type_color(kind, true).unwrap();
+            let old_light = file_type_color(kind, false).unwrap();
+            let new_dark = tile_file_type_hex(kind, true).unwrap();
+            let new_light = tile_file_type_hex(kind, false).unwrap();
+            assert!(
+                contrast_ratio(new_dark, dark_sel) > contrast_ratio(old_dark, dark_sel),
+                "{kind:?} dark tile {new_dark:#06X} must beat sidebar {old_dark:#06X} on #262626 ({} vs {})",
+                contrast_ratio(new_dark, dark_sel),
+                contrast_ratio(old_dark, dark_sel)
+            );
+            assert!(
+                contrast_ratio(new_light, light_row) >= contrast_ratio(old_light, light_row)
+                    || contrast_ratio(new_light, 0xEAEAEA) > contrast_ratio(old_light, 0xEAEAEA),
+                "{kind:?} light tile must be higher-contrast than sidebar tokens"
+            );
+            assert_ne!(
+                hex(tile_icon_color(kind, &dark)),
+                hex(file_type_icon_color(kind, true, dark.muted_foreground)),
+                "{kind:?} row colour must not reuse the sidebar token on dark"
+            );
+            assert_ne!(
+                hex(tile_icon_color(kind, &light)),
+                hex(file_type_icon_color(kind, false, light.muted_foreground)),
+                "{kind:?} row colour must not reuse the sidebar token on light"
+            );
+        }
+    }
+
+    #[test]
+    fn tile_icon_colours_meet_strong_contrast_on_default_rows() {
+        let dark = stock_theme(true);
+        let light = stock_theme(false);
+        let dark_row = 0x161616;
+        let dark_sel = 0x262626;
+        for kind in FileTypeKind::ALL {
+            let color = tile_icon_color(kind, &dark);
+            for (bg_name, bg) in [
+                ("#161616", dark_row),
+                ("#262626", dark_sel),
+                ("theme.list", painted_on(dark.list, dark.background)),
+                ("theme.list_active", painted_on(dark.list_active, dark.list)),
+                ("theme.list_hover", painted_on(dark.list_hover, dark.list)),
+            ] {
+                let painted = painted_on(color, Hsla::from(rgb(bg)));
+                let ratio = contrast_ratio(painted, bg);
+                assert!(
+                    ratio >= 5.5,
+                    "{kind:?} dark on {bg_name} #{bg:06X} = {ratio:.2} < 5.5 (painted #{painted:06X})"
+                );
+            }
+
+            let color = tile_icon_color(kind, &light);
+            let light_active = painted_on(light.list_active, light.list);
+            for (bg_name, bg) in [
+                ("#ffffff", 0xFFFFFF),
+                ("theme.list", painted_on(light.list, light.background)),
+                ("theme.list_active", light_active),
+                ("theme.list_hover", painted_on(light.list_hover, light.list)),
+            ] {
+                let painted = painted_on(color, Hsla::from(rgb(bg)));
+                let ratio = contrast_ratio(painted, bg);
+                assert!(
+                    ratio >= 5.0,
+                    "{kind:?} light on {bg_name} #{bg:06X} = {ratio:.2} < 5.0 (painted #{painted:06X})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn file_type_status_tile_paints_a_bare_icon_without_a_container_box() {
+        let src = production(include_str!("queue.rs"));
+        let body = between(
+            &src,
+            "pub(crate) fn file_type_status_tile(",
+            "pub(crate) fn name_char_budget(",
+        );
+        assert!(
+            body.contains(".id(SharedString::from(format!(\"file-type-{job_id}\")))"),
+            "tile must keep the file-type-{{job_id}} element id"
+        );
+        assert!(
+            body.contains(".with_size(px(20.))"),
+            "bare file-type SVG must be px(20.) so it fills the freed tile"
+        );
+        assert!(
+            !body.contains(".with_size(px(14.))") && !body.contains(".with_size(px(16.))"),
+            "tile must not keep the old boxed 14px/16px icon size"
+        );
+        assert!(
+            !body.contains(".bg(fill)"),
+            "outer file-type wrapper must not paint .bg(fill)"
+        );
+        assert!(
+            !body.contains(".border_1()")
+                || body.matches(".border_1()").count() == 1
+                    && body.contains(".border_color(row_bg)"),
+            "container .border_1() must not sit on the outer wrapper"
+        );
+        assert!(
+            !body.contains(".rounded(theme.radius)"),
+            "outer file-type wrapper must not round a container box"
+        );
+        assert!(
+            !body.contains("let fill") && !body.contains("let ring"),
+            "unused fill/ring container locals must be gone"
+        );
+        assert!(
+            body.contains("row_bg") && body.contains(".border_color(row_bg)"),
+            "status-dot cutout ring must use the row background"
+        );
+        let outer = between(
+            &body,
+            ".id(SharedString::from(format!(\"file-type-{job_id}\")))",
+            ".child(",
+        );
+        assert!(
+            !outer.contains(".bg(")
+                && !outer.contains(".border_1()")
+                && !outer.contains(".rounded("),
+            "tokens on the outer file-type-{{job_id}} wrapper must not paint a box: {outer}"
+        );
+    }
+
+    #[test]
+    fn job_row_passes_row_bg_into_the_file_type_status_tile() {
+        let src = production(include_str!("../job_row.rs"));
+        let call = between(&src, "file_type_status_tile(", "))");
+        assert!(
+            call.contains("row_bg"),
+            "render_job_row must pass row_bg into file_type_status_tile: {call}"
+        );
+    }
+
+    #[test]
+    fn production_helpers_normalize_crlf_queue_and_job_row_sources() {
+        let queue = production(&lf(include_str!("queue.rs")).replace('\n', "\r\n"));
+        let row = production(&lf(include_str!("../job_row.rs")).replace('\n', "\r\n"));
+        assert!(
+            !queue.contains('\r'),
+            "production() must normalize CRLF sources to LF"
+        );
+        assert!(
+            !row.contains('\r'),
+            "production() must normalize CRLF sources to LF"
+        );
+        assert!(queue.contains("fn file_type_status_tile("));
+        assert!(row.contains("fn render_job_row("));
     }
 }
