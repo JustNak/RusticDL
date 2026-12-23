@@ -146,14 +146,13 @@ fn assert_icon_hidden_when_no_update(sidebar: &str) {
     let apply = badge
         .find("this.begin_apply_update(info, cx);")
         .expect("sidebar-update-available on_click lost begin_apply_update");
-    let error_gate = badge
-        .find("this.update_status.as_ref().is_some_and(|s| s.is_error())")
-        .expect("sidebar-update-available must gate About on updater launch error");
-    let open_about = badge
-        .find("this.open_settings_about(window, cx);")
-        .expect("sidebar-update-available must open About only after a launch error");
+    let error_gate = "if this.update_status.as_ref().is_some_and(|s| s.is_error()) {\n                                    this.open_settings_about(window, cx);\n                                }";
     assert!(
-        apply < error_gate && error_gate < open_about,
+        badge.contains(error_gate),
+        "src/app/sidebar.rs must open About only inside the update_status is_error gate"
+    );
+    assert!(
+        apply < badge.find(error_gate).unwrap(),
         "src/app/sidebar.rs must apply first, then open About only if update_status is_error"
     );
     assert_eq!(
@@ -176,7 +175,7 @@ fn assert_icon_hidden_when_no_update(sidebar: &str) {
     );
     assert!(
         !icon.contains("begin_update_check") && !icon.contains("begin_update_action"),
-        "src/app/sidebar.rs update icon click must not start an update check or apply"
+        "src/app/sidebar.rs update icon click must call begin_apply_update directly, not begin_update_check or begin_update_action"
     );
     assert!(
         icon.contains("cx.stop_propagation();"),
