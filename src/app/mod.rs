@@ -7,6 +7,7 @@ mod filter;
 mod job_row;
 mod jobs_ui;
 mod layout;
+mod popover_menu;
 mod queue_filter;
 mod queue_view;
 mod selection;
@@ -339,6 +340,8 @@ pub struct DownloadApp {
     available_update: Option<UpdateInfo>,
     logo_menu_open: bool,
     logo_menu_trigger_bounds: Option<Bounds<Pixels>>,
+    more_menu_open: bool,
+    more_menu_trigger_bounds: Option<Bounds<Pixels>>,
     update_status: Option<UpdateStatus>,
     update_icon_pulse_opacity: f32,
     update_icon_pulse_alive: bool,
@@ -576,6 +579,8 @@ impl DownloadApp {
             available_update: None,
             logo_menu_open: false,
             logo_menu_trigger_bounds: None,
+            more_menu_open: false,
+            more_menu_trigger_bounds: None,
             update_status: None,
             update_icon_pulse_opacity: 1.0,
             update_icon_pulse_alive: false,
@@ -721,6 +726,7 @@ impl DownloadApp {
         }
         self.filter = filter;
         if filter == FilterKind::Settings {
+            self.more_menu_open = false;
             self.sync_extension_settings_from_bridge(true);
             // Show a migrated named accent's real color in the Customize mixer.
             let dark = resolve_theme_mode(self.settings.theme, Some(window), cx).is_dark();
@@ -771,7 +777,7 @@ impl DownloadApp {
         self.open_settings(Some(SettingsCategory::About), window, cx);
     }
 
-    /// Escape owner (keystroke interceptor): dialogs → logo menu → leave Settings → clear selection.
+    /// Escape owner (keystroke interceptor): dialogs → logo/more menus → leave Settings → clear selection.
     ///
     /// Runs before Input/dialog keybindings so Settings Esc matches mouse-back.
     /// Leaves search-field `clean_on_escape` alone when not in Settings.
@@ -786,6 +792,11 @@ impl DownloadApp {
         }
         if self.logo_menu_open {
             self.logo_menu_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.more_menu_open {
+            self.more_menu_open = false;
             cx.notify();
             return true;
         }
@@ -1006,6 +1017,8 @@ mod connected_chrome_layout_tests;
 mod entry_points_tests;
 #[cfg(test)]
 mod logo_menu_tests;
+#[cfg(test)]
+mod more_menu_tests;
 #[cfg(test)]
 mod update_icon_tests;
 

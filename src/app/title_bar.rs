@@ -1,22 +1,25 @@
 use gpui::{
-    div, prelude::FluentBuilder, px, Context, Corner, InteractiveElement, IntoElement,
-    ParentElement, Styled, Window,
+    canvas, div, prelude::FluentBuilder, px, Context, Corner, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window,
 };
 #[cfg(target_os = "linux")]
-use gpui::{App, MouseButton, StatefulInteractiveElement, WindowControlArea};
+use gpui::{App, WindowControlArea};
 #[cfg(target_os = "linux")]
 use gpui_component::InteractiveElementExt;
 use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
-    menu::{DropdownMenu, PopupMenuItem},
     ActiveTheme, Icon, IconName, Sizable, TitleBar,
 };
 
 use super::filter::FilterKind;
 #[cfg(target_os = "linux")]
 use super::layout::sidebar_on_right;
+use super::popover_menu::{
+    logo_menu_palette, logo_menu_row, logo_menu_separator, popover_menu_overlay,
+    popover_menu_panel, LogoMenuPalette,
+};
 use super::DownloadApp;
 use crate::appearance::connected_chrome;
 use crate::download::{EngineCommand, JobState};
@@ -141,6 +144,7 @@ impl DownloadApp {
         let show_queue_chrome = self.filter != FilterKind::Settings;
         let chrome = connected_chrome(cx);
         let view = cx.entity();
+        let more_menu_open = self.more_menu_open;
         #[cfg(target_os = "linux")]
         let chrome_on_left = sidebar_on_right();
 
@@ -205,14 +209,42 @@ impl DownloadApp {
 
         let content = content.when(show_queue_chrome, |el| {
             el.child(
-                Button::new("queue-overflow")
-                    .ghost()
-                    .icon(IconName::EllipsisVertical)
-                    .tooltip("More actions")
-                    .dropdown_menu_with_anchor(
-                        Corner::BottomRight,
-                        Self::queue_overflow_menu_builder(view.clone()),
-                    ),
+                div()
+                    .relative()
+                    .child(
+                        canvas(
+                            {
+                                let view = view.clone();
+                                move |bounds, _, cx| {
+                                    view.update(cx, |app, _| {
+                                        app.more_menu_trigger_bounds = Some(bounds);
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(
+                        Button::new("queue-overflow")
+                            .ghost()
+                            .icon(IconName::EllipsisVertical)
+                            .when(!self.more_menu_open, |el| el.tooltip("More actions"))
+                            .on_mouse_down(MouseButton::Left, {
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.more_menu_open = !more_menu_open;
+                                    if this.more_menu_open {
+                                        this.logo_menu_open = false;
+                                    }
+                                    cx.notify();
+                                })
+                            }),
+                    )
+                    .when(self.more_menu_open, |el| {
+                        el.child(self.render_more_menu_overlay(cx))
+                    }),
             )
             .child(
                 Button::new("add-download")
@@ -269,80 +301,102 @@ impl DownloadApp {
         bar.child(content).into_any_element()
     }
 
-    fn queue_overflow_menu_builder(
-        view: gpui::Entity<Self>,
-    ) -> impl Fn(
-        gpui_component::menu::PopupMenu,
-        &mut gpui::Window,
-        &mut gpui::Context<gpui_component::menu::PopupMenu>,
-    ) -> gpui_component::menu::PopupMenu
-           + 'static {
-        move |menu, _window, menu_cx| {
-            let app = view.read(menu_cx);
-            let can_pause = app.jobs.iter().any(|j| {
-                matches!(
-                    j.state,
-                    JobState::Queued | JobState::Starting | JobState::Downloading
-                )
-            });
-            let can_resume = app.jobs.iter().any(|j| j.state == JobState::Paused);
-            let can_retry = app
-                .jobs
-                .iter()
-                .any(|j| matches!(j.state, JobState::Failed | JobState::Canceled));
-            let can_clear = app.jobs.iter().any(|j| j.state.is_terminal());
-            let engine = app.engine.clone();
+    fn render_more_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        popover_menu_overlay(
+            self.more_menu_trigger_bounds,
+            Corner::BottomRight,
+            self.render_more_menu_popover(cx),
+        )
+    }
 
-            menu.min_w(px(196.))
-                .item(
-                    PopupMenuItem::new("Pause all")
-                        .icon(IconName::Minus)
-                        .disabled(!can_pause)
-                        .on_click({
-                            let engine = engine.clone();
-                            move |_, _, _| {
-                                engine.send(EngineCommand::PauseAll);
-                            }
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("Resume all")
-                        .icon(IconName::Redo2)
-                        .disabled(!can_resume)
-                        .on_click({
-                            let engine = engine.clone();
-                            move |_, _, _| {
-                                engine.send(EngineCommand::ResumeAll);
-                            }
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("Retry all")
-                        .icon(IconName::Redo)
-                        .disabled(!can_retry)
-                        .on_click({
-                            let engine = engine.clone();
-                            move |_, _, _| {
-                                engine.send(EngineCommand::RetryAll);
-                            }
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("Clear all")
-                        .icon(IconName::Delete)
-                        .disabled(!can_clear)
-                        .on_click({
-                            let view = view.clone();
-                            move |_, window, cx| {
-                                let _ = view.update(cx, |app, cx| {
-                                    app.confirm_clear_all(window, cx);
-                                });
-                            }
-                        }),
-                )
-        }
+    fn render_more_menu_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let palette = logo_menu_palette(&theme, self.settings.active_preset());
+        let LogoMenuPalette {
+            hover, separator, ..
+        } = palette;
+        let muted = theme.muted_foreground;
+        let foreground = theme.foreground;
+        let can_pause = self.jobs.iter().any(|j| {
+            matches!(
+                j.state,
+                JobState::Queued | JobState::Starting | JobState::Downloading
+            )
+        });
+        let can_resume = self.jobs.iter().any(|j| j.state == JobState::Paused);
+        let can_retry = self
+            .jobs
+            .iter()
+            .any(|j| matches!(j.state, JobState::Failed | JobState::Canceled));
+        let can_clear = self.jobs.iter().any(|j| j.state.is_terminal());
+
+        popover_menu_panel("queue-overflow-popover", px(196.), palette, is_dark)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.more_menu_open = false;
+                cx.notify();
+            }))
+            .child(logo_menu_row(
+                "more-menu-pause-all",
+                Icon::new(IconName::Minus),
+                muted,
+                "Pause all".into(),
+                foreground,
+                false,
+                hover,
+                !can_pause,
+                cx.listener(|this, _, _, cx| {
+                    this.more_menu_open = false;
+                    this.engine.send(EngineCommand::PauseAll);
+                    cx.notify();
+                }),
+            ))
+            .child(logo_menu_row(
+                "more-menu-resume-all",
+                Icon::new(IconName::Redo2),
+                muted,
+                "Resume all".into(),
+                foreground,
+                false,
+                hover,
+                !can_resume,
+                cx.listener(|this, _, _, cx| {
+                    this.more_menu_open = false;
+                    this.engine.send(EngineCommand::ResumeAll);
+                    cx.notify();
+                }),
+            ))
+            .child(logo_menu_separator(separator))
+            .child(logo_menu_row(
+                "more-menu-retry-all",
+                Icon::new(IconName::Redo),
+                muted,
+                "Retry all".into(),
+                foreground,
+                false,
+                hover,
+                !can_retry,
+                cx.listener(|this, _, _, cx| {
+                    this.more_menu_open = false;
+                    this.engine.send(EngineCommand::RetryAll);
+                    cx.notify();
+                }),
+            ))
+            .child(logo_menu_separator(separator))
+            .child(logo_menu_row(
+                "more-menu-clear-all",
+                Icon::new(IconName::Delete),
+                muted,
+                "Clear all".into(),
+                foreground,
+                false,
+                hover,
+                !can_clear,
+                cx.listener(|this, _, window, cx| {
+                    this.more_menu_open = false;
+                    this.confirm_clear_all(window, cx);
+                }),
+            ))
     }
 }
 
