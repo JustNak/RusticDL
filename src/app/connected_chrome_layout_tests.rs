@@ -1,4 +1,4 @@
-//! Source-level pins for connected-chrome queue layout.
+//! Source-level pins for connected-chrome queue and Settings layout.
 //!
 //! Windows CI checks sources out with CRLF, so every source is normalized to
 //! LF once before any token or region lookup. Production code is cut at the
@@ -48,27 +48,39 @@ fn app_mod() -> String {
     production(include_str!("mod.rs"))
 }
 
-fn assert_queue_sidebar_drops_divider(sidebar: &str) {
+fn settings_panel() -> String {
+    production(include_str!("settings_panel/mod.rs"))
+}
+
+fn settings_widgets() -> String {
+    production(include_str!("widgets/settings.rs"))
+}
+
+fn nav_widgets() -> String {
+    production(include_str!("widgets/nav.rs"))
+}
+
+fn assert_sidebar_uses_connected_shell_without_outer_border(sidebar: &str) {
     let frame = between(sidebar, "fn sidebar_frame(", "fn render_sidebar_brand(");
     assert!(
-        frame.contains("let connected = self.filter != FilterKind::Settings;"),
-        "sidebar_frame must gate connected chrome on queue view"
-    );
-    assert!(
-        frame.contains(".when(!connected && on_right, |el| el.border_l_1())"),
-        "queue sidebar must not keep the right-side vertical divider"
-    );
-    assert!(
-        frame.contains(".when(!connected && !on_right, |el| el.border_r_1())"),
-        "queue sidebar must not keep the left-side vertical divider"
-    );
-    assert!(
         frame.contains("connected_chrome(cx).shell"),
-        "queue sidebar must paint the connected-chrome shell"
+        "sidebar_frame must paint the connected-chrome shell"
+    );
+    assert!(
+        !frame.contains("border_l_1()"),
+        "connected chrome must not keep the right-side vertical divider"
+    );
+    assert!(
+        !frame.contains("border_r_1()"),
+        "connected chrome must not keep the left-side vertical divider"
+    );
+    assert!(
+        !frame.contains("theme.sidebar"),
+        "sidebar_frame must not fall back to theme.sidebar"
     );
 }
 
-fn assert_settings_sidebar_keeps_divider(sidebar: &str) {
+fn assert_settings_sidebar_keeps_internal_divider(sidebar: &str) {
     let settings = between(
         sidebar,
         "pub(crate) fn render_settings_sidebar(",
@@ -78,25 +90,24 @@ fn assert_settings_sidebar_keeps_divider(sidebar: &str) {
         settings.contains("self.sidebar_frame(window, cx)"),
         "settings sidebar must still go through sidebar_frame"
     );
-    let frame = between(sidebar, "fn sidebar_frame(", "fn render_sidebar_brand(");
     assert!(
-        frame.contains(".when(!connected, |el| el.border_color(theme.sidebar_border))"),
-        "settings chrome must keep the sidebar border color"
+        settings.contains("Divider::horizontal().my_2()"),
+        "settings sidebar must keep the Back / SETTINGS horizontal divider"
     );
 }
 
-fn assert_title_bar_drops_bottom_border_in_queue(title_bar: &str) {
+fn assert_title_bar_uses_connected_shell(title_bar: &str) {
     assert!(
         title_bar.contains("let show_queue_chrome = self.filter != FilterKind::Settings;"),
-        "title bar must key connected chrome off show_queue_chrome"
-    );
-    assert!(
-        title_bar.contains(".when(!show_queue_chrome, |el| {"),
-        "Hyprland / left-controls title bar must gate border_b_1 on settings chrome"
+        "title bar must key queue chrome (search / add) off show_queue_chrome"
     );
     assert!(
         title_bar.contains("bar.border_b_0().bg(chrome.shell)"),
-        "TitleBar::new must suppress gpui-component's bottom border in queue view"
+        "TitleBar::new must suppress gpui-component's bottom border"
+    );
+    assert!(
+        !title_bar.contains("el.border_b_1().border_color(theme.title_bar_border)"),
+        "title bar must not draw the 1px bottom border in Settings or queue"
     );
     assert!(
         title_bar.contains(".bg(chrome.search_fill)"),
@@ -106,21 +117,27 @@ fn assert_title_bar_drops_bottom_border_in_queue(title_bar: &str) {
         title_bar.contains(".border_color(chrome.search_border)"),
         "queue search field must use the connected-chrome border"
     );
-}
-
-fn assert_settings_title_bar_keeps_bottom_border(title_bar: &str) {
+    let hyprland = between(title_bar, "if on_hyprland {", ".into_any_element();");
     assert!(
-        title_bar.contains("el.border_b_1().border_color(theme.title_bar_border)"),
-        "settings title bar must still draw the 1px bottom border"
-    );
-    let title_bar_new = between(title_bar, "let bar = TitleBar::new()", "bar.child(content)");
-    assert!(
-        title_bar_new.contains("if show_queue_chrome"),
-        "TitleBar::new border override must be queue-only"
+        hyprland.contains(".border_b_0()"),
+        "Hyprland title bar must drop the bottom border"
     );
     assert!(
-        title_bar_new.contains("} else {\n            bar\n        }"),
-        "settings TitleBar::new must keep the library bottom border"
+        hyprland.contains(".bg(chrome.shell)"),
+        "Hyprland title bar must paint the connected-chrome shell"
+    );
+    let left_controls = between(
+        title_bar,
+        "if chrome_on_left {",
+        "linux_left_window_controls",
+    );
+    assert!(
+        left_controls.contains(".border_b_0()"),
+        "left-controls title bar must drop the bottom border"
+    );
+    assert!(
+        left_controls.contains(".bg(chrome.shell)"),
+        "left-controls title bar must paint the connected-chrome shell"
     );
 }
 
@@ -234,21 +251,187 @@ fn assert_queue_card_width(queue_view: &str) {
     );
 }
 
-fn assert_main_column_shell_is_queue_only(app_mod: &str) {
+fn assert_main_column_shell(app_mod: &str) {
+    let main = between(
+        app_mod,
+        ".child(\n                        v_flex()\n                            .flex_1()\n                            .h_full()\n                            .min_w_0()",
+        ".child(self.render_title_bar(window, cx))",
+    );
     assert!(
-        app_mod.contains(".when(self.filter != FilterKind::Settings, |el| {\n                                el.bg(connected_chrome(cx).shell)\n                            })"),
-        "main column shell fill must apply only in queue view"
+        main.contains(".bg(connected_chrome(cx).shell)"),
+        "main column must paint the connected-chrome shell in queue and Settings"
     );
 }
 
-fn run_all(sidebar: &str, title_bar: &str, status_bar: &str, queue_view: &str, app_mod: &str) {
-    assert_queue_sidebar_drops_divider(sidebar);
-    assert_settings_sidebar_keeps_divider(sidebar);
-    assert_title_bar_drops_bottom_border_in_queue(title_bar);
-    assert_settings_title_bar_keeps_bottom_border(title_bar);
+fn assert_settings_floating_card(settings_panel: &str) {
+    let view = between(
+        settings_panel,
+        ".id(\"settings-view\")",
+        ".id(\"settings-footer\")",
+    );
+    assert!(
+        view.contains(".bg(chrome.shell)"),
+        "#settings-view must paint the connected-chrome shell"
+    );
+    assert!(
+        view.contains(".pt(px(8.))"),
+        "settings card inset top must be 8px"
+    );
+    assert!(
+        view.contains(".px(px(QUEUE_CARD_MARGIN_X))"),
+        "settings card horizontal inset must use QUEUE_CARD_MARGIN_X"
+    );
+    assert!(
+        view.contains(".pb(px(4.))"),
+        "settings card inset bottom must be 4px"
+    );
+    let card = between(
+        settings_panel,
+        ".id(\"settings-floating-card\")",
+        "settings-content-scroll-",
+    );
+    assert!(
+        card.contains(".flex_1()"),
+        "#settings-floating-card must flex to fill the pane"
+    );
+    assert!(
+        card.contains(".min_h_0()"),
+        "#settings-floating-card must allow inner scroll"
+    );
+    assert!(
+        card.contains(".min_w_0()"),
+        "#settings-floating-card must shrink horizontally"
+    );
+    assert!(
+        card.contains(".w_full()"),
+        "#settings-floating-card must span the inset width"
+    );
+    assert!(
+        card.contains(".rounded(px(10.))"),
+        "#settings-floating-card corner radius must be 10px"
+    );
+    assert!(
+        card.contains(".border_1()"),
+        "#settings-floating-card must draw a 1px border"
+    );
+    assert!(
+        card.contains(".border_color(chrome.card_border)"),
+        "#settings-floating-card must use chrome.card_border"
+    );
+    assert!(
+        card.contains(".bg(chrome.card_fill)"),
+        "#settings-floating-card must use chrome.card_fill"
+    );
+    assert!(
+        card.contains(".overflow_hidden()"),
+        "#settings-floating-card must clip to the rounded corners"
+    );
+}
+
+fn assert_settings_footer(settings_panel: &str) {
+    let footer = between(
+        settings_panel,
+        ".id(\"settings-footer\")",
+        "Button::new(\"reset-settings-defaults\")",
+    );
+    assert!(
+        !footer.contains(".border_t_1()"),
+        "#settings-footer must not draw a full-bleed top divider"
+    );
+    assert!(
+        footer.contains(".bg(chrome.shell)"),
+        "#settings-footer must paint the connected-chrome shell"
+    );
+    assert!(
+        footer.contains(".justify_end()"),
+        "#settings-footer must right-align Reset defaults and Save settings"
+    );
+    assert!(
+        footer.contains(".gap_2()"),
+        "#settings-footer buttons must use gap_2"
+    );
+    assert!(
+        footer.contains(".h(px(40.))"),
+        "#settings-footer strip height must be 40px"
+    );
+    assert!(
+        footer.contains(".px(px(QUEUE_CARD_MARGIN_X))"),
+        "#settings-footer padding must align with the floating card edge"
+    );
+    assert!(
+        settings_panel.contains("Button::new(\"reset-settings-defaults\")"),
+        "Reset defaults id must stay reset-settings-defaults"
+    );
+    assert!(
+        settings_panel.contains(".label(\"Reset defaults\")"),
+        "Reset defaults label must stay unchanged"
+    );
+    assert!(
+        settings_panel.contains("Button::new(\"save-settings\")"),
+        "Save settings id must stay save-settings"
+    );
+    assert!(
+        settings_panel.contains(".label(\"Save settings\")"),
+        "Save settings label must stay unchanged"
+    );
+    assert!(
+        settings_panel.contains(".icon(IconName::Check)"),
+        "Save settings must keep the check icon"
+    );
+}
+
+fn assert_settings_nav_uses_connected_pills(nav: &str) {
+    let item = between(nav, "pub(crate) fn settings_nav_item(", ".child(label)");
+    assert!(
+        item.contains("NavFill::queue(active, cx)"),
+        "settings nav items must use connected-chrome active/hover pills"
+    );
+}
+
+fn assert_settings_bay_contrasts_card(settings_widgets: &str) {
+    let bay = between(
+        settings_widgets,
+        "impl RenderOnce for SettingsBay {",
+        ".children(self.children)",
+    );
+    assert!(
+        bay.contains("let chrome = connected_chrome(cx);"),
+        "SettingsBay must read connected-chrome tokens"
+    );
+    assert!(
+        bay.contains(".border_1()"),
+        "inner section cards must draw a 1px border"
+    );
+    assert!(
+        bay.contains(".border_color(chrome.section_border)"),
+        "inner section cards must use chrome.section_border"
+    );
+    assert!(
+        bay.contains(".bg(chrome.section_fill)"),
+        "inner section cards must use chrome.section_fill"
+    );
+}
+
+fn run_all(
+    sidebar: &str,
+    title_bar: &str,
+    status_bar: &str,
+    queue_view: &str,
+    app_mod: &str,
+    settings_panel: &str,
+    settings_widgets: &str,
+    nav: &str,
+) {
+    assert_sidebar_uses_connected_shell_without_outer_border(sidebar);
+    assert_settings_sidebar_keeps_internal_divider(sidebar);
+    assert_title_bar_uses_connected_shell(title_bar);
     assert_status_bar_connected_chrome(status_bar);
     assert_queue_card_inset(queue_view);
-    assert_main_column_shell_is_queue_only(app_mod);
+    assert_main_column_shell(app_mod);
+    assert_settings_floating_card(settings_panel);
+    assert_settings_footer(settings_panel);
+    assert_settings_nav_uses_connected_pills(nav);
+    assert_settings_bay_contrasts_card(settings_widgets);
 }
 
 #[test]
@@ -266,6 +449,9 @@ fn connected_chrome_layout_pins() {
         &status_bar(),
         &queue_view(),
         &app_mod(),
+        &settings_panel(),
+        &settings_widgets(),
+        &nav_widgets(),
     );
 }
 
@@ -278,5 +464,8 @@ fn connected_chrome_layout_pins_pass_on_crlf_sources() {
         &production(&crlf(include_str!("status_bar.rs"))),
         &production(&crlf(include_str!("queue_view.rs"))),
         &production(&crlf(include_str!("mod.rs"))),
+        &production(&crlf(include_str!("settings_panel/mod.rs"))),
+        &production(&crlf(include_str!("widgets/settings.rs"))),
+        &production(&crlf(include_str!("widgets/nav.rs"))),
     );
 }

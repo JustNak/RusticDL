@@ -16,7 +16,7 @@ use gpui_component::{
 };
 
 use super::super::DownloadApp;
-use crate::appearance::preset_chrome;
+use crate::appearance::{connected_chrome, preset_chrome};
 use crate::download::FileTypeKind;
 use crate::settings::ThemePreset;
 use crate::theme_presets::{file_type_colors, preset_tokens, PresetTokens};
@@ -123,14 +123,6 @@ fn row_shell(
         .child(div().flex_shrink_0().child(control))
 }
 
-fn bay_fill(theme: &Theme) -> Hsla {
-    if theme.is_dark() {
-        theme.secondary.opacity(0.38)
-    } else {
-        theme.group_box.opacity(0.92)
-    }
-}
-
 #[derive(IntoElement)]
 pub(crate) struct SettingsBay {
     title: Option<SharedString>,
@@ -172,6 +164,7 @@ impl SettingsBay {
 impl RenderOnce for SettingsBay {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let chrome = connected_chrome(cx);
         let bay_id: SharedString = match &self.title {
             Some(title) => format!("settings-bay-{title}"),
             None => "settings-bay-untitled".to_string(),
@@ -182,7 +175,9 @@ impl RenderOnce for SettingsBay {
             .id(bay_id)
             .w_full()
             .rounded(theme.radius_lg)
-            .bg(bay_fill(&theme))
+            .border_1()
+            .border_color(chrome.section_border)
+            .bg(chrome.section_fill)
             .child(
                 v_flex()
                     .w_full()

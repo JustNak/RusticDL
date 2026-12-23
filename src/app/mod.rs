@@ -928,9 +928,7 @@ impl Render for DownloadApp {
                             .flex_1()
                             .h_full()
                             .min_w_0()
-                            .when(self.filter != FilterKind::Settings, |el| {
-                                el.bg(connected_chrome(cx).shell)
-                            })
+                            .bg(connected_chrome(cx).shell)
                             .child(self.render_title_bar(window, cx))
                             .child(
                                 v_flex()
