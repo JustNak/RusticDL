@@ -1,16 +1,19 @@
 use gpui::{
-    anchored, canvas, deferred, div, hsla, img, point, prelude::FluentBuilder, px, rgb, BoxShadow,
-    Context, Corner, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, WindowControlArea,
+    canvas, div, img, prelude::FluentBuilder, px, rgb, Context, Corner, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ObjectFit, ParentElement, StatefulInteractiveElement, Styled,
+    StyledImage, Window, WindowControlArea,
 };
 use gpui_component::{
     button::{Button, ButtonCustomVariant, ButtonVariants},
     divider::Divider,
-    h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt, Theme,
+    h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt,
 };
 
 use super::filter::FilterKind;
 use super::layout::sidebar_on_right;
+use super::popover_menu::{
+    logo_menu_row, logo_menu_separator, popover_menu_overlay, popover_menu_panel,
+};
 use super::settings_category::SettingsCategory;
 use super::widgets::{library_parent_nav, nav_item, settings_nav_item, type_nav_item};
 use super::DownloadApp;
@@ -18,99 +21,13 @@ use crate::appearance::{connected_chrome, sidebar_brand_logo};
 use crate::branding::{APP_LOGO_DARK, APP_LOGO_LIGHT, APP_NAME};
 use crate::download::FileTypeKind;
 use crate::format::{count_jobs, count_jobs_by_type};
-use crate::settings::ThemePreset;
+
+/// Keep `super::sidebar::logo_menu_palette` / `LogoMenuPalette` as the crate
+/// names used by `logo_menu_tests`.
+pub(crate) use super::popover_menu::{logo_menu_palette, LogoMenuPalette};
 
 /// Matches the main-pane title bar so brand and toolbar share one horizontal band.
 const SIDEBAR_BRAND_H: f32 = 48.0;
-
-fn logo_menu_separator(color: Hsla) -> impl IntoElement {
-    div().h(px(1.)).mx(px(4.)).my(px(5.)).w_full().bg(color)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn logo_menu_row(
-    id: &'static str,
-    icon: Icon,
-    icon_color: Hsla,
-    label: SharedString,
-    label_color: Hsla,
-    medium: bool,
-    hover: Hsla,
-    disabled: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    h_flex()
-        .id(id)
-        .h(px(32.))
-        .px(px(10.))
-        .rounded(px(6.))
-        .w_full()
-        .items_center()
-        .gap(px(10.))
-        .when(!disabled, |el| {
-            el.cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .on_click(on_click)
-        })
-        .when(disabled, |el| el.opacity(0.55))
-        .child(
-            div()
-                .size(px(16.))
-                .flex_shrink_0()
-                .child(icon.with_size(px(16.)).text_color(icon_color)),
-        )
-        .child(
-            div()
-                .text_sm()
-                .when(medium, |el| el.font_medium())
-                .when(!medium, |el| el.font_normal())
-                .text_color(label_color)
-                .child(label),
-        )
-}
-
-/// Popover chrome. Stock Default Dark paints `theme.accent == theme.secondary`
-/// (`#171717`), so using accent as the row hover would be invisible on the
-/// fill. Default / Customize (and any theme where accent equals fill) use the
-/// Default hover token instead; named presets keep `theme.accent`.
-#[derive(Clone, Copy)]
-pub(crate) struct LogoMenuPalette {
-    pub fill: Hsla,
-    pub hover: Hsla,
-    pub border: Hsla,
-    pub separator: Hsla,
-}
-
-pub(crate) fn logo_menu_palette(theme: &Theme, preset: ThemePreset) -> LogoMenuPalette {
-    let is_dark = theme.is_dark();
-    let fill = if is_dark {
-        theme.secondary
-    } else {
-        theme.background
-    };
-    let default_hover: Hsla = rgb(if is_dark { 0x262626 } else { 0xeaeaea }).into();
-    let hover =
-        if matches!(preset, ThemePreset::Default | ThemePreset::Custom) || theme.accent == fill {
-            default_hover
-        } else {
-            theme.accent
-        };
-    let default_chrome = preset == ThemePreset::Default;
-    LogoMenuPalette {
-        fill,
-        hover,
-        border: if default_chrome {
-            rgb(if is_dark { 0x2e2e2e } else { 0xe5e5e5 }).into()
-        } else {
-            theme.border
-        },
-        separator: if default_chrome {
-            rgb(if is_dark { 0x2a2a2a } else { 0xeeeeee }).into()
-        } else {
-            theme.border
-        },
-    }
-}
 
 impl DownloadApp {
     fn sidebar_frame(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
@@ -198,6 +115,9 @@ impl DownloadApp {
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.logo_menu_open = !logo_menu_open;
+                                    if this.logo_menu_open {
+                                        this.more_menu_open = false;
+                                    }
                                     cx.notify();
                                 })
                             })
@@ -396,74 +316,30 @@ impl DownloadApp {
     }
 
     fn render_logo_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // Attach ~5px below #app-brand-menu. DropdownMenu used the trigger
-        // corner (BottomLeft / BottomRight); anchored() names the popover's
-        // own corner, so BottomLeft maps to TopLeft (hangs below, left-aligned).
         let trigger_anchor = if sidebar_on_right() {
             Corner::BottomRight
         } else {
             Corner::BottomLeft
         };
-        let popover_anchor = match trigger_anchor {
-            Corner::BottomRight => Corner::TopRight,
-            _ => Corner::TopLeft,
-        };
-        let position = self.logo_menu_trigger_bounds.map(|bounds| {
-            let origin = match trigger_anchor {
-                Corner::BottomRight => point(
-                    bounds.origin.x + bounds.size.width,
-                    bounds.origin.y + bounds.size.height,
-                ),
-                _ => point(bounds.origin.x, bounds.origin.y + bounds.size.height),
-            };
-            origin + point(px(0.), px(5.))
-        });
-        deferred(
-            anchored()
-                .anchor(popover_anchor)
-                .when_some(position, |el, pos| el.position(pos))
-                .snap_to_window_with_margin(px(8.))
-                .child(self.render_app_brand_popover(cx)),
+        popover_menu_overlay(
+            self.logo_menu_trigger_bounds,
+            trigger_anchor,
+            self.render_app_brand_popover(cx),
         )
-        .with_priority(1)
     }
 
     fn render_app_brand_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let is_dark = theme.is_dark();
+        let palette = logo_menu_palette(&theme, self.settings.active_preset());
         let LogoMenuPalette {
-            fill,
-            hover,
-            border,
-            separator,
-        } = logo_menu_palette(&theme, self.settings.active_preset());
+            hover, separator, ..
+        } = palette;
         let muted = theme.muted_foreground;
         let foreground = theme.foreground;
         let update_accent: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x1d4ed8 }).into();
         let update_busy = self.update_busy;
-        v_flex()
-            .id("app-brand-popover")
-            .w(px(236.))
-            .p(px(6.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(border)
-            .bg(fill)
-            .shadow(vec![
-                BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, if is_dark { 0.70 } else { 0.16 }),
-                    offset: point(px(0.), px(12.)),
-                    blur_radius: px(32.),
-                    spread_radius: px(-8.),
-                },
-                BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, if is_dark { 0.40 } else { 0.06 }),
-                    offset: point(px(0.), px(2.)),
-                    blur_radius: px(6.),
-                    spread_radius: px(0.),
-                },
-            ])
-            .occlude()
+        popover_menu_panel("app-brand-popover", px(236.), palette, is_dark)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.logo_menu_open = false;
                 cx.notify();

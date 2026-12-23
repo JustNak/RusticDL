@@ -40,6 +40,10 @@ fn sidebar() -> String {
     production(include_str!("sidebar.rs"))
 }
 
+fn popover_menu() -> String {
+    production(include_str!("popover_menu.rs"))
+}
+
 fn app_mod() -> String {
     production(include_str!("mod.rs"))
 }
@@ -48,7 +52,7 @@ fn crlf(src: &str) -> String {
     lf(src).replace('\n', "\r\n")
 }
 
-fn assert_popover_geometry(sidebar: &str) {
+fn assert_popover_geometry(sidebar: &str, helpers: &str) {
     let popover_fn = popover(sidebar);
     assert!(
         popover_fn.contains("logo_menu_palette(&theme, self.settings.active_preset())"),
@@ -58,39 +62,49 @@ fn assert_popover_geometry(sidebar: &str) {
         !popover_fn.contains("let hover = theme.accent"),
         "src/app/sidebar.rs popover must not use theme.accent as hover (invisible on Default Dark)"
     );
-    let popover = between(sidebar, ".id(\"app-brand-popover\")", ".occlude()");
     assert!(
-        popover.contains(".w(px(236.))"),
-        "src/app/sidebar.rs #app-brand-popover must be 236px wide"
+        popover_fn.contains("popover_menu_panel(")
+            && popover_fn.contains("\"app-brand-popover\"")
+            && popover_fn.contains("px(236.)"),
+        "src/app/sidebar.rs #app-brand-popover must use shared popover_menu_panel at 236px"
+    );
+    let panel = between(
+        helpers,
+        "pub(crate) fn popover_menu_panel(",
+        "pub(crate) fn popover_menu_overlay(",
     );
     assert!(
-        popover.contains(".p(px(6.))"),
-        "src/app/sidebar.rs #app-brand-popover must pad 6px"
+        panel.contains(".w(width)"),
+        "src/app/popover_menu.rs panel must set width"
     );
     assert!(
-        popover.contains(".rounded(px(10.))"),
-        "src/app/sidebar.rs #app-brand-popover must use 10px radius"
+        panel.contains(".p(px(6.))"),
+        "src/app/popover_menu.rs panel must pad 6px"
+    );
+    assert!(
+        panel.contains(".rounded(px(10.))"),
+        "src/app/popover_menu.rs panel must use 10px radius"
     );
     let row = between(
-        sidebar,
+        helpers,
         "fn logo_menu_row(",
-        "pub(crate) struct LogoMenuPalette",
+        "pub(crate) fn popover_menu_panel(",
     );
     assert!(
         row.contains(".h(px(32.))"),
-        "src/app/sidebar.rs logo menu rows must be 32px tall"
+        "src/app/popover_menu.rs logo menu rows must be 32px tall"
     );
     assert!(
         row.contains(".px(px(10.))"),
-        "src/app/sidebar.rs logo menu rows must pad 10px horizontally"
+        "src/app/popover_menu.rs logo menu rows must pad 10px horizontally"
     );
     assert!(
         row.contains(".rounded(px(6.))"),
-        "src/app/sidebar.rs logo menu rows must use 6px radius"
+        "src/app/popover_menu.rs logo menu rows must use 6px radius"
     );
     assert!(
         row.contains(".size(px(16.))"),
-        "src/app/sidebar.rs logo menu icons must be size(px(16.))"
+        "src/app/popover_menu.rs logo menu icons must be size(px(16.))"
     );
 }
 
@@ -124,7 +138,7 @@ fn assert_update_row_gated_and_opens_about(sidebar: &str) {
     );
 }
 
-fn assert_settings_about_exit_actions(sidebar: &str) {
+fn assert_settings_about_exit_actions(sidebar: &str, helpers: &str) {
     let menu = popover(sidebar);
     let settings = between(&menu, "\"brand-menu-settings\"", "\"brand-menu-about\"");
     assert!(
@@ -148,17 +162,17 @@ fn assert_settings_about_exit_actions(sidebar: &str) {
         "src/app/sidebar.rs render_app_brand_popover must not contain APP_VERSION"
     );
     let row = between(
-        sidebar,
+        helpers,
         "fn logo_menu_row(",
-        "pub(crate) struct LogoMenuPalette",
+        "pub(crate) fn popover_menu_panel(",
     );
     assert!(
         !row.contains("hint:"),
-        "src/app/sidebar.rs logo_menu_row must not take a hint parameter"
+        "src/app/popover_menu.rs logo_menu_row must not take a hint parameter"
     );
     assert!(
         !row.contains(".when_some(hint"),
-        "src/app/sidebar.rs logo_menu_row must not render a right-side hint"
+        "src/app/popover_menu.rs logo_menu_row must not render a right-side hint"
     );
     let about = between(&menu, "\"brand-menu-about\"", "\"brand-menu-exit\"");
     assert!(
@@ -231,7 +245,7 @@ fn assert_escape_closes_logo_menu_before_settings_or_selection(app_mod: &str) {
     );
 }
 
-fn assert_no_stock_popup_menu(sidebar: &str) {
+fn assert_no_stock_popup_menu(sidebar: &str, helpers: &str) {
     assert!(
         !sidebar.contains("PopupMenuItem"),
         "src/app/sidebar.rs must not use PopupMenuItem after the custom logo menu"
@@ -241,18 +255,22 @@ fn assert_no_stock_popup_menu(sidebar: &str) {
         "src/app/sidebar.rs must not use dropdown_menu_with_anchor on the logo menu"
     );
     assert!(
-        sidebar.contains("deferred("),
-        "src/app/sidebar.rs logo menu must render through deferred("
+        sidebar.contains("popover_menu_overlay("),
+        "src/app/sidebar.rs logo menu must render through popover_menu_overlay("
     );
     assert!(
-        sidebar.contains("anchored()"),
-        "src/app/sidebar.rs logo menu must render through anchored()"
+        helpers.contains("deferred("),
+        "src/app/popover_menu.rs overlay must render through deferred("
+    );
+    assert!(
+        helpers.contains("anchored()"),
+        "src/app/popover_menu.rs overlay must render through anchored()"
     );
 }
 
 #[test]
 fn popover_geometry_is_236_by_10_radius_with_6px_pad_and_32px_rows() {
-    assert_popover_geometry(&sidebar());
+    assert_popover_geometry(&sidebar(), &popover_menu());
 }
 
 #[test]
@@ -262,7 +280,7 @@ fn update_available_row_is_gated_and_opens_settings_about() {
 
 #[test]
 fn settings_about_and_exit_call_the_right_entry_points() {
-    assert_settings_about_exit_actions(&sidebar());
+    assert_settings_about_exit_actions(&sidebar(), &popover_menu());
 }
 
 #[test]
@@ -277,7 +295,7 @@ fn escape_closes_logo_menu_before_leaving_settings_or_clearing_selection() {
 
 #[test]
 fn stock_popup_menu_is_gone() {
-    assert_no_stock_popup_menu(&sidebar());
+    assert_no_stock_popup_menu(&sidebar(), &popover_menu());
 }
 
 #[test]
@@ -314,15 +332,16 @@ fn default_dark_and_light_row_hover_differs_from_fill() {
 #[test]
 fn logo_menu_pins_pass_on_crlf_sources() {
     let sidebar = production(&crlf(include_str!("sidebar.rs")));
+    let helpers = production(&crlf(include_str!("popover_menu.rs")));
     let app_mod = production(&crlf(include_str!("mod.rs")));
     assert!(
-        !sidebar.contains('\r') && !app_mod.contains('\r'),
+        !sidebar.contains('\r') && !helpers.contains('\r') && !app_mod.contains('\r'),
         "production() must normalize CRLF sources to LF"
     );
-    assert_popover_geometry(&sidebar);
+    assert_popover_geometry(&sidebar, &helpers);
     assert_update_row_gated_and_opens_about(&sidebar);
-    assert_settings_about_exit_actions(&sidebar);
+    assert_settings_about_exit_actions(&sidebar, &helpers);
     assert_app_menu_tooltip_suppressed_when_open(&sidebar);
     assert_escape_closes_logo_menu_before_settings_or_selection(&app_mod);
-    assert_no_stock_popup_menu(&sidebar);
+    assert_no_stock_popup_menu(&sidebar, &helpers);
 }
