@@ -220,14 +220,8 @@ impl DownloadApp {
                 .items_center()
                 .pl(px(TITLE_BAR_LEFT_PAD))
                 .when(chrome_on_left, |el| el.pr(px(TITLE_BAR_LEFT_PAD)))
-                .when(!show_queue_chrome, |el| {
-                    el.border_b_1().border_color(theme.title_bar_border)
-                })
-                .bg(if show_queue_chrome {
-                    chrome.shell
-                } else {
-                    theme.title_bar
-                })
+                .border_b_0()
+                .bg(chrome.shell)
                 .child(content)
                 .into_any_element();
         }
@@ -241,14 +235,8 @@ impl DownloadApp {
                 .flex_shrink_0()
                 .items_center()
                 .pr(px(TITLE_BAR_LEFT_PAD))
-                .when(!show_queue_chrome, |el| {
-                    el.border_b_1().border_color(theme.title_bar_border)
-                })
-                .bg(if show_queue_chrome {
-                    chrome.shell
-                } else {
-                    theme.title_bar
-                })
+                .border_b_0()
+                .bg(chrome.shell)
                 .on_double_click(|_, window, _| window.zoom_window())
                 .child(linux_left_window_controls(window, cx))
                 .child(content)
@@ -262,11 +250,7 @@ impl DownloadApp {
         let bar = bar
             .pr(px(TITLE_BAR_LEFT_PAD))
             .when(window.is_fullscreen(), |el| el.pl(px(TITLE_BAR_LEFT_PAD)));
-        let bar = if show_queue_chrome {
-            bar.border_b_0().bg(chrome.shell)
-        } else {
-            bar
-        };
+        let bar = bar.border_b_0().bg(chrome.shell);
         bar.child(content).into_any_element()
     }
 

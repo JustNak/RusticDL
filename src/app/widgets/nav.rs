@@ -10,8 +10,8 @@ use super::super::DownloadApp;
 use crate::appearance::{connected_chrome, preset_chrome};
 use crate::download::FileTypeKind;
 
-/// Nav item fills. A preset (not Default or Customize) paints the active item
-/// with its `navsel` token and an accent marker; otherwise today's fills.
+/// Connected-chrome nav pills (queue and Settings). Named presets add an
+/// accent marker; Default / Customize use `nav_active` / `nav_hover` only.
 struct NavFill {
     bg: Hsla,
     hover: Hsla,
@@ -19,53 +19,20 @@ struct NavFill {
 }
 
 impl NavFill {
-    fn new(active: bool, cx: &App) -> Self {
-        Self::build(active, false, cx)
-    }
-
     fn queue(active: bool, cx: &App) -> Self {
-        Self::build(active, true, cx)
-    }
-
-    fn build(active: bool, connected: bool, cx: &App) -> Self {
         let theme = cx.theme();
-        if connected {
-            let chrome = connected_chrome(cx);
-            if !active {
-                return Self {
-                    bg: theme.transparent,
-                    hover: chrome.nav_hover,
-                    marker: None,
-                };
-            }
-            return Self {
-                bg: chrome.nav_active,
-                hover: chrome.nav_active,
-                marker: preset_chrome(cx).map(|c| c.accent),
-            };
-        }
-        let idle_hover = theme.secondary.opacity(0.45);
+        let chrome = connected_chrome(cx);
         if !active {
             return Self {
                 bg: theme.transparent,
-                hover: idle_hover,
+                hover: chrome.nav_hover,
                 marker: None,
             };
         }
-        match preset_chrome(cx) {
-            Some(chrome) => Self {
-                bg: chrome.nav_active,
-                hover: chrome.nav_active,
-                marker: Some(chrome.accent),
-            },
-            None => {
-                let dark = theme.is_dark();
-                Self {
-                    bg: theme.secondary.opacity(if dark { 0.55 } else { 0.85 }),
-                    hover: theme.secondary.opacity(if dark { 0.65 } else { 0.95 }),
-                    marker: None,
-                }
-            }
+        Self {
+            bg: chrome.nav_active,
+            hover: chrome.nav_active,
+            marker: preset_chrome(cx).map(|c| c.accent),
         }
     }
 }
@@ -330,7 +297,7 @@ pub(crate) fn settings_nav_item(
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
     let label = category.label();
-    let fill = NavFill::new(active, cx);
+    let fill = NavFill::queue(active, cx);
     let fg = if active {
         theme.sidebar_accent_foreground
     } else {

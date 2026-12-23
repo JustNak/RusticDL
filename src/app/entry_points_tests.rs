@@ -156,8 +156,8 @@ fn assert_settings_panel_renders_the_about_category(panel: &str) {
         "src/app/settings_panel/mod.rs is missing mod about;"
     );
     assert!(
-        panel.contains("SettingsCategory::About => {"),
-        "src/app/settings_panel/mod.rs is missing SettingsCategory::About => {{"
+        panel.contains("SettingsCategory::About =>"),
+        "src/app/settings_panel/mod.rs is missing SettingsCategory::About =>"
     );
     assert!(
         panel.contains("self.render_settings_about(cx)"),

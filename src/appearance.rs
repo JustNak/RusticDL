@@ -431,8 +431,8 @@ pub fn accent_text(theme: &Theme, chrome: Option<PresetChrome>) -> Hsla {
 /// the applied theme so window transparency still compensates it); Default
 /// and Customize keep the stock `secondary` wash.
 ///
-/// Queue view paints [`ConnectedChrome::shell`] instead; this helper remains
-/// for the preset-token tests that pin the pre-connected-chrome wash.
+/// Queue and Settings paint [`ConnectedChrome::shell`] instead; this helper
+/// remains for the preset-token tests that pin the pre-connected-chrome wash.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn status_bar_bg(theme: &Theme, chrome: Option<PresetChrome>) -> Hsla {
     match chrome {
@@ -441,7 +441,7 @@ pub fn status_bar_bg(theme: &Theme, chrome: Option<PresetChrome>) -> Hsla {
     }
 }
 
-/// Queue-view connected chrome: L-shaped shell, floating downloads card, nav
+/// Connected chrome: L-shaped shell, floating downloads/settings cards, nav
 /// pills and search field. Mix amounts reproduce the approved Default Dark /
 /// Default Light mockup when applied to Default's `bg`/`text` (dark: mix toward
 /// foreground; light: slightly darker than `bg`).
@@ -455,6 +455,9 @@ pub struct ConnectedChrome {
     pub nav_hover: Hsla,
     pub search_fill: Hsla,
     pub search_border: Hsla,
+    /// Inner Settings section cards (Downloads, Type folders, About, …).
+    pub section_fill: Hsla,
+    pub section_border: Hsla,
 }
 
 /// Dark: `bg` mixed toward `text`. Light: `bg` mixed toward black.
@@ -472,6 +475,9 @@ const NAV_HOVER_LIGHT_T: f32 = 0.078;
 const NAV_ACTIVE_LIGHT_T: f32 = 0.086;
 const CARD_BORDER_LIGHT_T: f32 = 0.114;
 const SEARCH_BORDER_LIGHT_T: f32 = 0.137;
+/// Default Light inner section cards: `#F7F7F7` fill / `#E6E6E6` border.
+const SECTION_FILL_LIGHT_T: f32 = 0.031;
+const SECTION_BORDER_LIGHT_T: f32 = 0.098;
 
 impl ConnectedChrome {
     /// Derive connected-chrome tokens from a background/foreground pair.
@@ -486,6 +492,9 @@ impl ConnectedChrome {
                 nav_hover: token(mix_hex(bg, fg, NAV_HOVER_DARK_T)),
                 search_fill: token(bg),
                 search_border: token(mix_hex(bg, fg, SEARCH_BORDER_DARK_T)),
+                // Default Dark: `#1C1C1C` / `#2A2A2A` (nav pill + card border).
+                section_fill: token(mix_hex(bg, fg, NAV_ACTIVE_DARK_T)),
+                section_border: token(mix_hex(bg, fg, CARD_BORDER_DARK_T)),
             }
         } else {
             let black = 0x000000;
@@ -498,6 +507,8 @@ impl ConnectedChrome {
                 nav_hover: token(mix_hex(bg, black, NAV_HOVER_LIGHT_T)),
                 search_fill: token(bg),
                 search_border: token(mix_hex(bg, black, SEARCH_BORDER_LIGHT_T)),
+                section_fill: token(mix_hex(bg, black, SECTION_FILL_LIGHT_T)),
+                section_border: token(mix_hex(bg, black, SECTION_BORDER_LIGHT_T)),
             }
         }
     }
@@ -541,6 +552,8 @@ impl ConnectedChrome {
             nav_hover: self.nav_hover.divide(elevated),
             search_fill: self.search_fill.divide(elevated),
             search_border: self.search_border,
+            section_fill: self.section_fill.divide(elevated),
+            section_border: self.section_border,
         }
     }
 }
@@ -559,7 +572,7 @@ struct ActiveConnectedChrome(ConnectedChrome);
 
 impl Global for ActiveConnectedChrome {}
 
-/// Connected-chrome tokens for the active theme (queue view).
+/// Connected-chrome tokens for the active theme (queue and Settings).
 pub fn connected_chrome(cx: &App) -> ConnectedChrome {
     cx.try_global::<ActiveConnectedChrome>().map_or_else(
         || ConnectedChrome::from_bg_fg(0x0A0A0A, 0xF5F5F5, true),
@@ -1206,10 +1219,17 @@ mod tests {
         assert_eq!(connected_hex(dark.nav_hover), "#1A1A1A");
         assert_eq!(connected_hex(dark.search_fill), "#0A0A0A");
         assert_eq!(connected_hex(dark.search_border), "#303030");
+        assert_eq!(connected_hex(dark.section_fill), "#1C1C1C");
+        assert_eq!(connected_hex(dark.section_border), "#2A2A2A");
         assert_ne!(
             connected_hex(dark.shell),
             connected_hex(dark.card_fill),
             "Default Dark shell vs card"
+        );
+        assert_ne!(
+            connected_hex(dark.section_fill),
+            connected_hex(dark.card_fill),
+            "Default Dark section vs card"
         );
         assert!(contrast_ratio(0xF5F5F5, 0x0F0F0F) >= 4.5);
         assert!(contrast_ratio(0xF5F5F5, 0x161616) >= 4.5);
@@ -1223,10 +1243,17 @@ mod tests {
         assert_eq!(connected_hex(light.nav_hover), "#EBEBEB");
         assert_eq!(connected_hex(light.search_fill), "#FFFFFF");
         assert_eq!(connected_hex(light.search_border), "#DCDCDC");
+        assert_eq!(connected_hex(light.section_fill), "#F7F7F7");
+        assert_eq!(connected_hex(light.section_border), "#E6E6E6");
         assert_ne!(
             connected_hex(light.shell),
             connected_hex(light.card_fill),
             "Default Light shell vs card"
+        );
+        assert_ne!(
+            connected_hex(light.section_fill),
+            connected_hex(light.card_fill),
+            "Default Light section vs card"
         );
         assert!(contrast_ratio(0x171717, 0xF4F4F4) >= 4.5);
         assert!(contrast_ratio(0x171717, 0xFFFFFF) >= 4.5);
@@ -1256,6 +1283,11 @@ mod tests {
                 hex_u32(chrome.nav_active),
                 shell,
                 "nav pill must contrast the shell, dark={dark}"
+            );
+            assert_ne!(
+                hex_u32(chrome.section_fill),
+                card,
+                "section card must contrast the floating card, dark={dark}"
             );
             assert_ne!(
                 hex_u32(chrome.search_border),
@@ -1323,7 +1355,9 @@ mod tests {
         let faded = opaque.apply_surface_opacity(0.8);
         assert_ne!(faded.shell, opaque.shell);
         assert_ne!(faded.card_fill, opaque.card_fill);
+        assert_ne!(faded.section_fill, opaque.section_fill);
         assert_eq!(faded.card_border, opaque.card_border);
+        assert_eq!(faded.section_border, opaque.section_border);
         assert_eq!(faded.search_border, opaque.search_border);
         let still = opaque.apply_surface_opacity(1.0);
         assert_eq!(still, opaque);

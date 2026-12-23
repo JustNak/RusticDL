@@ -114,22 +114,12 @@ pub(crate) fn logo_menu_palette(theme: &Theme, preset: ThemePreset) -> LogoMenuP
 
 impl DownloadApp {
     fn sidebar_frame(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        let theme = cx.theme().clone();
         let sidebar_w = self.settings.ui_density.sidebar_w();
-        let on_right = sidebar_on_right();
-        let connected = self.filter != FilterKind::Settings;
         v_flex()
             .w(px(sidebar_w))
             .flex_shrink_0()
             .h_full()
-            .bg(if connected {
-                connected_chrome(cx).shell
-            } else {
-                theme.sidebar
-            })
-            .when(!connected && on_right, |el| el.border_l_1())
-            .when(!connected && !on_right, |el| el.border_r_1())
-            .when(!connected, |el| el.border_color(theme.sidebar_border))
+            .bg(connected_chrome(cx).shell)
             .child(self.render_sidebar_brand(window, cx))
     }
 

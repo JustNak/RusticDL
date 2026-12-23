@@ -16,8 +16,10 @@ use gpui_component::{
     h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt,
 };
 
+use super::queue_view::QUEUE_CARD_MARGIN_X;
 use super::settings_category::SettingsCategory;
 use super::DownloadApp;
+use crate::appearance::connected_chrome;
 
 impl DownloadApp {
     pub(super) fn render_settings(
@@ -27,67 +29,80 @@ impl DownloadApp {
     ) -> impl IntoElement {
         self.ensure_settings_form(window, cx);
         let theme = cx.theme().clone();
+        let chrome = connected_chrome(cx);
         let settings_pad = self.settings.ui_density.settings_pad();
         let category = self.settings_category;
+        let panel_body = match category {
+            SettingsCategory::General => self.render_settings_general(cx).into_any_element(),
+            SettingsCategory::DownloadEngine => self.render_settings_engine(cx).into_any_element(),
+            SettingsCategory::System => self.render_settings_system(cx).into_any_element(),
+            SettingsCategory::Browser => self.render_settings_browser(cx).into_any_element(),
+            SettingsCategory::Appearance => self.render_settings_appearance(cx).into_any_element(),
+            SettingsCategory::About => self.render_settings_about(cx).into_any_element(),
+        };
 
         v_flex()
             .id("settings-view")
             .size_full()
-            .bg(theme.background)
+            .bg(chrome.shell)
             .child(
-                div()
-                    // Key id by category so GPUI does not reuse scroll offset
-                    .id(SharedString::from(format!(
-                        "settings-content-scroll-{}",
-                        category.label()
-                    )))
+                v_flex()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .p(px(settings_pad))
+                    .pt(px(8.))
+                    .px(px(QUEUE_CARD_MARGIN_X))
+                    .pb(px(4.))
                     .child(
                         v_flex()
-                            .gap_5()
-                            .max_w(px(880.))
+                            .id("settings-floating-card")
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .w_full()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(chrome.card_border)
+                            .bg(chrome.card_fill)
+                            .overflow_hidden()
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
+                                div()
+                                    // Key id by category so GPUI does not reuse scroll offset
+                                    .id(SharedString::from(format!(
+                                        "settings-content-scroll-{}",
+                                        category.label()
+                                    )))
+                                    .flex_1()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .w_full()
+                                    .overflow_y_scroll()
+                                    .p(px(settings_pad))
                                     .child(
-                                        Icon::new(category.icon())
-                                            .with_size(px(16.))
-                                            .text_color(theme.muted_foreground),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_lg()
-                                            .font_bold()
-                                            .text_color(theme.foreground)
-                                            .child(category.panel_title()),
+                                        v_flex()
+                                            .gap_5()
+                                            .max_w(px(880.))
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        Icon::new(category.icon())
+                                                            .with_size(px(16.))
+                                                            .text_color(theme.muted_foreground),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_lg()
+                                                            .font_bold()
+                                                            .text_color(theme.foreground)
+                                                            .child(category.panel_title()),
+                                                    ),
+                                            )
+                                            .child(panel_body),
                                     ),
-                            )
-                            .child(match category {
-                                SettingsCategory::General => {
-                                    self.render_settings_general(cx).into_any_element()
-                                }
-                                SettingsCategory::DownloadEngine => {
-                                    self.render_settings_engine(cx).into_any_element()
-                                }
-                                SettingsCategory::System => {
-                                    self.render_settings_system(cx).into_any_element()
-                                }
-                                SettingsCategory::Browser => {
-                                    self.render_settings_browser(cx).into_any_element()
-                                }
-                                SettingsCategory::Appearance => {
-                                    self.render_settings_appearance(cx).into_any_element()
-                                }
-                                SettingsCategory::About => {
-                                    self.render_settings_about(cx).into_any_element()
-                                }
-                            }),
+                            ),
                     ),
             )
             .child(
@@ -95,14 +110,12 @@ impl DownloadApp {
                     .id("settings-footer")
                     .flex_shrink_0()
                     .w_full()
-                    .px(px(settings_pad))
-                    .py_3()
-                    .gap_3()
+                    .h(px(40.))
+                    .px(px(QUEUE_CARD_MARGIN_X))
+                    .gap_2()
                     .items_center()
-                    .justify_between()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
+                    .justify_end()
+                    .bg(chrome.shell)
                     .child(
                         Button::new("reset-settings-defaults")
                             .outline()
