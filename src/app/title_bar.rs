@@ -2,15 +2,19 @@ use gpui::{
     canvas, div, prelude::FluentBuilder, px, Context, Corner, InteractiveElement, IntoElement,
     MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window,
 };
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 use gpui::{App, WindowControlArea};
+#[cfg(not(target_os = "macos"))]
+use gpui_component::tooltip::Tooltip;
 #[cfg(target_os = "linux")]
 use gpui_component::InteractiveElementExt;
+#[cfg(target_os = "macos")]
+use gpui_component::TitleBar;
 use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
-    ActiveTheme, Icon, IconName, Sizable, TitleBar,
+    ActiveTheme, Icon, IconName, Sizable,
 };
 
 use super::filter::FilterKind;
@@ -29,6 +33,13 @@ use crate::hyprland;
 /// Height of the main window title bar on every platform.
 pub(crate) const MAIN_TITLE_BAR_H: f32 = 48.0;
 
+/// Height of `gpui-component` 0.5.1 `Button` at default `Size::Medium`.
+///
+/// Icon-only Medium buttons use `size_8()`; labeled Medium buttons use `h_8()`.
+/// Both are 32px (`rems(2.0)` in gpui 0.2.2 style helpers). Window controls
+/// match that height instead of stretching to [`MAIN_TITLE_BAR_H`].
+pub(crate) const WINDOW_CONTROL_BTN_H: f32 = 32.0;
+
 /// Max width of the queue search field. Caps growth on wide/fullscreen windows
 /// so the field stays compact instead of stretching thin across the title bar.
 pub(crate) const TITLE_BAR_SEARCH_MAX_W: f32 = 440.0;
@@ -44,10 +55,29 @@ fn hyprland_title_bar_drag_region() -> gpui::Stateful<gpui::Div> {
         })
 }
 
-#[cfg(target_os = "linux")]
-fn linux_caption_btn(
+#[cfg(target_os = "windows")]
+fn title_bar_drag_region() -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("title-bar-drag")
+        .h_full()
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.start_window_move();
+        })
+}
+
+/// Caption button sized to `Button` `Size::Medium` (32px), not the 48px title bar.
+///
+/// Click wiring matches `gpui-component` 0.5.1 `TitleBar` `ControlIcon`:
+/// `WindowControlArea` is always set so Windows native hit-testing (Snap Layouts
+/// on Maximize) keeps working; Linux also gets `prevent_default` + `on_click`
+/// because Wayland/X11 do not dispatch those hit-test areas.
+#[cfg(not(target_os = "macos"))]
+fn window_control_btn(
     id: &'static str,
     icon: IconName,
+    area: WindowControlArea,
+    tooltip: &'static str,
     is_close: bool,
     cx: &App,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
@@ -71,17 +101,22 @@ fn linux_caption_btn(
     div()
         .id(id)
         .flex()
-        .w(px(46.))
-        .h_full()
+        .w(px(WINDOW_CONTROL_BTN_H))
+        .h(px(WINDOW_CONTROL_BTN_H))
         .flex_shrink_0()
         .justify_center()
         .items_center()
+        .rounded(theme.radius)
         .text_color(theme.foreground)
+        .window_control_area(area)
+        .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         .active(move |s| s.bg(active_bg).text_color(hover_fg))
-        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-            window.prevent_default();
-            cx.stop_propagation();
+        .when(cfg!(target_os = "linux"), |el| {
+            el.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
         })
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
@@ -90,53 +125,73 @@ fn linux_caption_btn(
         .child(Icon::new(icon).small())
 }
 
-#[cfg(target_os = "linux")]
-fn linux_left_window_controls(window: &Window, cx: &App) -> impl IntoElement {
+#[cfg(not(target_os = "macos"))]
+fn window_controls(window: &Window, cx: &App, close_first: bool) -> impl IntoElement {
     let is_max = window.is_maximized();
-    h_flex()
+    let minimize = window_control_btn(
+        "minimize",
+        IconName::WindowMinimize,
+        WindowControlArea::Min,
+        "Minimize",
+        false,
+        cx,
+        |window, _| {
+            crate::resume_window::note_user_title_bar_command();
+            window.minimize_window();
+        },
+    );
+    let maximize = window_control_btn(
+        if is_max { "restore" } else { "maximize" },
+        if is_max {
+            IconName::WindowRestore
+        } else {
+            IconName::WindowMaximize
+        },
+        WindowControlArea::Max,
+        if is_max { "Restore" } else { "Maximize" },
+        false,
+        cx,
+        |window, _| {
+            crate::resume_window::note_user_title_bar_command();
+            window.zoom_window();
+        },
+    );
+    let close = window_control_btn(
+        "close",
+        IconName::WindowClose,
+        WindowControlArea::Close,
+        "Close",
+        true,
+        cx,
+        |window, _| {
+            window.remove_window();
+        },
+    );
+    let cluster = h_flex()
         .id("window-controls")
         .flex_shrink_0()
-        .h_full()
         .items_center()
-        .child(linux_caption_btn(
-            "close",
-            IconName::WindowClose,
-            true,
-            cx,
-            |window, _| {
-                window.remove_window();
-            },
-        ))
-        .child(linux_caption_btn(
-            "minimize",
-            IconName::WindowMinimize,
-            false,
-            cx,
-            |window, _| {
-                crate::resume_window::note_user_title_bar_command();
-                window.minimize_window();
-            },
-        ))
-        .child(linux_caption_btn(
-            if is_max { "restore" } else { "maximize" },
-            if is_max {
-                IconName::WindowRestore
-            } else {
-                IconName::WindowMaximize
-            },
-            false,
-            cx,
-            |window, _| {
-                crate::resume_window::note_user_title_bar_command();
-                window.zoom_window();
-            },
-        ))
+        .gap_1();
+    if close_first {
+        cluster.child(close).child(minimize).child(maximize)
+    } else {
+        cluster.child(minimize).child(maximize).child(close)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_left_window_controls(window: &Window, cx: &App) -> impl IntoElement {
+    window_controls(window, cx, true)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn right_window_controls(window: &Window, cx: &App) -> impl IntoElement {
+    window_controls(window, cx, false)
 }
 
 impl DownloadApp {
     pub(crate) fn render_title_bar(
         &mut self,
-        #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused))]
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -194,13 +249,20 @@ impl DownloadApp {
             })
             .when(!on_hyprland && !chrome_on_left, |el| {
                 el.child(if show_queue_chrome {
-                    div().flex_1().min_w(px(12.))
+                    hyprland_title_bar_drag_region().flex_1().min_w(px(12.))
                 } else {
-                    div().flex_1()
+                    hyprland_title_bar_drag_region().flex_1()
                 })
             });
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        let content = content.child(if show_queue_chrome {
+            title_bar_drag_region().flex_1().min_w(px(12.))
+        } else {
+            title_bar_drag_region().flex_1()
+        });
+
+        #[cfg(target_os = "macos")]
         let content = content.child(if show_queue_chrome {
             div().flex_1().min_w(px(12.))
         } else {
@@ -281,6 +343,7 @@ impl DownloadApp {
                 .h(px(MAIN_TITLE_BAR_H))
                 .flex_shrink_0()
                 .items_center()
+                .pl(px(TITLE_BAR_LEFT_PAD))
                 .pr(px(TITLE_BAR_LEFT_PAD))
                 .border_b_0()
                 .bg(chrome.shell)
@@ -290,15 +353,34 @@ impl DownloadApp {
                 .into_any_element();
         }
 
-        let bar = TitleBar::new().h(px(MAIN_TITLE_BAR_H));
         #[cfg(not(target_os = "macos"))]
-        let bar = bar.pl(px(TITLE_BAR_LEFT_PAD));
+        {
+            let bar = h_flex()
+                .id("title-bar")
+                .w_full()
+                .h(px(MAIN_TITLE_BAR_H))
+                .flex_shrink_0()
+                .items_center()
+                .pl(px(TITLE_BAR_LEFT_PAD))
+                .pr(px(TITLE_BAR_LEFT_PAD))
+                .border_b_0()
+                .bg(chrome.shell);
+            #[cfg(target_os = "linux")]
+            let bar = bar.on_double_click(|_, window, _| window.zoom_window());
+            bar.child(content)
+                .child(right_window_controls(window, cx))
+                .into_any_element()
+        }
+
         #[cfg(target_os = "macos")]
-        let bar = bar
-            .pr(px(TITLE_BAR_LEFT_PAD))
-            .when(window.is_fullscreen(), |el| el.pl(px(TITLE_BAR_LEFT_PAD)));
-        let bar = bar.border_b_0().bg(chrome.shell);
-        bar.child(content).into_any_element()
+        {
+            let bar = TitleBar::new().h(px(MAIN_TITLE_BAR_H));
+            let bar = bar
+                .pr(px(TITLE_BAR_LEFT_PAD))
+                .when(window.is_fullscreen(), |el| el.pl(px(TITLE_BAR_LEFT_PAD)));
+            let bar = bar.border_b_0().bg(chrome.shell);
+            bar.child(content).into_any_element()
+        }
     }
 
     fn render_more_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -672,5 +754,132 @@ mod search_max_width_tests {
         assert!(!container.contains(".flex_1()"));
         assert!(source.contains(&linux_flex_drag_spacer()));
         assert!(source.contains("div().flex_1().min_w(px(12.))"));
+    }
+}
+
+#[cfg(test)]
+mod window_control_size_tests {
+    const SOURCE: &str = include_str!("title_bar.rs");
+
+    fn production_source(raw: &str) -> String {
+        raw.replace("\r\n", "\n")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("source before #[cfg(test)]")
+            .to_string()
+    }
+
+    fn window_control_btn_scope(source: &str) -> &str {
+        let start = source
+            .find("fn window_control_btn")
+            .expect("window_control_btn helper");
+        let scope = &source[start..];
+        let end = scope.find("\n}\n").expect("window_control_btn helper end");
+        &scope[..end]
+    }
+
+    #[test]
+    fn window_control_btn_h_matches_medium_toolbar_button_and_is_shorter_than_title_bar() {
+        assert_eq!(
+            super::WINDOW_CONTROL_BTN_H,
+            32.0,
+            "WINDOW_CONTROL_BTN_H must match gpui-component 0.5.1 Size::Medium (h_8/size_8 = 32px)"
+        );
+        assert_eq!(super::MAIN_TITLE_BAR_H, 48.0);
+        #[allow(clippy::assertions_on_constants)]
+        {
+            assert!(
+                super::WINDOW_CONTROL_BTN_H < super::MAIN_TITLE_BAR_H,
+                "window controls must not stretch to the full title-bar height"
+            );
+        }
+        let source = production_source(SOURCE);
+        assert!(
+            source.contains("pub(crate) const WINDOW_CONTROL_BTN_H: f32 = 32.0;"),
+            "WINDOW_CONTROL_BTN_H must be defined as 32.0"
+        );
+    }
+
+    #[test]
+    fn window_control_buttons_use_medium_height_radius_and_window_control_areas() {
+        let source = production_source(SOURCE);
+        let btn = window_control_btn_scope(&source);
+        assert!(
+            btn.contains(".h(px(WINDOW_CONTROL_BTN_H))"),
+            "window control buttons must use px(WINDOW_CONTROL_BTN_H)"
+        );
+        assert!(
+            btn.contains(".w(px(WINDOW_CONTROL_BTN_H))"),
+            "window control buttons must use a square Size::Medium hitbox"
+        );
+        assert!(
+            !btn.contains(".h_full()"),
+            "window control buttons must not stretch with h_full()"
+        );
+        assert!(
+            btn.contains(".rounded(theme.radius)"),
+            "window control hover must use theme.radius like toolbar buttons"
+        );
+        assert!(
+            btn.contains("theme.danger"),
+            "close hover must use theme.danger"
+        );
+        assert!(
+            source.contains("WindowControlArea::Min"),
+            "minimize must keep WindowControlArea::Min"
+        );
+        assert!(
+            source.contains("WindowControlArea::Max"),
+            "maximize/restore must keep WindowControlArea::Max"
+        );
+        assert!(
+            source.contains("WindowControlArea::Close"),
+            "close must keep WindowControlArea::Close"
+        );
+        assert!(
+            source.contains(r#""Minimize""#),
+            "minimize tooltip must be Minimize"
+        );
+        assert!(
+            source.contains(r#""Maximize""#),
+            "maximize tooltip must be Maximize"
+        );
+        assert!(
+            source.contains(r#""Restore""#),
+            "restore tooltip must be Restore"
+        );
+        assert!(source.contains(r#""Close""#), "close tooltip must be Close");
+        assert!(
+            source.contains("note_user_title_bar_command()"),
+            "caption clicks must keep note_user_title_bar_command()"
+        );
+        assert!(
+            source.contains(".gap_1()"),
+            "window control cluster must use gap_1"
+        );
+        assert!(
+            source.contains("TitleBar::new()"),
+            "macOS must keep TitleBar::new() for native traffic lights"
+        );
+    }
+
+    #[test]
+    fn window_control_size_pins_pass_on_crlf_source() {
+        let crlf = production_source(SOURCE).replace('\n', "\r\n");
+        let source = production_source(&crlf);
+        let btn = window_control_btn_scope(&source);
+        assert!(btn.contains(".h(px(WINDOW_CONTROL_BTN_H))"));
+        assert!(btn.contains(".w(px(WINDOW_CONTROL_BTN_H))"));
+        assert!(!btn.contains(".h_full()"));
+        assert!(btn.contains(".rounded(theme.radius)"));
+        assert!(btn.contains("theme.danger"));
+        assert!(source.contains("WindowControlArea::Min"));
+        assert!(source.contains("WindowControlArea::Max"));
+        assert!(source.contains("WindowControlArea::Close"));
+        assert!(source.contains("note_user_title_bar_command()"));
+        assert!(source.contains(r#""Minimize""#));
+        assert!(source.contains(r#""Maximize""#));
+        assert!(source.contains(r#""Restore""#));
+        assert!(source.contains(r#""Close""#));
     }
 }
