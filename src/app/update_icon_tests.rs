@@ -115,8 +115,16 @@ fn assert_icon_hidden_when_no_update(sidebar: &str) {
         "src/app/sidebar.rs badge hover must add 10 points of fill alpha"
     );
     assert!(
-        icon.contains(".opacity(update_icon_opacity)"),
-        "src/app/sidebar.rs pulse must apply to the whole badge"
+        icon.contains(".opacity(if update_busy {\n                                    0.55\n                                } else {\n                                    update_icon_opacity\n                                })"),
+        "src/app/sidebar.rs pulse opacity must yield to 0.55 while update_busy"
+    );
+    assert!(
+        icon.contains(".when(!update_busy, |el| {\n                                    el.hover(move |s| s.bg(update_icon_fill_hover))\n                                })"),
+        "src/app/sidebar.rs badge hover must be gated off while update_busy"
+    );
+    assert!(
+        !icon.contains(".justify_center()\n                                .hover(move |s| s.bg(update_icon_fill_hover))"),
+        "src/app/sidebar.rs badge hover must not stay unconditional"
     );
     assert!(
         brand.contains(".gap(px(4.))"),
@@ -126,21 +134,48 @@ fn assert_icon_hidden_when_no_update(sidebar: &str) {
         brand.contains("0x60a5fa") && brand.contains("0x1d4ed8"),
         "src/app/sidebar.rs update icon must use #60a5fa dark / #1d4ed8 light"
     );
-    assert!(
-        icon.contains("format!(\"Update available: v{}\", info.latest_version)"),
-        "src/app/sidebar.rs update icon tooltip must be Update available: v{{latest}}"
+    let badge = between(
+        &icon,
+        "Button::new(\"sidebar-update-available\")",
+        "id(\"sidebar-update-badge\")",
     );
     assert!(
-        icon.contains("this.open_settings_about(window, cx);"),
-        "src/app/sidebar.rs update icon click must call open_settings_about"
+        badge.contains("this.begin_apply_update(info, cx);"),
+        "src/app/sidebar.rs update icon click must call this.begin_apply_update(info, cx)"
+    );
+    let apply = badge
+        .find("this.begin_apply_update(info, cx);")
+        .expect("sidebar-update-available on_click lost begin_apply_update");
+    let error_gate = "if this.update_status.as_ref().is_some_and(|s| s.is_error()) {\n                                    this.open_settings_about(window, cx);\n                                }";
+    assert!(
+        badge.contains(error_gate),
+        "src/app/sidebar.rs must open About only inside the update_status is_error gate"
     );
     assert!(
-        !icon.contains("begin_apply_update"),
-        "src/app/sidebar.rs update icon click must not call begin_apply_update"
+        apply < badge.find(error_gate).unwrap(),
+        "src/app/sidebar.rs must apply first, then open About only if update_status is_error"
+    );
+    assert_eq!(
+        badge.matches("open_settings_about").count(),
+        1,
+        "src/app/sidebar.rs update icon must not open About unconditionally"
+    );
+    assert!(
+        badge.contains(".disabled(update_busy)"),
+        "src/app/sidebar.rs update icon must disable while an update is in progress"
+    );
+    assert!(
+        badge.contains("if this.update_busy {\n                                return;"),
+        "src/app/sidebar.rs update icon click must return while update_busy"
+    );
+    assert!(
+        badge.contains("\"Updating…\".to_string()")
+            && badge.contains("format!(\"Update to v{}\", info.latest_version)"),
+        "src/app/sidebar.rs update icon tooltip must match Settings > About"
     );
     assert!(
         !icon.contains("begin_update_check") && !icon.contains("begin_update_action"),
-        "src/app/sidebar.rs update icon click must not start an update check or apply"
+        "src/app/sidebar.rs update icon click must call begin_apply_update directly, not begin_update_check or begin_update_action"
     );
     assert!(
         icon.contains("cx.stop_propagation();"),
@@ -348,7 +383,7 @@ fn update_icon_is_hidden_when_no_update() {
 }
 
 #[test]
-fn icon_click_and_logo_menu_do_not_apply() {
+fn icon_click_applies_update_and_logo_menu_does_not() {
     let sidebar = sidebar();
     assert_icon_hidden_when_no_update(&sidebar);
     assert_logo_menu_does_not_apply(&sidebar);
