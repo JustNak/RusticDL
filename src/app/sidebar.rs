@@ -251,12 +251,15 @@ impl DownloadApp {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .on_click(cx.listener(|this, _, _window, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             if this.update_busy {
                                 return;
                             }
                             if let Some(info) = this.available_update.clone() {
                                 this.begin_apply_update(info, cx);
+                                if this.update_status.as_ref().is_some_and(|s| s.is_error()) {
+                                    this.open_settings_about(window, cx);
+                                }
                             }
                         }))
                         .child(
@@ -271,8 +274,14 @@ impl DownloadApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .hover(move |s| s.bg(update_icon_fill_hover))
-                                .opacity(update_icon_opacity)
+                                .when(!update_busy, |el| {
+                                    el.hover(move |s| s.bg(update_icon_fill_hover))
+                                })
+                                .opacity(if update_busy {
+                                    0.55
+                                } else {
+                                    update_icon_opacity
+                                })
                                 .child(
                                     Icon::empty()
                                         .path("icons/download.svg")

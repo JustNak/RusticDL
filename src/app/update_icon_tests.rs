@@ -115,8 +115,16 @@ fn assert_icon_hidden_when_no_update(sidebar: &str) {
         "src/app/sidebar.rs badge hover must add 10 points of fill alpha"
     );
     assert!(
-        icon.contains(".opacity(update_icon_opacity)"),
-        "src/app/sidebar.rs pulse must apply to the whole badge"
+        icon.contains(".opacity(if update_busy {\n                                    0.55\n                                } else {\n                                    update_icon_opacity\n                                })"),
+        "src/app/sidebar.rs pulse opacity must yield to 0.55 while update_busy"
+    );
+    assert!(
+        icon.contains(".when(!update_busy, |el| {\n                                    el.hover(move |s| s.bg(update_icon_fill_hover))\n                                })"),
+        "src/app/sidebar.rs badge hover must be gated off while update_busy"
+    );
+    assert!(
+        !icon.contains(".justify_center()\n                                .hover(move |s| s.bg(update_icon_fill_hover))"),
+        "src/app/sidebar.rs badge hover must not stay unconditional"
     );
     assert!(
         brand.contains(".gap(px(4.))"),
@@ -135,9 +143,23 @@ fn assert_icon_hidden_when_no_update(sidebar: &str) {
         badge.contains("this.begin_apply_update(info, cx);"),
         "src/app/sidebar.rs update icon click must call this.begin_apply_update(info, cx)"
     );
+    let apply = badge
+        .find("this.begin_apply_update(info, cx);")
+        .expect("sidebar-update-available on_click lost begin_apply_update");
+    let error_gate = badge
+        .find("this.update_status.as_ref().is_some_and(|s| s.is_error())")
+        .expect("sidebar-update-available must gate About on updater launch error");
+    let open_about = badge
+        .find("this.open_settings_about(window, cx);")
+        .expect("sidebar-update-available must open About only after a launch error");
     assert!(
-        !badge.contains("open_settings_about"),
-        "src/app/sidebar.rs update icon click must not call open_settings_about"
+        apply < error_gate && error_gate < open_about,
+        "src/app/sidebar.rs must apply first, then open About only if update_status is_error"
+    );
+    assert_eq!(
+        badge.matches("open_settings_about").count(),
+        1,
+        "src/app/sidebar.rs update icon must not open About unconditionally"
     );
     assert!(
         badge.contains(".disabled(update_busy)"),
