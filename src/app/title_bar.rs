@@ -68,10 +68,12 @@ fn title_bar_drag_region() -> gpui::Stateful<gpui::Div> {
 
 /// Caption button sized to `Button` `Size::Medium` (32px), not the 48px title bar.
 ///
-/// Click wiring matches `gpui-component` 0.5.1 `TitleBar` `ControlIcon`:
+/// Click wiring matches `gpui-component` 0.5.1 `TitleBar` `ControlIcon` exactly:
 /// `WindowControlArea` is always set so Windows native hit-testing (Snap Layouts
-/// on Maximize) keeps working; Linux also gets `prevent_default` + `on_click`
-/// because Wayland/X11 do not dispatch those hit-test areas.
+/// on Maximize, `HTCLOSE` → `WM_CLOSE`) keeps working. Linux-only
+/// `prevent_default` + `on_click` — Wayland/X11 do not dispatch those areas.
+/// Windows must not attach `.on_click` / `.on_mouse_down`: `stop_propagation`
+/// would swallow `HTMAXBUTTON` restore (`SW_NORMAL`) and `HTCLOSE` (close-to-tray).
 #[cfg(not(target_os = "macos"))]
 fn window_control_btn(
     id: &'static str,
@@ -80,7 +82,7 @@ fn window_control_btn(
     tooltip: &'static str,
     is_close: bool,
     cx: &App,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    #[cfg(target_os = "linux")] on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let theme = cx.theme();
     let hover_bg = if is_close {
@@ -98,7 +100,7 @@ fn window_control_btn(
     } else {
         theme.secondary_active
     };
-    div()
+    let el = div()
         .id(id)
         .flex()
         .w(px(WINDOW_CONTROL_BTN_H))
@@ -111,18 +113,18 @@ fn window_control_btn(
         .window_control_area(area)
         .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-        .active(move |s| s.bg(active_bg).text_color(hover_fg))
-        .when(cfg!(target_os = "linux"), |el| {
-            el.on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
+        .active(move |s| s.bg(active_bg).text_color(hover_fg));
+    #[cfg(target_os = "linux")]
+    let el = el
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
         })
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             on_click(window, cx);
-        })
-        .child(Icon::new(icon).small())
+        });
+    el.child(Icon::new(icon).small())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -135,6 +137,7 @@ fn window_controls(window: &Window, cx: &App, close_first: bool) -> impl IntoEle
         "Minimize",
         false,
         cx,
+        #[cfg(target_os = "linux")]
         |window, _| {
             crate::resume_window::note_user_title_bar_command();
             window.minimize_window();
@@ -151,6 +154,7 @@ fn window_controls(window: &Window, cx: &App, close_first: bool) -> impl IntoEle
         if is_max { "Restore" } else { "Maximize" },
         false,
         cx,
+        #[cfg(target_os = "linux")]
         |window, _| {
             crate::resume_window::note_user_title_bar_command();
             window.zoom_window();
@@ -163,6 +167,7 @@ fn window_controls(window: &Window, cx: &App, close_first: bool) -> impl IntoEle
         "Close",
         true,
         cx,
+        #[cfg(target_os = "linux")]
         |window, _| {
             window.remove_window();
         },
@@ -693,6 +698,22 @@ mod search_max_width_tests {
         )
     }
 
+    fn windows_queue_chrome_drag_spacer() -> &'static str {
+        concat!(
+            "#[cfg(target_os = \"windows\")]\n",
+            "        let content = content.child(if show_queue_chrome {\n",
+            "            title_bar_drag_region().flex_1().min_w(px(12.))"
+        )
+    }
+
+    fn macos_title_bar_spacer() -> &'static str {
+        concat!(
+            "#[cfg(target_os = \"macos\")]\n",
+            "        let content = content.child(if show_queue_chrome {\n",
+            "            div().flex_1().min_w(px(12.))"
+        )
+    }
+
     #[test]
     fn title_bar_search_max_w_is_in_comfortable_range() {
         assert!(
@@ -728,19 +749,30 @@ mod search_max_width_tests {
     fn title_bar_search_spacer_flexes_on_linux_and_non_linux() {
         let source = production_source(SOURCE);
         let linux_spacer = linux_flex_drag_spacer();
+        let windows_spacer = windows_queue_chrome_drag_spacer();
+        let macos_spacer = macos_title_bar_spacer();
         assert!(
             source.contains(&linux_spacer),
             "Linux Hyprland / chrome_on_left spacer after search must flex_1 so the gap is draggable"
         );
         assert!(
-            source.contains("div().flex_1().min_w(px(12.))"),
-            "non-Linux / default Linux TitleBar spacer after search must flex_1 so right controls stay right-aligned"
+            source.contains(windows_spacer),
+            "Windows title-bar spacer after search must be title_bar_drag_region().flex_1().min_w(px(12.))"
+        );
+        assert!(
+            source.contains(macos_spacer),
+            "macOS TitleBar spacer after search must be div().flex_1().min_w(px(12.))"
         );
         let linux_drag = source.find(&linux_spacer);
-        let titlebar_spacer = source.find("div().flex_1().min_w(px(12.))");
+        let windows_drag = source.find(windows_spacer);
+        let macos_titlebar = source.find(macos_spacer);
         assert!(
-            linux_drag.is_some() && titlebar_spacer.is_some() && linux_drag < titlebar_spacer,
-            "Linux drag-region flex_1 spacer must appear before the TitleBar flex_1 spacer"
+            linux_drag.is_some()
+                && windows_drag.is_some()
+                && macos_titlebar.is_some()
+                && linux_drag < windows_drag
+                && windows_drag < macos_titlebar,
+            "Linux drag spacer, then Windows drag spacer, then macOS TitleBar spacer"
         );
     }
 
@@ -753,7 +785,8 @@ mod search_max_width_tests {
         assert!(container.contains(".min_w_0()"));
         assert!(!container.contains(".flex_1()"));
         assert!(source.contains(&linux_flex_drag_spacer()));
-        assert!(source.contains("div().flex_1().min_w(px(12.))"));
+        assert!(source.contains(windows_queue_chrome_drag_spacer()));
+        assert!(source.contains(macos_title_bar_spacer()));
     }
 }
 
@@ -821,8 +854,38 @@ mod window_control_size_tests {
             "window control hover must use theme.radius like toolbar buttons"
         );
         assert!(
-            btn.contains("theme.danger"),
-            "close hover must use theme.danger"
+            btn.contains("if is_close {\n        theme.danger\n    }"),
+            "close hover must use exact theme.danger (not danger_foreground / danger_active)"
+        );
+        const LINUX_CLICK: &str = concat!(
+            "#[cfg(target_os = \"linux\")]\n",
+            "    let el = el\n",
+            "        .on_mouse_down(MouseButton::Left, |_, window, cx| {\n",
+            "            window.prevent_default();\n",
+            "            cx.stop_propagation();\n",
+            "        })\n",
+            "        .on_click(move |_, window, cx| {\n",
+            "            cx.stop_propagation();\n",
+            "            on_click(window, cx);\n",
+            "        });"
+        );
+        assert!(
+            btn.contains(LINUX_CLICK),
+            "window_control_btn must gate on_mouse_down and on_click behind #[cfg(target_os = \"linux\")] so Windows native WindowControlArea::Min/Max/Close is never shadowed by stop_propagation"
+        );
+        assert_eq!(
+            btn.matches(".on_click").count(),
+            1,
+            "window_control_btn must have exactly one .on_click, inside the linux cfg"
+        );
+        assert_eq!(
+            btn.matches(".on_mouse_down").count(),
+            1,
+            "window_control_btn must have exactly one .on_mouse_down, inside the linux cfg"
+        );
+        assert!(
+            !btn.contains("cfg!(target_os = \"linux\")"),
+            "window_control_btn must use #[cfg(target_os = \"linux\")] so Windows never compiles stop_propagation click handlers"
         );
         assert!(
             source.contains("WindowControlArea::Min"),
@@ -861,6 +924,12 @@ mod window_control_size_tests {
             source.contains("TitleBar::new()"),
             "macOS must keep TitleBar::new() for native traffic lights"
         );
+        assert!(
+            source.contains(
+                "#[cfg(target_os = \"linux\")]\n            let bar = bar.on_double_click(|_, window, _| window.zoom_window());"
+            ),
+            "title-bar double-click zoom must be linux-only; Windows WindowControlArea::Drag handles native HTCAPTION restore"
+        );
     }
 
     #[test]
@@ -872,7 +941,23 @@ mod window_control_size_tests {
         assert!(btn.contains(".w(px(WINDOW_CONTROL_BTN_H))"));
         assert!(!btn.contains(".h_full()"));
         assert!(btn.contains(".rounded(theme.radius)"));
-        assert!(btn.contains("theme.danger"));
+        assert!(btn.contains("if is_close {\n        theme.danger\n    }"));
+        const LINUX_CLICK: &str = concat!(
+            "#[cfg(target_os = \"linux\")]\n",
+            "    let el = el\n",
+            "        .on_mouse_down(MouseButton::Left, |_, window, cx| {\n",
+            "            window.prevent_default();\n",
+            "            cx.stop_propagation();\n",
+            "        })\n",
+            "        .on_click(move |_, window, cx| {\n",
+            "            cx.stop_propagation();\n",
+            "            on_click(window, cx);\n",
+            "        });"
+        );
+        assert!(btn.contains(LINUX_CLICK));
+        assert_eq!(btn.matches(".on_click").count(), 1);
+        assert_eq!(btn.matches(".on_mouse_down").count(), 1);
+        assert!(!btn.contains("cfg!(target_os = \"linux\")"));
         assert!(source.contains("WindowControlArea::Min"));
         assert!(source.contains("WindowControlArea::Max"));
         assert!(source.contains("WindowControlArea::Close"));
