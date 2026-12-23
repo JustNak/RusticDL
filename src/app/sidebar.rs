@@ -6,7 +6,7 @@ use gpui::{
 use gpui_component::{
     button::{Button, ButtonCustomVariant, ButtonVariants},
     divider::Divider,
-    h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt, Theme,
+    h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt, Theme,
 };
 
 use super::filter::FilterKind;
@@ -233,6 +233,7 @@ impl DownloadApp {
                     }),
             )
             .when_some(self.available_update.as_ref(), |el, info| {
+                let update_busy = self.update_busy;
                 el.child(
                     Button::new("sidebar-update-available")
                         .custom(ButtonCustomVariant::new(cx))
@@ -241,12 +242,22 @@ impl DownloadApp {
                         .h(px(24.))
                         .p_0()
                         .flex_shrink_0()
-                        .tooltip(format!("Update available: v{}", info.latest_version))
+                        .disabled(update_busy)
+                        .tooltip(if update_busy {
+                            "Updating…".to_string()
+                        } else {
+                            format!("Update to v{}", info.latest_version)
+                        })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_settings_about(window, cx);
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            if this.update_busy {
+                                return;
+                            }
+                            if let Some(info) = this.available_update.clone() {
+                                this.begin_apply_update(info, cx);
+                            }
                         }))
                         .child(
                             div()

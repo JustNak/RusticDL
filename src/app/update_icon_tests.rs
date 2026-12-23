@@ -126,17 +126,31 @@ fn assert_icon_hidden_when_no_update(sidebar: &str) {
         brand.contains("0x60a5fa") && brand.contains("0x1d4ed8"),
         "src/app/sidebar.rs update icon must use #60a5fa dark / #1d4ed8 light"
     );
-    assert!(
-        icon.contains("format!(\"Update available: v{}\", info.latest_version)"),
-        "src/app/sidebar.rs update icon tooltip must be Update available: v{{latest}}"
+    let badge = between(
+        &icon,
+        "Button::new(\"sidebar-update-available\")",
+        "id(\"sidebar-update-badge\")",
     );
     assert!(
-        icon.contains("this.open_settings_about(window, cx);"),
-        "src/app/sidebar.rs update icon click must call open_settings_about"
+        badge.contains("this.begin_apply_update(info, cx);"),
+        "src/app/sidebar.rs update icon click must call this.begin_apply_update(info, cx)"
     );
     assert!(
-        !icon.contains("begin_apply_update"),
-        "src/app/sidebar.rs update icon click must not call begin_apply_update"
+        !badge.contains("open_settings_about"),
+        "src/app/sidebar.rs update icon click must not call open_settings_about"
+    );
+    assert!(
+        badge.contains(".disabled(update_busy)"),
+        "src/app/sidebar.rs update icon must disable while an update is in progress"
+    );
+    assert!(
+        badge.contains("if this.update_busy {\n                                return;"),
+        "src/app/sidebar.rs update icon click must return while update_busy"
+    );
+    assert!(
+        badge.contains("\"Updating…\".to_string()")
+            && badge.contains("format!(\"Update to v{}\", info.latest_version)"),
+        "src/app/sidebar.rs update icon tooltip must match Settings > About"
     );
     assert!(
         !icon.contains("begin_update_check") && !icon.contains("begin_update_action"),
@@ -348,7 +362,7 @@ fn update_icon_is_hidden_when_no_update() {
 }
 
 #[test]
-fn icon_click_and_logo_menu_do_not_apply() {
+fn icon_click_applies_update_and_logo_menu_does_not() {
     let sidebar = sidebar();
     assert_icon_hidden_when_no_update(&sidebar);
     assert_logo_menu_does_not_apply(&sidebar);
