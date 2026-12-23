@@ -18,7 +18,7 @@ use super::widgets::{
     soft_tooltip, status_color, styled_progress,
 };
 use super::DownloadApp;
-use crate::appearance::{accent_fill, preset_chrome};
+use crate::appearance::{accent_fill, connected_chrome, preset_chrome};
 use crate::download::{open_path, reveal_in_folder, EngineCommand, Job, JobState};
 use crate::format::{format_date, format_eta, format_size, format_speed};
 use crate::settings::{ProgressStyle, UiDensity};
@@ -74,11 +74,12 @@ pub(crate) fn render_job_row(
     } else {
         theme.list
     };
-    let cutout_bg = composite_over(row_bg, theme.list);
+    let card_fill = connected_chrome(cx).card_fill;
+    let cutout_bg = composite_over(row_bg, card_fill);
     let hover_cutout_bg = if selected {
         None
     } else {
-        Some(composite_over(theme.list_hover, theme.list))
+        Some(composite_over(theme.list_hover, card_fill))
     };
 
     h_flex()

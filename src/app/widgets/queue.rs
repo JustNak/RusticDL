@@ -667,9 +667,12 @@ mod tests {
             "render_job_row must pass composited cutout and hover cutout: {call}"
         );
         assert!(
-            render.contains("composite_over(row_bg, theme.list)")
-                && render.contains("composite_over(theme.list_hover, theme.list)"),
-            "cutouts must composite translucent fills over theme.list"
+            render.contains("let card_fill = connected_chrome(cx).card_fill;")
+                && render.contains("composite_over(row_bg, card_fill)")
+                && render.contains("composite_over(theme.list_hover, card_fill)")
+                && !render.contains("composite_over(row_bg, theme.list)")
+                && !render.contains("composite_over(theme.list_hover, theme.list)"),
+            "cutouts must composite translucent fills over the queue card card_fill, not theme.list"
         );
     }
 
