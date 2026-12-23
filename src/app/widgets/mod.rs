@@ -14,8 +14,8 @@ pub(crate) use nav::{
 pub(crate) use path::{browse_directory, shorten_path_display};
 pub(crate) use progress::styled_progress;
 pub(crate) use queue::{
-    detail_name_char_budget, ellipsize_name, file_type_status_tile, metric_cell, name_char_budget,
-    sortable_header, status_chip, status_color,
+    composite_over, detail_name_char_budget, ellipsize_name, file_type_status_tile, metric_cell,
+    name_char_budget, sortable_header, status_chip, status_color,
 };
 pub(crate) use settings::{
     accent_hsl_slider_row, field_hint, field_label, preset_card, settings_bays,
