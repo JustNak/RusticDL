@@ -26,6 +26,10 @@ use crate::hyprland;
 /// Height of the main window title bar on every platform.
 pub(crate) const MAIN_TITLE_BAR_H: f32 = 48.0;
 
+/// Max width of the queue search field. Caps growth on wide/fullscreen windows
+/// so the field stays compact instead of stretching thin across the title bar.
+pub(crate) const TITLE_BAR_SEARCH_MAX_W: f32 = 440.0;
+
 #[cfg(target_os = "linux")]
 fn hyprland_title_bar_drag_region() -> gpui::Stateful<gpui::Div> {
     div()
@@ -154,17 +158,21 @@ impl DownloadApp {
             .pr_1()
             .when(show_queue_chrome, |el| {
                 el.child(
-                    div().flex_1().min_w(px(180.)).child(
-                        Input::new(&self.search_input)
-                            .w_full()
-                            .bg(chrome.search_fill)
-                            .border_color(chrome.search_border)
-                            .prefix(
-                                Icon::new(IconName::Search)
-                                    .with_size(px(14.))
-                                    .text_color(theme.muted_foreground),
-                            ),
-                    ),
+                    div()
+                        .w(px(TITLE_BAR_SEARCH_MAX_W))
+                        .max_w(px(TITLE_BAR_SEARCH_MAX_W))
+                        .min_w_0()
+                        .child(
+                            Input::new(&self.search_input)
+                                .w_full()
+                                .bg(chrome.search_fill)
+                                .border_color(chrome.search_border)
+                                .prefix(
+                                    Icon::new(IconName::Search)
+                                        .with_size(px(14.))
+                                        .text_color(theme.muted_foreground),
+                                ),
+                        ),
                 )
             });
 
@@ -175,18 +183,25 @@ impl DownloadApp {
         let content = content
             .when(on_hyprland || chrome_on_left, |el| {
                 el.child(if show_queue_chrome {
-                    hyprland_title_bar_drag_region().w(px(12.)).flex_shrink_0()
+                    hyprland_title_bar_drag_region().flex_1().min_w(px(12.))
                 } else {
                     hyprland_title_bar_drag_region().flex_1()
                 })
             })
-            .when(
-                !on_hyprland && !chrome_on_left && !show_queue_chrome,
-                |el| el.child(div().flex_1()),
-            );
+            .when(!on_hyprland && !chrome_on_left, |el| {
+                el.child(if show_queue_chrome {
+                    div().flex_1().min_w(px(12.))
+                } else {
+                    div().flex_1()
+                })
+            });
 
         #[cfg(not(target_os = "linux"))]
-        let content = content.when(!show_queue_chrome, |el| el.child(div().flex_1()));
+        let content = content.child(if show_queue_chrome {
+            div().flex_1().min_w(px(12.))
+        } else {
+            div().flex_1()
+        });
 
         let content = content.when(show_queue_chrome, |el| {
             el.child(
@@ -506,5 +521,102 @@ mod hyprland_title_bar_tests {
             source[maximize_at..zoom_call].contains("note_user_title_bar_command()"),
             "title-bar maximize does not mark user intent"
         );
+    }
+}
+
+#[cfg(test)]
+mod search_max_width_tests {
+    const SOURCE: &str = include_str!("title_bar.rs");
+
+    fn production_source(raw: &str) -> String {
+        raw.replace("\r\n", "\n")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("source before #[cfg(test)]")
+            .to_string()
+    }
+
+    fn search_container(source: &str) -> &str {
+        let start = source
+            .find("when(show_queue_chrome, |el| {")
+            .expect("queue-chrome search branch");
+        let region = &source[start..];
+        let input = region
+            .find("Input::new(&self.search_input)")
+            .expect("search Input in title bar");
+        &region[..input]
+    }
+
+    /// Built at runtime so this module never contains the exact helper-call
+    /// token (that would trip the linux-cfg gate scan in
+    /// `hyprland_title_bar_tests`).
+    fn linux_flex_drag_spacer() -> String {
+        format!(
+            "{}().flex_1().min_w(px(12.))",
+            "hyprland_title_bar_drag_region"
+        )
+    }
+
+    #[test]
+    fn title_bar_search_max_w_is_in_comfortable_range() {
+        assert!(
+            (420.0..=460.0).contains(&super::TITLE_BAR_SEARCH_MAX_W),
+            "TITLE_BAR_SEARCH_MAX_W must stay in 420.0..=460.0, got {}",
+            super::TITLE_BAR_SEARCH_MAX_W
+        );
+    }
+
+    #[test]
+    fn title_bar_search_container_caps_width_and_can_shrink() {
+        let source = production_source(SOURCE);
+        let container = search_container(&source);
+        assert!(
+            container.contains(".max_w(px(TITLE_BAR_SEARCH_MAX_W))"),
+            "search container must apply max_w(px(TITLE_BAR_SEARCH_MAX_W))"
+        );
+        assert!(
+            container.contains(".min_w_0()"),
+            "search container must apply min_w_0() so it shrinks on narrow windows"
+        );
+        assert!(
+            !container.contains(".flex_1()"),
+            "search container must not use uncapped flex_1() (Taffy 50/50 split)"
+        );
+        assert!(
+            source.contains("pub(crate) const TITLE_BAR_SEARCH_MAX_W: f32 = 440.0;"),
+            "TITLE_BAR_SEARCH_MAX_W must be defined as 440.0"
+        );
+    }
+
+    #[test]
+    fn title_bar_search_spacer_flexes_on_linux_and_non_linux() {
+        let source = production_source(SOURCE);
+        let linux_spacer = linux_flex_drag_spacer();
+        assert!(
+            source.contains(&linux_spacer),
+            "Linux Hyprland / chrome_on_left spacer after search must flex_1 so the gap is draggable"
+        );
+        assert!(
+            source.contains("div().flex_1().min_w(px(12.))"),
+            "non-Linux / default Linux TitleBar spacer after search must flex_1 so right controls stay right-aligned"
+        );
+        let linux_drag = source.find(&linux_spacer);
+        let titlebar_spacer = source.find("div().flex_1().min_w(px(12.))");
+        assert!(
+            linux_drag.is_some() && titlebar_spacer.is_some() && linux_drag < titlebar_spacer,
+            "Linux drag-region flex_1 spacer must appear before the TitleBar flex_1 spacer"
+        );
+    }
+
+    #[test]
+    fn title_bar_search_max_width_pins_pass_on_crlf_source() {
+        let crlf = production_source(SOURCE).replace('\n', "\r\n");
+        let source = production_source(&crlf);
+        let container = search_container(&source);
+        assert!(container.contains(".max_w(px(TITLE_BAR_SEARCH_MAX_W))"));
+        assert!(container.contains(".min_w_0()"));
+        assert!(!container.contains(".flex_1()"));
+        assert!(source.contains(&linux_flex_drag_spacer()));
+        assert!(source.contains("div().flex_1().min_w(px(12.))"));
     }
 }
