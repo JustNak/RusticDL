@@ -698,6 +698,70 @@ mod search_max_width_tests {
         )
     }
 
+    /// Split so this module never contains the exact helper-call token.
+    fn linux_drag_call() -> String {
+        format!("{}()", "hyprland_title_bar_drag_region")
+    }
+
+    fn linux_hyprland_or_left_drag_arm() -> String {
+        let call = linux_drag_call();
+        format!(
+            ".when(on_hyprland || chrome_on_left, |el| {{\n                el.child(if show_queue_chrome {{\n                    {call}.flex_1().min_w(px(12.))\n                }} else {{\n                    {call}.flex_1()\n                }})\n            }})"
+        )
+    }
+
+    fn linux_default_drag_arm() -> String {
+        let call = linux_drag_call();
+        format!(
+            ".when(!on_hyprland && !chrome_on_left, |el| {{\n                el.child(if show_queue_chrome {{\n                    {call}.flex_1().min_w(px(12.))\n                }} else {{\n                    {call}.flex_1()\n                }})\n            }})"
+        )
+    }
+
+    fn linux_default_drag_arm_div_mutant() -> &'static str {
+        concat!(
+            ".when(!on_hyprland && !chrome_on_left, |el| {\n",
+            "                el.child(if show_queue_chrome {\n",
+            "                    div().flex_1().min_w(px(12.))\n",
+            "                } else {\n",
+            "                    div().flex_1()\n",
+            "                })\n",
+            "            })"
+        )
+    }
+
+    fn assert_linux_drag_spacer_pins(source: &str) {
+        let hyprland_or_left = linux_hyprland_or_left_drag_arm();
+        let default_arm = linux_default_drag_arm();
+        assert!(
+            source.contains(&hyprland_or_left),
+            "Linux on_hyprland || chrome_on_left spacer after search must be the drag region"
+        );
+        assert!(
+            source.contains(&default_arm),
+            "Linux !on_hyprland && !chrome_on_left spacer after search must be the drag region, not div().flex_1()"
+        );
+    }
+
+    fn assert_linux_default_drag_arm_div_mutant_fails(source: &str) {
+        let default_arm = linux_default_drag_arm();
+        let mutant = source.replace(&default_arm, linux_default_drag_arm_div_mutant());
+        assert_ne!(
+            mutant, source,
+            "div() mutant must rewrite the default Linux drag arm"
+        );
+        assert!(
+            mutant.contains(&linux_hyprland_or_left_drag_arm()),
+            "hyprland/left arm must still match so a one-arm pin would pass this mutant"
+        );
+        let panicked = std::panic::catch_unwind(|| {
+            assert_linux_drag_spacer_pins(&mutant);
+        });
+        assert!(
+            panicked.is_err(),
+            "reverting !on_hyprland && !chrome_on_left to div().flex_1().min_w(px(12.)) must fail the pin"
+        );
+    }
+
     fn windows_queue_chrome_drag_spacer() -> &'static str {
         concat!(
             "#[cfg(target_os = \"windows\")]\n",
@@ -751,10 +815,8 @@ mod search_max_width_tests {
         let linux_spacer = linux_flex_drag_spacer();
         let windows_spacer = windows_queue_chrome_drag_spacer();
         let macos_spacer = macos_title_bar_spacer();
-        assert!(
-            source.contains(&linux_spacer),
-            "Linux Hyprland / chrome_on_left spacer after search must flex_1 so the gap is draggable"
-        );
+        assert_linux_drag_spacer_pins(&source);
+        assert_linux_default_drag_arm_div_mutant_fails(&source);
         assert!(
             source.contains(windows_spacer),
             "Windows title-bar spacer after search must be title_bar_drag_region().flex_1().min_w(px(12.))"
@@ -784,6 +846,8 @@ mod search_max_width_tests {
         assert!(container.contains(".max_w(px(TITLE_BAR_SEARCH_MAX_W))"));
         assert!(container.contains(".min_w_0()"));
         assert!(!container.contains(".flex_1()"));
+        assert_linux_drag_spacer_pins(&source);
+        assert_linux_default_drag_arm_div_mutant_fails(&source);
         assert!(source.contains(&linux_flex_drag_spacer()));
         assert!(source.contains(windows_queue_chrome_drag_spacer()));
         assert!(source.contains(macos_title_bar_spacer()));
@@ -809,6 +873,72 @@ mod window_control_size_tests {
         let scope = &source[start..];
         let end = scope.find("\n}\n").expect("window_control_btn helper end");
         &scope[..end]
+    }
+
+    const HOVER_BG: &str = concat!(
+        "let hover_bg = if is_close {\n",
+        "        theme.danger\n",
+        "    } else {\n",
+        "        theme.secondary_hover\n",
+        "    };"
+    );
+    const HOVER_FG: &str = concat!(
+        "let hover_fg = if is_close {\n",
+        "        theme.danger_foreground\n",
+        "    } else {\n",
+        "        theme.secondary_foreground\n",
+        "    };"
+    );
+    const HOVER_STYLE: &str = ".hover(move |s| s.bg(hover_bg).text_color(hover_fg))";
+    const HOVER_BG_SWAPPED: &str = concat!(
+        "let hover_bg = if is_close {\n",
+        "        theme.danger_foreground\n",
+        "    } else {\n",
+        "        theme.secondary_hover\n",
+        "    };"
+    );
+    const HOVER_FG_SWAPPED: &str = concat!(
+        "let hover_fg = if is_close {\n",
+        "        theme.danger\n",
+        "    } else {\n",
+        "        theme.secondary_foreground\n",
+        "    };"
+    );
+
+    fn assert_close_hover_pins(btn: &str) {
+        assert!(
+            btn.contains(HOVER_BG),
+            "close hover_bg must bind theme.danger (not danger_foreground)"
+        );
+        assert!(
+            btn.contains(HOVER_FG),
+            "close hover_fg must bind theme.danger_foreground"
+        );
+        assert!(
+            btn.contains(HOVER_STYLE),
+            "hover style must apply hover_bg then hover_fg"
+        );
+    }
+
+    fn assert_close_hover_pin_rejects_swapped_danger(btn: &str) {
+        let swapped = btn
+            .replace(HOVER_BG, HOVER_BG_SWAPPED)
+            .replace(HOVER_FG, HOVER_FG_SWAPPED);
+        assert_ne!(
+            swapped, btn,
+            "swap mutant must rewrite hover_bg and hover_fg"
+        );
+        assert!(
+            swapped.contains("if is_close {\n        theme.danger\n    }"),
+            "weak theme.danger pin would still match swapped hover_fg"
+        );
+        let panicked = std::panic::catch_unwind(|| {
+            assert_close_hover_pins(&swapped);
+        });
+        assert!(
+            panicked.is_err(),
+            "swapping theme.danger and theme.danger_foreground between hover_bg and hover_fg must fail the pin"
+        );
     }
 
     #[test]
@@ -853,10 +983,8 @@ mod window_control_size_tests {
             btn.contains(".rounded(theme.radius)"),
             "window control hover must use theme.radius like toolbar buttons"
         );
-        assert!(
-            btn.contains("if is_close {\n        theme.danger\n    }"),
-            "close hover must use exact theme.danger (not danger_foreground / danger_active)"
-        );
+        assert_close_hover_pins(btn);
+        assert_close_hover_pin_rejects_swapped_danger(btn);
         const LINUX_CLICK: &str = concat!(
             "#[cfg(target_os = \"linux\")]\n",
             "    let el = el\n",
@@ -941,7 +1069,8 @@ mod window_control_size_tests {
         assert!(btn.contains(".w(px(WINDOW_CONTROL_BTN_H))"));
         assert!(!btn.contains(".h_full()"));
         assert!(btn.contains(".rounded(theme.radius)"));
-        assert!(btn.contains("if is_close {\n        theme.danger\n    }"));
+        assert_close_hover_pins(btn);
+        assert_close_hover_pin_rejects_swapped_danger(btn);
         const LINUX_CLICK: &str = concat!(
             "#[cfg(target_os = \"linux\")]\n",
             "    let el = el\n",
