@@ -140,6 +140,17 @@ pub(crate) fn tile_file_type_hex(kind: FileTypeKind, is_dark: bool) -> Option<u3
     Some(if is_dark { dark } else { light })
 }
 
+/// Porter-Duff source-over of `fg` onto opaque `bg`. The result is always
+/// opaque so a status-dot border matches the painted row, including Default's
+/// translucent `list_active` / `list_hover`.
+pub(crate) fn composite_over(fg: Hsla, bg: Hsla) -> Hsla {
+    let dst = Hsla { a: 1.0, ..bg };
+    Hsla {
+        a: 1.0,
+        ..dst.blend(fg)
+    }
+}
+
 /// Icon colour the download-list status tile paints for `kind`. Typed groups
 /// use high-contrast row hues; `Other` uses a crisp foreground at 85% (dark)
 /// or 82% (light) so it still reads on both normal and selected rows.
@@ -157,7 +168,8 @@ pub(crate) fn file_type_status_tile(
     filename: &str,
     status: &'static str,
     status_color: Hsla,
-    row_bg: Hsla,
+    cutout_bg: Hsla,
+    hover_cutout_bg: Option<Hsla>,
     theme: &Theme,
 ) -> impl IntoElement {
     let kind = FileTypeKind::from_filename(filename);
@@ -166,6 +178,7 @@ pub(crate) fn file_type_status_tile(
     let tile = px(FILE_ICON_W);
     let badge = px(STATUS_BADGE);
     let icon_color = tile_icon_color(kind, theme);
+    let group_name: SharedString = format!("job-row-{job_id}").into();
 
     div()
         .id(SharedString::from(format!("file-type-{job_id}")))
@@ -193,7 +206,10 @@ pub(crate) fn file_type_status_tile(
                 .rounded_full()
                 .bg(status_color)
                 .border_1()
-                .border_color(row_bg),
+                .border_color(cutout_bg)
+                .when_some(hover_cutout_bg, |el, hover| {
+                    el.group_hover(group_name.clone(), move |s| s.border_color(hover))
+                }),
         )
 }
 
@@ -233,8 +249,8 @@ pub(crate) fn ellipsize_name(name: &str, max_chars: usize) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::{
-        detail_name_char_budget, ellipsize_name, file_type_icon_color, name_char_budget,
-        tile_file_type_hex, tile_icon_color, QueueColumns,
+        composite_over, detail_name_char_budget, ellipsize_name, file_type_icon_color,
+        name_char_budget, tile_file_type_hex, tile_icon_color, QueueColumns,
     };
     use crate::appearance::{contrast_ratio, hsla_to_hex, mix_hex, stock_theme};
     use crate::download::FileTypeKind;
@@ -559,10 +575,8 @@ mod tests {
             "outer file-type wrapper must not paint .bg(fill)"
         );
         assert!(
-            !body.contains(".border_1()")
-                || body.matches(".border_1()").count() == 1
-                    && body.contains(".border_color(row_bg)"),
-            "container .border_1() must not sit on the outer wrapper"
+            body.contains(".border_1()") && body.contains(".border_color(cutout_bg)"),
+            "status-dot keeps a cutout ring; the outer wrapper check below forbids a container border"
         );
         assert!(
             !body.contains(".rounded(theme.radius)"),
@@ -573,8 +587,12 @@ mod tests {
             "unused fill/ring container locals must be gone"
         );
         assert!(
-            body.contains("row_bg") && body.contains(".border_color(row_bg)"),
-            "status-dot cutout ring must use the row background"
+            body.contains("cutout_bg") && body.contains(".border_color(cutout_bg)"),
+            "status-dot cutout ring must use the composited row fill"
+        );
+        assert!(
+            body.contains(".group_hover(") && body.contains("s.border_color(hover)"),
+            "status-dot must update its cutout on row group hover"
         );
         let outer = between(
             &body,
@@ -590,12 +608,68 @@ mod tests {
     }
 
     #[test]
-    fn job_row_passes_row_bg_into_the_file_type_status_tile() {
+    fn composite_over_flattens_translucent_list_active_onto_list() {
+        for is_dark in [true, false] {
+            let theme = stock_theme(is_dark);
+            assert!(
+                theme.list_active.a < 1.0,
+                "Default {} list_active must be translucent so this check can fail",
+                if is_dark { "dark" } else { "light" }
+            );
+            let got = composite_over(theme.list_active, theme.list);
+            assert!(
+                (got.a - 1.0).abs() < 1e-4,
+                "cutout on the {} theme must be opaque, got a={}",
+                if is_dark { "dark" } else { "light" },
+                got.a
+            );
+            let expect = mix_hex(
+                hex_u32(theme.list),
+                hex_u32(Hsla {
+                    a: 1.0,
+                    ..theme.list_active
+                }),
+                theme.list_active.a,
+            );
+            assert_eq!(
+                hex_u32(got),
+                expect,
+                "Default {} list_active over list must be source-over (got {} want #{expect:06X})",
+                if is_dark { "dark" } else { "light" },
+                hex(got)
+            );
+            assert_ne!(
+                hex(Hsla {
+                    a: 1.0,
+                    ..theme.list_active
+                }),
+                hex(got),
+                "compositing must not be a plain alpha strip"
+            );
+        }
+    }
+
+    #[test]
+    fn job_row_wires_group_hover_cutout_into_the_file_type_status_tile() {
         let src = production(include_str!("../job_row.rs"));
+        let render = between(
+            &src,
+            "pub(crate) fn render_job_row(",
+            "pub(crate) fn can_open_file(",
+        );
+        assert!(
+            render.contains(".group(SharedString::from(format!(\"job-row-{}\", id)))"),
+            "row must be a GPUI group so the status-dot can group_hover: {render}"
+        );
         let call = between(&src, "file_type_status_tile(", "))");
         assert!(
-            call.contains("row_bg"),
-            "render_job_row must pass row_bg into file_type_status_tile: {call}"
+            call.contains("cutout_bg") && call.contains("hover_cutout_bg"),
+            "render_job_row must pass composited cutout and hover cutout: {call}"
+        );
+        assert!(
+            render.contains("composite_over(row_bg, theme.list)")
+                && render.contains("composite_over(theme.list_hover, theme.list)"),
+            "cutouts must composite translucent fills over theme.list"
         );
     }
 

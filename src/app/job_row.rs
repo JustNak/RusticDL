@@ -14,8 +14,8 @@ use gpui_component::{
 
 use super::layout::{QueueColumns, COL_ACTIONS_W, COL_DATE_W, COL_ETA_W, COL_SIZE_W, COL_SPEED_W};
 use super::widgets::{
-    ellipsize_name, file_type_status_tile, metric_cell, name_char_budget, soft_tooltip,
-    status_color, styled_progress,
+    composite_over, ellipsize_name, file_type_status_tile, metric_cell, name_char_budget,
+    soft_tooltip, status_color, styled_progress,
 };
 use super::DownloadApp;
 use crate::appearance::{accent_fill, preset_chrome};
@@ -74,9 +74,16 @@ pub(crate) fn render_job_row(
     } else {
         theme.list
     };
+    let cutout_bg = composite_over(row_bg, theme.list);
+    let hover_cutout_bg = if selected {
+        None
+    } else {
+        Some(composite_over(theme.list_hover, theme.list))
+    };
 
     h_flex()
         .id(SharedString::from(format!("job-row-{}", id)))
+        .group(SharedString::from(format!("job-row-{}", id)))
         .w_full()
         .h(row_h)
         .min_h(row_h)
@@ -115,7 +122,8 @@ pub(crate) fn render_job_row(
             &job.filename,
             status,
             accent,
-            row_bg,
+            cutout_bg,
+            hover_cutout_bg,
             theme,
         ))
         .child(
