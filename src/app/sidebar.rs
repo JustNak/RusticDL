@@ -9,7 +9,7 @@ use gpui_component::{
     h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt,
 };
 
-use super::filter::FilterKind;
+use super::filter::{show_sidebar_filter, FilterKind};
 use super::layout::sidebar_on_right;
 use super::popover_menu::{
     logo_menu_row, logo_menu_separator, popover_menu_overlay, popover_menu_panel,
@@ -232,13 +232,18 @@ impl DownloadApp {
                         )
                     }))
                 })
-                .child(nav_item(
-                    "Active",
-                    FilterKind::Active,
-                    active,
-                    filter == FilterKind::Active,
-                    cx,
-                ))
+                .when(
+                    show_sidebar_filter(FilterKind::Active, active as usize, failed as usize),
+                    |el| {
+                        el.child(nav_item(
+                            "Active",
+                            FilterKind::Active,
+                            active,
+                            filter == FilterKind::Active,
+                            cx,
+                        ))
+                    },
+                )
                 .child(nav_item(
                     "Completed",
                     FilterKind::Completed,
@@ -246,13 +251,18 @@ impl DownloadApp {
                     filter == FilterKind::Completed,
                     cx,
                 ))
-                .child(nav_item(
-                    "Failed",
-                    FilterKind::Failed,
-                    failed,
-                    filter == FilterKind::Failed,
-                    cx,
-                )),
+                .when(
+                    show_sidebar_filter(FilterKind::Failed, active as usize, failed as usize),
+                    |el| {
+                        el.child(nav_item(
+                            "Failed",
+                            FilterKind::Failed,
+                            failed,
+                            filter == FilterKind::Failed,
+                            cx,
+                        ))
+                    },
+                ),
         )
     }
 

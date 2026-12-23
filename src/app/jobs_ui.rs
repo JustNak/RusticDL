@@ -4,8 +4,10 @@ use std::time::{Duration, Instant};
 use gpui::Context;
 
 use super::browser_capture;
+use super::filter::resolve_visible_filter;
 use super::DownloadApp;
 use crate::download::{Job, JobState};
+use crate::format::count_jobs;
 use crate::notifications::{
     compose_balloon, filter_notify_edges, filter_pending_by_toggles, hard_os_eligible,
     in_app_summary_messages, session_notify_at_flush, soft_os_eligible, spawn_session_notify,
@@ -57,6 +59,13 @@ impl DownloadApp {
 
         self.prune_selection(&jobs);
         self.jobs = jobs;
+        let (_, active, _, failed) = count_jobs(&self.jobs);
+        self.filter = resolve_visible_filter(self.filter, active as usize, failed as usize);
+        self.settings_return_filter = resolve_visible_filter(
+            self.settings_return_filter,
+            active as usize,
+            failed as usize,
+        );
         self.last_ui_update = Instant::now();
         self.ipc.update_jobs(Arc::clone(&self.jobs));
         self.sync_extension_settings_from_bridge(false);

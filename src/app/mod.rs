@@ -50,6 +50,7 @@ use crate::appearance::{
 };
 use crate::download::{EngineEvent, EngineHandle, FileTypeKind, Job};
 use crate::extension_settings::ExtensionIntegrationSettings;
+use crate::format::count_jobs;
 use crate::ipc::IpcBridge;
 use crate::notifications::{BalloonContextMap, OsNotifyBuffer};
 use crate::persistence::{load_pending_whats_new, AppPaths, PendingWhatsNew};
@@ -61,6 +62,7 @@ use crate::startup::launched_minimized;
 use crate::tray::show_main_window;
 use crate::tray::{main_window_hwnd, SystemTray, TrayEvent};
 use crate::updater::UpdateInfo;
+use filter::resolve_visible_filter;
 use toast::Toast;
 use update_flow::UpdateStatus;
 use widgets::render_vignette_overlay;
@@ -724,6 +726,8 @@ impl DownloadApp {
         if filter == FilterKind::Settings && self.filter != FilterKind::Settings {
             self.settings_return_filter = self.filter;
         }
+        let (_, active, _, failed) = count_jobs(&self.jobs);
+        let filter = resolve_visible_filter(filter, active as usize, failed as usize);
         self.filter = filter;
         if filter == FilterKind::Settings {
             self.more_menu_open = false;
@@ -754,7 +758,12 @@ impl DownloadApp {
             FilterKind::Settings => FilterKind::All,
             other => other,
         };
-        self.select_filter(dest, window, cx);
+        let (_, active, _, failed) = count_jobs(&self.jobs);
+        self.select_filter(
+            resolve_visible_filter(dest, active as usize, failed as usize),
+            window,
+            cx,
+        );
     }
 
     /// Shared landing for every Settings and About entry point (logo menu,
@@ -1019,6 +1028,8 @@ mod entry_points_tests;
 mod logo_menu_tests;
 #[cfg(test)]
 mod more_menu_tests;
+#[cfg(test)]
+mod sidebar_filter_tests;
 #[cfg(test)]
 mod update_icon_tests;
 
