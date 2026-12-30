@@ -11,25 +11,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// This package has no library target, so Cargo does not set
-/// `CARGO_BIN_EXE_rusticdl_updater`. The test binary lives in `target/<profile>/deps`,
-/// and the updater it just built is `target/<profile>/rusticdl-updater`.
+/// Cargo sets `CARGO_BIN_EXE_<bin name>` for integration tests of a package
+/// with a `[[bin]]`. The updater binary is `rusticdl-updater`.
 fn updater_bin() -> PathBuf {
-    if let Some(path) = option_env!("CARGO_BIN_EXE_rusticdl_updater") {
-        return PathBuf::from(path);
-    }
-    let exe = std::env::current_exe().expect("current exe");
-    let bin = exe
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("target profile dir")
-        .join("rusticdl-updater");
-    assert!(
-        bin.is_file(),
-        "updater binary missing at {} (CARGO_BIN_EXE_rusticdl_updater was not set)",
-        bin.display()
-    );
-    bin
+    PathBuf::from(env!("CARGO_BIN_EXE_rusticdl-updater"))
 }
 
 #[test]
