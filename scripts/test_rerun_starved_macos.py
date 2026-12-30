@@ -185,7 +185,13 @@ class WorkflowWiring(unittest.TestCase):
         self.assertIn("actions: write", self.text)
         self.assertNotIn("contents: read", self.text)
         self.assertNotIn("contents: write", self.text)
-        self.assertNotIn("actions/checkout", self.text)
+
+    def test_checks_out_default_branch_not_the_triggering_run(self) -> None:
+        self.assertIn("uses: actions/checkout@v4", self.text)
+        self.assertIn("ref: ${{ github.event.repository.default_branch }}", self.text)
+        self.assertIn("persist-credentials: false", self.text)
+        self.assertIn("python3 scripts/rerun_starved_macos.py", self.text)
+        self.assertNotIn("python3 - <<'PY'", self.text)
 
     def test_ids_arrive_through_env_not_shell_interpolation(self) -> None:
         self.assertIn("TARGET_RUN_ID: ${{ github.event.workflow_run.id }}", self.text)
@@ -193,30 +199,13 @@ class WorkflowWiring(unittest.TestCase):
             "TARGET_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}",
             self.text,
         )
-        marker = "        run: |"
-        self.assertIn(marker, self.text)
-        run_block = self.text.split(marker, 1)[1]
-        self.assertNotIn("${{ github.event.workflow_run.", run_block)
-        self.assertNotIn("${{ github.event.", run_block)
-
-    def test_embedded_script_matches_source_file(self) -> None:
-        with open(
-            os.path.join(ROOT, "scripts", "rerun_starved_macos.py"), encoding="utf-8"
-        ) as fh:
-            source = fh.read()
-        start = self.text.find("python3 - <<'PY'\n")
-        self.assertNotEqual(start, -1)
-        body = self.text[start + len("python3 - <<'PY'\n") :]
-        end = body.find("\n          PY\n")
-        self.assertNotEqual(end, -1)
-        embedded = body[:end]
-        lines = []
-        for line in embedded.split("\n"):
-            if line.startswith("          "):
-                lines.append(line[10:])
-            else:
-                lines.append(line)
-        self.assertEqual("\n".join(lines) + "\n", source)
+        run_line = [
+            line
+            for line in self.text.splitlines()
+            if line.strip().startswith("run:") and "rerun_starved_macos.py" in line
+        ]
+        self.assertEqual(len(run_line), 1, self.text)
+        self.assertNotIn("github.event.workflow_run.", run_line[0])
 
 
 if __name__ == "__main__":

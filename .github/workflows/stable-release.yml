@@ -262,8 +262,8 @@ jobs:
     name: Build release (macOS)
     needs: resolve
     runs-on: macos-latest
-    # Assessment max 733s for this job; 25m is ~2x. Bounds execution, not the 900s queue cancel.
-    timeout-minutes: 25
+    # Cold release/dry-run macOS; 40m so a slow release is not killed. Bounds execution, not the 900s queue cancel.
+    timeout-minutes: 40
     env:
       RUSTICDL_VERSION: ${{ needs.resolve.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"

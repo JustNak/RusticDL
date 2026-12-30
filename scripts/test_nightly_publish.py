@@ -96,10 +96,10 @@ class StablePublishAssetCheck(unittest.TestCase):
 
 class MacosTimeouts(unittest.TestCase):
     def test_every_macos_job_has_timeout_minutes(self) -> None:
-        for path in (
-            os.path.join(ROOT, ".github", "workflows", "ci.yml"),
-            NIGHTLY,
-            STABLE,
+        for path, expected in (
+            (os.path.join(ROOT, ".github", "workflows", "ci.yml"), "22"),
+            (NIGHTLY, "40"),
+            (STABLE, "40"),
         ):
             with open(path, encoding="utf-8") as fh:
                 lines = fh.read().split("\n")
@@ -113,6 +113,11 @@ class MacosTimeouts(unittest.TestCase):
                         "timeout-minutes:",
                         window,
                         f"{path} macos job at line {i + 1} has no timeout-minutes nearby",
+                    )
+                    self.assertIn(
+                        f"timeout-minutes: {expected}",
+                        window,
+                        f"{path} macos job at line {i + 1} expected timeout-minutes: {expected}",
                     )
                 i += 1
             self.assertGreaterEqual(found, 1, path)

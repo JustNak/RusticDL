@@ -146,8 +146,8 @@ jobs:
     name: Build nightly (macOS)
     needs: decide
     if: github.repository == 'JustNak/RusticDL' && github.ref == 'refs/heads/master' && needs.decide.result == 'success' && needs.decide.outputs.skip != 'true'
-    # Assessment max ~770s p90 exec; 25m is ~2x. Bounds execution, not the 900s queue cancel.
-    timeout-minutes: 25
+    # Cold nightly macOS (no cache hits so far); 40m so a slow release is not killed. Bounds execution, not the 900s queue cancel.
+    timeout-minutes: 40
     runs-on: macos-latest
     env:
       RUSTICDL_VERSION: ${{ needs.decide.outputs.version }}
