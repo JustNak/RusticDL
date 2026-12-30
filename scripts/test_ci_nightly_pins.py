@@ -102,6 +102,12 @@ class WorkflowReadsThePinFile(unittest.TestCase):
         self.assertIn("resolve latest", job)
         self.assertIn("LATEST_NIGHTLY", job)
 
+    def test_unittest_step_accepts_ok_with_skips(self) -> None:
+        with open(CI_YML, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("GH_TOKEN: ${{ github.token }}", text)
+        self.assertIn("OK( \\(skipped=[0-9]+\\))?", text)
+
     def test_nightly_prune_skips_pins(self) -> None:
         with open(NIGHTLY_YML, encoding="utf-8") as fh:
             text = fh.read()

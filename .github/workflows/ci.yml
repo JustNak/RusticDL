@@ -267,6 +267,8 @@ jobs:
           persist-credentials: false
 
       - name: Stable release script tests
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 -m unittest -v \
@@ -277,9 +279,10 @@ jobs:
             scripts/test_ci_nightly_pins.py \
             scripts/test_nightly_publish.py \
             2>&1 | tee "$RUNNER_TEMP/unittest.txt"
-          # At least 5 tests must have run, and all of them must be OK.
+          # At least 5 tests must have run, and all of them must be OK
+          # (unittest prints "OK (skipped=N)" when live gh tests are skipped).
           grep -E -x 'Ran ([5-9]|[1-9][0-9]+) tests? in .*' "$RUNNER_TEMP/unittest.txt"
-          grep -F -x 'OK' "$RUNNER_TEMP/unittest.txt"
+          grep -E -x 'OK( \(skipped=[0-9]+\))?' "$RUNNER_TEMP/unittest.txt"
           echo "STABLE_RELEASE_UNITTEST_OK $(grep -E -x 'Ran [0-9]+ tests? in .*' "$RUNNER_TEMP/unittest.txt")"
 
       - name: Resolve known old nightly (no DMG)
