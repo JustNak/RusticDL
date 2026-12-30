@@ -111,9 +111,10 @@ impl UpdaterArgs {
             if !trimmed.is_empty()
                 && (trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()))
             {
-                return Err(format!(
-                    "Invalid --expected-sha256 (expected 64 hex characters): {raw}"
-                ));
+                return Err(
+                    "Update SHA-256 must be 64 hex characters. Refuse to install an unverified archive."
+                        .to_string(),
+                );
             }
         }
 
@@ -154,14 +155,14 @@ Usage:
 
 Options:
   --download-url <url>       Download NSIS setup from this URL
-  --installer-path <path>    Use a local setup binary
+  --installer-path <path>    Use a local setup binary (requires --expected-sha256)
   --wait-pid <pid>           Wait for this process to exit before installing
   --app-exe <path>           Path to rusticdl.exe to relaunch
   --from-version <semver>    Current version (UI)
   --to-version <semver>      Target version (UI)
   --release-page <url>       Opened when the update fails
   --expected-size <bytes>    Optional Content-Length / integrity check
-  --expected-sha256 <hex>    Required on Linux; verified on Windows when present
+  --expected-sha256 <hex>    Required. Exactly 64 hex characters from SHA256SUMS
   --wait-timeout-secs <n>    Max seconds to wait for main exit (default 90)
   --theme <light|dark|system> Match main app theme
   --accent <#RRGGBB>         Match main app accent color

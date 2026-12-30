@@ -794,4 +794,77 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn local_installer_missing_sha256_is_rejected() {
+        for (label, extra) in [
+            ("absent", Vec::<&str>::new()),
+            ("blank", vec!["--expected-sha256", "   "]),
+        ] {
+            let mut argv = vec![
+                "--app-exe",
+                "rusticdl.exe",
+                "--installer-path",
+                "missing-setup.bin",
+            ];
+            argv.extend(extra);
+            let args = UpdaterArgs::parse(argv).expect("parse");
+            let outcome = super::run_update_with(&args, &NoopProgress, &mut super::RealDriver);
+            let err = match outcome {
+                UpdateOutcome::DownloadFailed(err) => err,
+                other => panic!("expected missing SHA-256 for {label}, got {other:?}"),
+            };
+            assert!(
+                err.contains("missing SHA-256"),
+                "expected missing SHA-256 for {label}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_installer_checksum_mismatch_is_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusticdl-local-sha-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir(&dir).expect("scratch");
+        let path = dir.join("setup.bin");
+        std::fs::write(&path, b"local-installer").unwrap();
+        let args = UpdaterArgs::parse([
+            "--app-exe",
+            "rusticdl.exe",
+            "--installer-path",
+            path.to_str().unwrap(),
+            "--expected-sha256",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ])
+        .expect("parse");
+        let outcome = run_update_with(&args, &NoopProgress, &mut RealDriver);
+        let err = match outcome {
+            UpdateOutcome::DownloadFailed(err) => err,
+            other => panic!(
+                "expected SHA-256 mismatch for {}, got {other:?}",
+                path.display()
+            ),
+        };
+        assert!(
+            err.contains("SHA-256 mismatch"),
+            "expected SHA-256 mismatch, got {err}"
+        );
+        assert!(
+            err.contains(&path.display().to_string()),
+            "expected path {}, got {err}",
+            path.display()
+        );
+        assert!(
+            path.is_file(),
+            "local installer was removed: {}",
+            path.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

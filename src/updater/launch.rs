@@ -173,8 +173,12 @@ fn staged_updater_filename(pid: u32, stamp_ms: u128) -> String {
     }
 }
 
-/// CLI args passed to the staged helper (download URL, optional SHA-256, theme, …).
-fn updater_handoff_args(opts: &LaunchUpdaterOpts, app_exe: &Path, pid: u32) -> Vec<String> {
+/// CLI args passed to the staged helper (download URL, required SHA-256, theme, …).
+fn updater_handoff_args(
+    opts: &LaunchUpdaterOpts,
+    app_exe: &Path,
+    pid: u32,
+) -> Result<Vec<String>, String> {
     let mut args: Vec<String> = vec![
         "--app-exe".into(),
         app_exe.to_string_lossy().into_owned(),
@@ -193,15 +197,16 @@ fn updater_handoff_args(opts: &LaunchUpdaterOpts, app_exe: &Path, pid: u32) -> V
         args.push("--expected-size".into());
         args.push(size.to_string());
     }
-    if let Some(sha256) = opts
+    let sha256 = opts
         .setup_sha256
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    {
-        args.push("--expected-sha256".into());
-        args.push(sha256.to_string());
-    }
+        .ok_or_else(|| {
+            "Update is missing SHA-256. Refuse to launch an unverified update.".to_string()
+        })?;
+    args.push("--expected-sha256".into());
+    args.push(sha256.to_string());
     if let Some(theme) = opts
         .theme
         .as_deref()
@@ -220,20 +225,20 @@ fn updater_handoff_args(opts: &LaunchUpdaterOpts, app_exe: &Path, pid: u32) -> V
         args.push("--accent".into());
         args.push(accent.to_string());
     }
-    args
+    Ok(args)
 }
 
 /// Spawn the updater, which downloads/installs the update after this process exits.
 ///
 /// Callers must flush app state, then quit promptly so the updater can replace files.
 pub fn launch_updater(opts: &LaunchUpdaterOpts) -> Result<(), String> {
-    let installed = updater_exe_path()?;
-    let updater = stage_updater_exe(&installed)?;
     let app_exe =
         std::env::current_exe().map_err(|e| format!("Could not resolve app path: {e}"))?;
     let pid = std::process::id();
-
-    let args = updater_handoff_args(opts, &app_exe, pid);
+    // Missing checksum fails before the helper is staged or spawned.
+    let args = updater_handoff_args(opts, &app_exe, pid)?;
+    let installed = updater_exe_path()?;
+    let updater = stage_updater_exe(&installed)?;
 
     #[cfg(windows)]
     {
@@ -410,7 +415,8 @@ mod tests {
     #[test]
     fn handoff_passes_expected_sha256_when_setup_line_present() {
         let hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let args = updater_handoff_args(&opts(Some(hash.into())), Path::new("rusticdl.exe"), 7);
+        let args = updater_handoff_args(&opts(Some(hash.into())), Path::new("rusticdl.exe"), 7)
+            .expect("hash present");
         let flag = args.iter().position(|a| a == "--expected-sha256");
         assert_eq!(flag.map(|i| args[i + 1].as_str()), Some(hash));
         let theme_flag = args.iter().position(|a| a == "--theme");
@@ -420,9 +426,23 @@ mod tests {
     }
 
     #[test]
-    fn handoff_omits_expected_sha256_when_sums_missing() {
-        let args = updater_handoff_args(&opts(None), Path::new("rusticdl.exe"), 7);
-        assert!(!args.iter().any(|a| a == "--expected-sha256"));
+    fn handoff_rejects_missing_sha256_before_launch() {
+        for (label, sha) in [("absent", None), ("blank", Some("  ".into()))] {
+            let err = match updater_handoff_args(&opts(sha), Path::new("rusticdl.exe"), 7) {
+                Ok(args) => {
+                    panic!("expected missing SHA-256 for {label}, got success args {args:?}")
+                }
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("missing SHA-256"),
+                "expected missing SHA-256 for {label}, got {err}"
+            );
+            assert!(
+                err.contains("Refuse to launch"),
+                "expected Refuse to launch for {label}, got {err}"
+            );
+        }
     }
 
     #[test]
