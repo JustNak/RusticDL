@@ -189,26 +189,17 @@ jobs:
           name: rusticdl-macos-arm64
           path: dist-release/RusticDL-macos-arm64.tar.gz
 
-  seed-release-cache:
-    name: Seed release cache (${{ matrix.name }})
+  seed-release-cache-windows:
+    name: Seed release cache (Windows)
     # Dry-run rust-cache is prefix-key stable-release / shared-key release.
     # GitHub only restores default-branch caches on PRs, so master push saves it.
+    # Static names so a skipped PR still shows Seed release cache (Windows), not ${{ matrix.name }}.
     if: github.event_name == 'push'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-          - name: Linux
-            os: ubuntu-latest
-          - name: macOS
-            os: macos-latest
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 40
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
-    steps:
+    steps: &seed-release-cache-steps
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -235,6 +226,24 @@ jobs:
 
       - name: Build release profile
         run: cargo build --release -p rusticdl -p rusticdl-native-host -p rusticdl-updater
+
+  seed-release-cache-linux:
+    name: Seed release cache (Linux)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps: *seed-release-cache-steps
+
+  seed-release-cache-macos:
+    name: Seed release cache (macOS)
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps: *seed-release-cache-steps
 
   extension:
     name: Extension

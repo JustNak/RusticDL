@@ -108,16 +108,19 @@ class MacosTimeouts(unittest.TestCase):
             while i < len(lines):
                 if lines[i].strip() == "runs-on: macos-latest":
                     found += 1
-                    window = "\n".join(lines[max(0, i - 8) : i + 3])
+                    window = "\n".join(lines[max(0, i - 12) : i + 4])
+                    job_expected = expected
+                    if path.endswith("ci.yml") and "Seed release cache (macOS)" in window:
+                        job_expected = "40"
                     self.assertIn(
                         "timeout-minutes:",
                         window,
                         f"{path} macos job at line {i + 1} has no timeout-minutes nearby",
                     )
                     self.assertIn(
-                        f"timeout-minutes: {expected}",
+                        f"timeout-minutes: {job_expected}",
                         window,
-                        f"{path} macos job at line {i + 1} expected timeout-minutes: {expected}",
+                        f"{path} macos job at line {i + 1} expected timeout-minutes: {job_expected}",
                     )
                 i += 1
             self.assertGreaterEqual(found, 1, path)

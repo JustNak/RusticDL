@@ -5,6 +5,7 @@ Run: python3 -m unittest -v scripts/test_ci_speed.py
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
 
@@ -34,6 +35,17 @@ class Concurrency(unittest.TestCase):
         self.assertNotIn("\nconcurrency:", read(STABLE))
 
 
+def packager_code_lines(cmd: str) -> list[str]:
+    lines: list[str] = []
+    for line in cmd.splitlines():
+        stripped = line.lstrip()
+        upper = stripped.upper()
+        if upper == "REM" or upper.startswith("REM "):
+            continue
+        lines.append(line)
+    return lines
+
+
 class PackagerSkip(unittest.TestCase):
     def test_before_packaging_command_is_the_skip_wrapper(self) -> None:
         cargo = read(CARGO)
@@ -41,12 +53,18 @@ class PackagerSkip(unittest.TestCase):
             'before-packaging-command = "scripts\\\\packager-before-build.cmd"',
             cargo,
         )
-        cmd = read(PACKAGER_CMD)
-        self.assertIn("CARGO_PACKAGER_SKIP_BUILD", cmd)
-        self.assertIn(
-            "cargo build --release -p rusticdl -p rusticdl-native-host -p rusticdl-updater",
-            cmd,
+        lines = packager_code_lines(read(PACKAGER_CMD))
+        skip_if = 'if "%CARGO_PACKAGER_SKIP_BUILD%"=="1" ('
+        skip_exit = "  exit /b 0"
+        build = (
+            "cargo build --release -p rusticdl -p rusticdl-native-host "
+            "-p rusticdl-updater"
         )
+        self.assertIn(skip_if, lines)
+        self.assertIn(skip_exit, lines)
+        self.assertIn(build, lines)
+        self.assertLess(lines.index(skip_if), lines.index(skip_exit))
+        self.assertLess(lines.index(skip_exit), lines.index(build))
         ps1 = read(PACKAGER_PS1)
         self.assertIn('$env:CARGO_PACKAGER_SKIP_BUILD = "1"', ps1)
 
@@ -69,8 +87,19 @@ class Caches(unittest.TestCase):
         self.assertIn("npx playwright install-deps chromium", text)
         self.assertIn("npx playwright install chromium", text)
         self.assertNotIn("npx playwright install --with-deps", text)
-        lock = read(LOCK)
-        self.assertIn('"version": "1.64.1"', lock)
+        self.assertIn(
+            "json.load(open('apps/extension/package-lock.json'))"
+            "['packages']['node_modules/playwright']['version']",
+            text,
+        )
+        self.assertIn(
+            "key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}",
+            text,
+        )
+        with open(LOCK, encoding="utf-8") as fh:
+            lock = json.load(fh)
+        version = lock["packages"]["node_modules/playwright"]["version"]
+        self.assertEqual(version, "1.64.1")
 
 
 if __name__ == "__main__":
