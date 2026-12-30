@@ -43,6 +43,20 @@ EXPECTED_NAMES = (
     "RusticDL-macos-arm64.tar.gz",
     "SHA256SUMS",
 )
+CHECKSUMMED_NAMES = tuple(name for name in EXPECTED_NAMES if name != "SHA256SUMS")
+DUMMY_DIGEST = "a" * 64
+
+
+def write_required_files(directory: str, names=EXPECTED_NAMES) -> None:
+    for name in names:
+        with open(os.path.join(directory, name), "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+
+
+def write_sha256sums(directory: str, names=CHECKSUMMED_NAMES) -> None:
+    lines = [f"{DUMMY_DIGEST}  {name}" for name in names]
+    with open(os.path.join(directory, "SHA256SUMS"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
 
 
 def asset_names(path: str) -> set[str]:
@@ -127,26 +141,69 @@ class CheckAssetsCli(unittest.TestCase):
 
     def test_complete_directory_prints_exact_ok_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            for name in EXPECTED_NAMES:
-                with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
-                    fh.write("x\n")
+            write_required_files(tmp)
+            write_sha256sums(tmp)
             result = self.run_cli(tmp)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "ASSETS_OK " + " ".join(EXPECTED_NAMES) + "\n")
 
     def test_incomplete_directory_prints_exact_macos_names(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            for name in EXPECTED_NAMES:
-                if name in ("RusticDL-macos-arm64.dmg", "RusticDL-macos-arm64.tar.gz"):
-                    continue
-                with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
-                    fh.write("x\n")
+            write_required_files(
+                tmp,
+                tuple(
+                    name
+                    for name in EXPECTED_NAMES
+                    if name
+                    not in ("RusticDL-macos-arm64.dmg", "RusticDL-macos-arm64.tar.gz")
+                ),
+            )
             result = self.run_cli(tmp)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(
             result.stdout,
             "PUBLISH_FAIL reason=missing_asset "
             "name=RusticDL-macos-arm64.dmg name=RusticDL-macos-arm64.tar.gz\n",
+        )
+
+    def test_dummy_sha256sums_prints_exact_invalid_sum(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_required_files(tmp)
+            with open(os.path.join(tmp, "SHA256SUMS"), "w", encoding="utf-8") as fh:
+                fh.write("dummy\n")
+            result = self.run_cli(tmp)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "PUBLISH_FAIL reason=invalid_sum file=SHA256SUMS\n")
+
+    def test_missing_dmg_line_prints_exact_missing_sum(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_required_files(tmp)
+            write_sha256sums(
+                tmp,
+                tuple(
+                    name
+                    for name in CHECKSUMMED_NAMES
+                    if name != "RusticDL-macos-arm64.dmg"
+                ),
+            )
+            result = self.run_cli(tmp)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(
+            result.stdout,
+            "PUBLISH_FAIL reason=missing_sum name=RusticDL-macos-arm64.dmg\n",
+        )
+
+    def test_extra_file_prints_exact_unexpected_asset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_required_files(tmp)
+            write_sha256sums(tmp)
+            with open(os.path.join(tmp, "extra.bin"), "w", encoding="utf-8") as fh:
+                fh.write("y\n")
+            result = self.run_cli(tmp)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(
+            result.stdout,
+            "PUBLISH_FAIL reason=unexpected_asset name=extra.bin\n",
         )
 
 

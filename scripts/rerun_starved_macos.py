@@ -14,8 +14,11 @@ import os
 import subprocess
 import sys
 
+# CI macOS jobs, including Seed (ci/speed, master push). GitHub names the
+# reusable-workflow macOS job with the caller prefix.
 MACOS_JOB_NAMES = (
     "Rust (macOS)",
+    "Seed release cache (macOS)",
     "Stable release dry run / Build release (macOS)",
 )
 NOT_ACQUIRED = (
