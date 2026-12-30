@@ -140,6 +140,9 @@ jobs:
           set -euo pipefail
           cp scripts/stable-release.py "${RUNNER_TEMP}/stable-release.py"
           test -s "${RUNNER_TEMP}/stable-release.py"
+          # Dry run checks out the nightly SHA next; keep the install helper from this workflow.
+          cp scripts/ci_install_cargo_packager.sh "${RUNNER_TEMP}/ci_install_cargo_packager.sh"
+          test -s "${RUNNER_TEMP}/ci_install_cargo_packager.sh"
           if command -v python3 >/dev/null 2>&1; then
             echo "PY=python3" >> "$GITHUB_ENV"
           elif command -v python >/dev/null 2>&1; then
@@ -217,7 +220,7 @@ jobs:
 
       - name: Install cargo-packager
         shell: bash
-        run: bash scripts/ci_install_cargo_packager.sh
+        run: bash "${RUNNER_TEMP}/ci_install_cargo_packager.sh"
 
       - name: Build browser extension
         working-directory: apps/extension
@@ -225,8 +228,34 @@ jobs:
           npm ci
           npm run build
 
+      - name: Skip packager rebuild in CI
+        # The nightly SHA's Cargo.toml still always rebuilds. CI already built
+        # release binaries; local `cargo packager` is unchanged.
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PY" - <<'PY'
+          from pathlib import Path
+          import re
+          path = Path("Cargo.toml")
+          text = path.read_text(encoding="utf-8")
+          new, n = re.subn(
+              r'^before-packaging-command = ".*"$',
+              'before-packaging-command = "echo CARGO_PACKAGER_SKIP_BUILD"',
+              text,
+              count=1,
+              flags=re.M,
+          )
+          if n != 1:
+              raise SystemExit(f"PACKAGER_HOOK_PATCH_FAIL count={n}")
+          path.write_text(new, encoding="utf-8")
+          print("PACKAGER_HOOK_SKIPPED")
+          PY
+
       - name: Package release assets
         shell: pwsh
+        env:
+          CARGO_PACKAGER_SKIP_BUILD: "1"
         run: |
           $ErrorActionPreference = "Stop"
           powershell -ExecutionPolicy Bypass -File scripts/package-release-assets.ps1

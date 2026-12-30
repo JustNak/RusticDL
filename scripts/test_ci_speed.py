@@ -53,11 +53,14 @@ class PackagerSkip(unittest.TestCase):
 
 class Caches(unittest.TestCase):
     def test_cargo_packager_cache_key_includes_version_and_os(self) -> None:
-        for path in (NIGHTLY, STABLE):
-            text = read(path)
+        nightly = read(NIGHTLY)
+        stable = read(STABLE)
+        for text in (nightly, stable):
             self.assertIn("cargo-packager-0.11.8-${{ runner.os }}-${{ runner.arch }}", text)
             self.assertIn("~/.cargo/bin/cargo-packager", text)
-            self.assertIn("scripts/ci_install_cargo_packager.sh", text)
+        self.assertIn("scripts/ci_install_cargo_packager.sh", nightly)
+        self.assertIn("${RUNNER_TEMP}/ci_install_cargo_packager.sh", stable)
+        self.assertIn("PACKAGER_HOOK_SKIPPED", stable)
 
     def test_playwright_cache_uses_lockfile_version(self) -> None:
         text = read(CI)
