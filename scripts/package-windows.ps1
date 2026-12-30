@@ -33,7 +33,12 @@ if (-not (Test-CargoPackager)) {
   cargo install cargo-packager --locked --version $PackagerVersion
 }
 
-if (-not $SkipBuild) {
+if ($SkipBuild) {
+  # cargo-packager 0.11.8 always runs before-packaging-command. CI already
+  # built the release binaries; skip the second cargo build.
+  Write-Host "CARGO_PACKAGER_SKIP_BUILD=1 (SkipBuild)"
+  $env:CARGO_PACKAGER_SKIP_BUILD = "1"
+} else {
   Write-Host "Building release binaries..."
   cargo build --release -p rusticdl -p rusticdl-updater -p rusticdl-native-host
 }

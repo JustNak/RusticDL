@@ -4,7 +4,11 @@ on:
   push:
     branches: [master, main]
   pull_request:
-    branches: [master, main]
+    branches: [master, main, ci/reliability]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -185,6 +189,53 @@ jobs:
           name: rusticdl-macos-arm64
           path: dist-release/RusticDL-macos-arm64.tar.gz
 
+  seed-release-cache:
+    name: Seed release cache (${{ matrix.name }})
+    # Dry-run rust-cache is prefix-key stable-release / shared-key release.
+    # GitHub only restores default-branch caches on PRs, so master push saves it.
+    if: github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: Linux
+            os: ubuntu-latest
+          - name: macOS
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libstdc++6 g++ libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.89.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        env:
+          # rust-cache hashes every RUST* env; keep the real stamp on the build, not the key.
+          RUSTICDL_VERSION: "cache-key"
+        with:
+          prefix-key: stable-release
+          shared-key: release
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Build release profile
+        run: cargo build --release -p rusticdl -p rusticdl-native-host -p rusticdl-updater
+
   extension:
     name: Extension
     runs-on: ubuntu-latest
@@ -236,9 +287,28 @@ jobs:
         working-directory: apps/extension
         run: npm run build
 
+      - name: Playwright version from lockfile
+        id: playwright
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c "import json; print(json.load(open('apps/extension/package-lock.json'))['packages']['node_modules/playwright']['version'])")
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "PLAYWRIGHT_LOCKFILE_VERSION=$ver"
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
+
+      - name: Install Playwright OS deps
+        working-directory: apps/extension
+        run: npx playwright install-deps chromium
+
       - name: Install Playwright Chromium
         working-directory: apps/extension
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install chromium
 
       - name: Run extension capture matrix
         run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" .cursor/skills/verify-rusticdl/scripts/prove-extension-capture.sh
@@ -278,7 +348,11 @@ jobs:
             scripts/test_rerun_starved_macos.py \
             scripts/test_ci_nightly_pins.py \
             scripts/test_nightly_publish.py \
+            scripts/test_rust_cache_env_key.py \
+            scripts/test_ci_speed.py \
             2>&1 | tee "$RUNNER_TEMP/unittest.txt"
+          python3 scripts/rust_cache_env_key.py --prove | tee "$RUNNER_TEMP/rust-cache-env-key.txt"
+          grep -F -x "RUST_CACHE_ENV_KEY_STABLE" "$RUNNER_TEMP/rust-cache-env-key.txt"
           # At least 5 tests must have run, and all of them must be OK
           # (unittest prints "OK (skipped=N)" when live gh tests are skipped).
           grep -E -x 'Ran ([5-9]|[1-9][0-9]+) tests? in .*' "$RUNNER_TEMP/unittest.txt"
