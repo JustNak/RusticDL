@@ -1,0 +1,34 @@
+{
+  "tagName": "v0.4.0-nightly.20261223081100",
+  "isDraft": false,
+  "isPrerelease": true,
+  "assets": [
+    {
+      "name": "extension-chromium.zip"
+    },
+    {
+      "name": "extension-firefox.zip"
+    },
+    {
+      "name": "RusticDL-full-windows-x64.zip"
+    },
+    {
+      "name": "RusticDL-linux-x64.tar.gz"
+    },
+    {
+      "name": "RusticDL-macos-arm64.dmg"
+    },
+    {
+      "name": "RusticDL-macos-arm64.tar.gz"
+    },
+    {
+      "name": "RusticDL-windows-x64-setup.exe"
+    },
+    {
+      "name": "RusticDL-windows-x64.zip"
+    },
+    {
+      "name": "SHA256SUMS"
+    }
+  ]
+}

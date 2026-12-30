@@ -1,0 +1,36 @@
+# Rerun a failed CI run once when the only unsuccessful jobs are macOS jobs
+# cancelled without a runner. Ids come through env, not the shell.
+name: Rerun starved macOS
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: none
+
+jobs:
+  rerun:
+    name: Rerun starved macOS jobs
+    if: >-
+      github.repository == 'JustNak/RusticDL' &&
+      github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      # Default branch is this repo's master, not the triggering PR, so the script is trusted.
+      - name: Checkout default-branch helper
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Rerun failed jobs when every unsuccessful job is starved macOS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_RUN_ID: ${{ github.event.workflow_run.id }}
+          TARGET_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: python3 scripts/rerun_starved_macos.py

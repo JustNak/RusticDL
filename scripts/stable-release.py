@@ -49,6 +49,20 @@ OS_ARTIFACTS = {
     "linux": LINUX_ARTIFACTS,
     "macos": MACOS_ARTIFACTS,
 }
+# Published GitHub Release names (nightly and stable). One list for the
+# completeness check: per-OS upload names plus the merged SHA256SUMS file.
+REQUIRED_RELEASE_ASSETS = WINDOWS_ARTIFACTS + LINUX_ARTIFACTS + MACOS_ARTIFACTS + (
+    "SHA256SUMS",
+)
+# GNU SHA256SUMS lists these four only (zips are not hashed; docs/releases.md).
+CHECKSUMMED_RELEASE_ASSETS = (
+    "RusticDL-linux-x64.tar.gz",
+    "RusticDL-windows-x64-setup.exe",
+    "RusticDL-macos-arm64.tar.gz",
+    "RusticDL-macos-arm64.dmg",
+)
+# GNU sha256sum text mode (two spaces) or binary mode (space + asterisk).
+SHA256SUMS_LINE = re.compile(r"^([0-9a-f]{64}) [ *](.+)$")
 OS_CHECKSUMMED_ASSET = {
     "windows": "RusticDL-windows-x64-setup.exe",
     "linux": "RusticDL-linux-x64.tar.gz",
@@ -880,6 +894,78 @@ def merge_manifest(args: argparse.Namespace) -> None:
             handle.write("```\n")
 
 
+def missing_release_assets(present: set[str]) -> tuple[str, ...]:
+    return tuple(name for name in REQUIRED_RELEASE_ASSETS if name not in present)
+
+
+def _publish_fail(reason: str) -> None:
+    print(f"PUBLISH_FAIL {reason}", flush=True)
+    sys.exit(1)
+
+
+def _named_reasons(reason: str, names: tuple[str, ...]) -> str:
+    return reason + " " + " ".join(f"name={name}" for name in names)
+
+
+def parse_sha256sums_names(text: str) -> tuple[str, ...] | None:
+    """Hashed filenames from a GNU SHA256SUMS file, or None if any line is invalid."""
+    raw = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = raw.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    names: list[str] = []
+    for line in lines:
+        match = SHA256SUMS_LINE.fullmatch(line)
+        if not match:
+            return None
+        names.append(match.group(2))
+    return tuple(names)
+
+
+def check_release_assets(directory: str) -> None:
+    """Fail closed unless publish-assets is exactly the required files plus a complete SHA256SUMS."""
+    if not os.path.isdir(directory):
+        _publish_fail(f"reason=assets_dir path={directory}")
+    entries = tuple(sorted(os.listdir(directory)))
+    extra = tuple(name for name in entries if name not in REQUIRED_RELEASE_ASSETS)
+    if extra:
+        _publish_fail(_named_reasons("reason=unexpected_asset", extra))
+    present = {
+        name
+        for name in entries
+        if os.path.isfile(os.path.join(directory, name))
+    }
+    missing = missing_release_assets(present)
+    if missing:
+        _publish_fail(_named_reasons("reason=missing_asset", missing))
+    sums_path = os.path.join(directory, "SHA256SUMS")
+    with open(sums_path, encoding="utf-8") as handle:
+        parsed = parse_sha256sums_names(handle.read())
+    if parsed is None:
+        _publish_fail("reason=invalid_sum file=SHA256SUMS")
+    counts: dict[str, int] = {}
+    for name in parsed:
+        counts[name] = counts.get(name, 0) + 1
+    unexpected_sum = tuple(
+        name for name in parsed if name not in CHECKSUMMED_RELEASE_ASSETS
+    )
+    if unexpected_sum:
+        _publish_fail(
+            _named_reasons("reason=unexpected_sum", tuple(dict.fromkeys(unexpected_sum)))
+        )
+    duplicate_sum = tuple(
+        name for name in CHECKSUMMED_RELEASE_ASSETS if counts.get(name, 0) > 1
+    )
+    if duplicate_sum:
+        _publish_fail(_named_reasons("reason=duplicate_sum", duplicate_sum))
+    missing_sum = tuple(
+        name for name in CHECKSUMMED_RELEASE_ASSETS if counts.get(name, 0) != 1
+    )
+    if missing_sum:
+        _publish_fail(_named_reasons("reason=missing_sum", missing_sum))
+    print("ASSETS_OK " + " ".join(REQUIRED_RELEASE_ASSETS), flush=True)
+
+
 def publish_gate(dry_run: str, publish: str, release_tag: str, commit: str) -> None:
     result = git_cmd(["rev-parse", "HEAD"])
     head = result.stdout.strip() if result.returncode == 0 else ""
@@ -995,6 +1081,9 @@ def build_parser() -> argparse.ArgumentParser:
     merge.add_argument("--commit", required=True)
     merge.add_argument("--os", action="append", choices=("windows", "linux", "macos"))
     merge.add_argument("--sums")
+
+    assets = sub.add_parser("check-assets")
+    assets.add_argument("--dir", required=True)
     return parser
 
 
@@ -1030,6 +1119,8 @@ def main(argv: list[str]) -> None:
         write_manifest(args)
     elif args.command == "merge":
         merge_manifest(args)
+    elif args.command == "check-assets":
+        check_release_assets(args.dir)
     else:
         fail("reason=bad_command")
 

@@ -146,6 +146,8 @@ jobs:
     name: Build nightly (macOS)
     needs: decide
     if: github.repository == 'JustNak/RusticDL' && github.ref == 'refs/heads/master' && needs.decide.result == 'success' && needs.decide.outputs.skip != 'true'
+    # Cold nightly macOS (no cache hits so far); 40m so a slow release is not killed. Bounds execution, not the 900s queue cancel.
+    timeout-minutes: 40
     runs-on: macos-latest
     env:
       RUSTICDL_VERSION: ${{ needs.decide.outputs.version }}
@@ -254,14 +256,13 @@ jobs:
     name: Publish nightly release
     needs: [decide, release-windows, release-linux, release-macos]
     if: >-
-      always() &&
       github.repository == 'JustNak/RusticDL' &&
       github.ref == 'refs/heads/master' &&
       needs.decide.result == 'success' &&
       needs.decide.outputs.skip != 'true' &&
-      (needs.release-windows.result == 'success' ||
-       needs.release-linux.result == 'success' ||
-       needs.release-macos.result == 'success')
+      needs.release-windows.result == 'success' &&
+      needs.release-linux.result == 'success' &&
+      needs.release-macos.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -308,6 +309,11 @@ jobs:
           done
           (cd publish-assets && sha256sum -c SHA256SUMS)
           ls -la publish-assets
+
+      - name: Require complete nightly assets
+        run: |
+          set -euo pipefail
+          python3 scripts/stable-release.py check-assets --dir publish-assets
 
       - name: Create nightly GitHub Release
         uses: softprops/action-gh-release@v2
@@ -367,6 +373,10 @@ jobs:
           fi
           for old in "${old_tags[@]}"; do
             [ -z "$old" ] && continue
+            if [ "$(python3 scripts/ci_nightly_pins.py is-pinned "$old")" = "true" ]; then
+              echo "Keeping pinned nightly ${old}"
+              continue
+            fi
             echo "Deleting old nightly ${old}"
             gh release delete "$old" --yes --cleanup-tag
           done
