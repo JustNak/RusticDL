@@ -1,22 +1,23 @@
 //! RusticDL Updater — dedicated process that applies an update and relaunches the app.
 //! Invoked by the main app after the user clicks Update:
-//! 1. Show a small progress window.
-//! 2. Download the NSIS setup (or use a local path).
-//! 4. Run the installer silently (`/S`, no `/R` — we own relaunch).
+//! 1. Show a sleek, RusticDL-themed progress card.
+//! 2. Download & verify the update package (or validate a local path).
+//! 3. Close any running RusticDL + native-host processes and verify files are unlocked.
+//! 4. Run the installer silently (`/S /D=<install_dir>`, no `/R` — we own relaunch).
+//! 5. Relaunch RusticDL cleanly once after installation completes.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod args;
 mod download;
 mod install;
-#[path = "../../../src/updater/private_dir.rs"]
-mod private_dir;
 mod process;
 mod ui;
 mod work;
 
 use args::UpdaterArgs;
-use work::{run_update, UpdateOutcome};
+use ui::UiConfig;
+use work::{init_log, log_line, run_update, UpdateOutcome};
 
 const EXIT_OK: i32 = 0;
 const EXIT_BAD_ARGS: i32 = 1;
@@ -52,15 +53,26 @@ fn main() {
         std::process::exit(EXIT_ALREADY_RUNNING);
     }
 
-    let title = match &args.to_version {
-        Some(v) if !v.is_empty() => format!("Updating RusticDL to v{v}…"),
-        _ => "Updating RusticDL…".to_string(),
+    init_log(&args);
+
+    let version_badge =
+        format_version_badge(args.from_version.as_deref(), args.to_version.as_deref());
+    let config = UiConfig {
+        title: "Updating RusticDL".to_string(),
+        version_badge,
+        release_page: args.release_page.clone(),
+        theme_hint: args.theme.clone(),
+        accent_hint: args.accent.clone(),
     };
 
-    let outcome = ui::run_with_progress_window(&title, {
-        let args = args.clone();
-        move |progress| run_update(&args, progress)
-    });
+    let outcome = ui::run_with_progress_window(
+        &config,
+        {
+            let args = args.clone();
+            move |progress| run_update(&args, progress)
+        },
+        |outcome| outcome.error_message(),
+    );
 
     let code = match outcome {
         UpdateOutcome::Success => EXIT_OK,
@@ -71,24 +83,20 @@ fn main() {
     };
 
     if let Some(message) = outcome.error_message() {
+        log_line(&format!("finished with error (exit={code}): {message}"));
         eprintln!("RusticDL Updater: {message}");
-        #[cfg(windows)]
+        // On Windows, the error was already shown in the themed updater card before
+        // the window closed. Relaunch the existing app if it is still intact so the
+        // user is not left without RusticDL after a cancelled/failed update.
+        if matches!(
+            outcome,
+            UpdateOutcome::DownloadFailed(_) | UpdateOutcome::InstallFailed(_)
+        ) && args.app_exe.is_file()
         {
-            let release = args.release_page.as_deref();
-            ui::show_error_message("RusticDL Updater", &message, release);
-            if matches!(
-                outcome,
-                UpdateOutcome::DownloadFailed(_)
-                    | UpdateOutcome::InstallFailed(_)
-                    | UpdateOutcome::RelaunchFailed(_)
-            ) {
-                let _ = install::relaunch_app(&args.app_exe);
-            }
+            let _ = install::relaunch_app(&args.app_exe);
         }
-        #[cfg(not(windows))]
-        {
-            let _ = message;
-        }
+    } else {
+        log_line("finished successfully (exit=0)");
     }
 
     std::process::exit(code);
@@ -101,6 +109,25 @@ fn validate_sha256_args(args: &UpdaterArgs) -> Result<(), String> {
         download::require_expected_sha256(args.expected_sha256.as_deref())?;
     }
     Ok(())
+}
+
+fn format_version_badge(from: Option<&str>, to: Option<&str>) -> Option<String> {
+    fn clean(v: &str) -> &str {
+        let t = v.trim();
+        let t = t
+            .strip_prefix('v')
+            .or_else(|| t.strip_prefix('V'))
+            .unwrap_or(t);
+        t.trim()
+    }
+    match (
+        from.map(clean).filter(|s| !s.is_empty()),
+        to.map(clean).filter(|s| !s.is_empty()),
+    ) {
+        (Some(f), Some(t)) if f != t => Some(format!("v{f}  →  v{t}")),
+        (_, Some(t)) => Some(format!("v{t}")),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -121,7 +148,7 @@ mod tests {
 
     #[test]
     fn malformed_expected_sha256_is_rejected_before_the_lock() {
-        let args = UpdaterArgs::parse([
+        let err = UpdaterArgs::parse([
             "--app-exe",
             "rusticdl.exe",
             "--download-url",
@@ -129,11 +156,27 @@ mod tests {
             "--expected-sha256",
             "abcd",
         ])
-        .unwrap();
-        let err = validate_sha256_args(&args).expect_err("short hash");
+        .expect_err("short hash");
         assert_eq!(
             err,
             "Update SHA-256 must be 64 hex characters. Refuse to install an unverified archive."
         );
+    }
+
+    #[test]
+    fn version_badge_formats_cleanly() {
+        assert_eq!(
+            format_version_badge(Some("0.3.7"), Some("0.3.8")).as_deref(),
+            Some("v0.3.7  →  v0.3.8")
+        );
+        assert_eq!(
+            format_version_badge(Some("v0.3.7"), Some("v0.3.8")).as_deref(),
+            Some("v0.3.7  →  v0.3.8")
+        );
+        assert_eq!(
+            format_version_badge(None, Some("0.3.8")).as_deref(),
+            Some("v0.3.8")
+        );
+        assert_eq!(format_version_badge(None, None), None);
     }
 }

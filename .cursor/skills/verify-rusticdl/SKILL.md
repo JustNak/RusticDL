@@ -93,7 +93,7 @@ Harness name: **control-rusticdl** (scripts under `.cursor/skills/verify-rusticd
 .cursor/skills/verify-rusticdl/scripts/ui.sh focus
 .cursor/skills/verify-rusticdl/scripts/ui.sh click-add-download
 .cursor/skills/verify-rusticdl/scripts/ui.sh click-start-download
-.cursor/skills/verify-rusticdl/scripts/ui.sh click-sidebar 'Settings'
+.cursor/skills/verify-rusticdl/scripts/ui.sh open-brand-menu
 .cursor/skills/verify-rusticdl/scripts/screenshot.sh home.png
 ```
 
@@ -104,7 +104,8 @@ Stable handles (prefer these over raw coordinates):
 | Window title `RusticDL` | Main window |
 | Button label `Add download` | Title bar |
 | Dialog title `Add download` / button `Start download` | Add dialog |
-| Sidebar labels `All downloads`, `Active`, `Completed`, `Failed`, `Settings`, `About` | Left nav |
+| Sidebar labels `All downloads`, `Active`, `Completed`, `Failed` | Left nav |
+| Brand menu items `Settings…`, `About RusticDL…` | Logo button at the top of the sidebar (`ui.sh open-brand-menu`) |
 | Search placeholder `Search name, URL, or path…` | Title bar (`/` focuses it) |
 | Shortcut Ctrl+N | Open add dialog (when no text field focused) |
 | Shortcut Ctrl+, | Open Settings |

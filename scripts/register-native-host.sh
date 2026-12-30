@@ -88,7 +88,11 @@ EOF
   exit 1
 fi
 
-HOST_BINARY_PATH="$(readlink -f "$HOST_BINARY_PATH")"
+resolve_path() {
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+HOST_BINARY_PATH="$(resolve_path "$HOST_BINARY_PATH")"
 if [ ! -x "$HOST_BINARY_PATH" ]; then
   chmod +x "$HOST_BINARY_PATH" || true
 fi
@@ -96,7 +100,7 @@ fi
 if [ -z "$INSTALL_ROOT" ]; then
   INSTALL_ROOT="$(dirname "$HOST_BINARY_PATH")"
 fi
-INSTALL_ROOT="$(readlink -f "$INSTALL_ROOT")"
+INSTALL_ROOT="$(resolve_path "$INSTALL_ROOT")"
 
 if [ -z "$DESKTOP_BINARY_PATH" ]; then
   for candidate in \
@@ -105,7 +109,7 @@ if [ -z "$DESKTOP_BINARY_PATH" ]; then
     "$workspace_root/target/release/rusticdl"
   do
     if [ -f "$candidate" ]; then
-      DESKTOP_BINARY_PATH="$(readlink -f "$candidate")"
+      DESKTOP_BINARY_PATH="$(resolve_path "$candidate")"
       break
     fi
   done
@@ -142,7 +146,12 @@ Path(output).write_text(text, encoding="utf-8")
 PY
 }
 
-manifest_root="$INSTALL_ROOT/native-messaging"
+os_name="$(uname -s)"
+if [ "$os_name" = "Darwin" ]; then
+  manifest_root="$HOME/Library/Application Support/RusticDL/native-messaging"
+else
+  manifest_root="$INSTALL_ROOT/native-messaging"
+fi
 mkdir -p "$manifest_root"
 chromium_manifest="$manifest_root/${HOST_NAME}.chrome.json"
 edge_manifest="$manifest_root/${HOST_NAME}.edge.json"
@@ -155,27 +164,6 @@ write_manifest "$template_root/edge.template.json" "$edge_manifest" \
 write_manifest "$template_root/firefox.template.json" "$firefox_manifest" \
   "$HOST_BINARY_PATH" "$CHROMIUM_ID" "$EDGE_ID" "$FIREFOX_ID"
 
-config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
-chromium_dirs=(
-  "google-chrome"
-  "google-chrome-beta"
-  "google-chrome-unstable"
-  "google-chrome-for-testing"
-  "chromium"
-  "BraveSoftware/Brave-Browser"
-  "vivaldi"
-)
-edge_dirs=(
-  "microsoft-edge"
-  "microsoft-edge-beta"
-  "microsoft-edge-dev"
-)
-firefox_dirs=(
-  "$HOME/.mozilla/native-messaging-hosts"
-  "$HOME/.librewolf/native-messaging-hosts"
-  "$HOME/.waterfox/native-messaging-hosts"
-)
-
 install_copy() {
   local src="$1"
   local dest_dir="$2"
@@ -183,15 +171,68 @@ install_copy() {
   cp -f "$src" "$dest_dir/${HOST_NAME}.json"
 }
 
-for rel in "${chromium_dirs[@]}"; do
-  install_copy "$chromium_manifest" "$config_home/$rel/NativeMessagingHosts"
-done
-for rel in "${edge_dirs[@]}"; do
-  install_copy "$edge_manifest" "$config_home/$rel/NativeMessagingHosts"
-done
-for dest in "${firefox_dirs[@]}"; do
-  install_copy "$firefox_manifest" "$dest"
-done
+if [ "$os_name" = "Darwin" ]; then
+  app_support="$HOME/Library/Application Support"
+  chromium_dirs=(
+    "Google/Chrome"
+    "Google/Chrome Beta"
+    "Google/Chrome Canary"
+    "Google/Chrome for Testing"
+    "Chromium"
+    "BraveSoftware/Brave-Browser"
+    "Vivaldi"
+    "Arc/User Data"
+  )
+  edge_dirs=(
+    "Microsoft Edge"
+    "Microsoft Edge Beta"
+    "Microsoft Edge Dev"
+  )
+  firefox_dirs=(
+    "$app_support/Mozilla/NativeMessagingHosts"
+    "$app_support/LibreWolf/NativeMessagingHosts"
+    "$app_support/Waterfox/NativeMessagingHosts"
+  )
+  for rel in "${chromium_dirs[@]}"; do
+    install_copy "$chromium_manifest" "$app_support/$rel/NativeMessagingHosts"
+  done
+  for rel in "${edge_dirs[@]}"; do
+    install_copy "$edge_manifest" "$app_support/$rel/NativeMessagingHosts"
+  done
+  for dest in "${firefox_dirs[@]}"; do
+    install_copy "$firefox_manifest" "$dest"
+  done
+else
+  config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+  chromium_dirs=(
+    "google-chrome"
+    "google-chrome-beta"
+    "google-chrome-unstable"
+    "google-chrome-for-testing"
+    "chromium"
+    "BraveSoftware/Brave-Browser"
+    "vivaldi"
+  )
+  edge_dirs=(
+    "microsoft-edge"
+    "microsoft-edge-beta"
+    "microsoft-edge-dev"
+  )
+  firefox_dirs=(
+    "$HOME/.mozilla/native-messaging-hosts"
+    "$HOME/.librewolf/native-messaging-hosts"
+    "$HOME/.waterfox/native-messaging-hosts"
+  )
+  for rel in "${chromium_dirs[@]}"; do
+    install_copy "$chromium_manifest" "$config_home/$rel/NativeMessagingHosts"
+  done
+  for rel in "${edge_dirs[@]}"; do
+    install_copy "$edge_manifest" "$config_home/$rel/NativeMessagingHosts"
+  done
+  for dest in "${firefox_dirs[@]}"; do
+    install_copy "$firefox_manifest" "$dest"
+  done
+fi
 
 if [ "$QUIET" -eq 1 ]; then
   echo "Registered RusticDL Backend: $HOST_NAME"

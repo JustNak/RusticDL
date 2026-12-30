@@ -31,5 +31,5 @@ Preconditions:
 ## Gotchas
 
 - Empty filters show the empty-cube illustration, not an error — seed data before asserting rows.
-- `Settings` is also in the sidebar; choosing it leaves the queue chrome (search / Add download hide). Leave Settings before asserting queue filters.
+- Settings opens from the brand menu or Ctrl+, (it is not a sidebar row); entering it leaves the queue chrome (search / Add download hide). Leave Settings before asserting queue filters.
 - Collapsing All downloads hides type rows; expand it again if type filters are missing.

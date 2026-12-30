@@ -21,6 +21,7 @@ import {
   isWeakCaptureExtension,
   shouldSkipAppOwnedDownloadOrigin,
 } from './captureFilter';
+import { lookupDownloadAttrHint } from './chromiumCapture';
 import browser from './browser';
 
 /** XHR is noisy; only intercept when the body is clearly a large file. */
@@ -69,6 +70,7 @@ export {
   CAPTURE_SESSION_TTL_MS,
   RESTORE_SKIP_TTL_MS,
   handoffUrlForCapturedDownload,
+  hasProvenMinBytes,
   httpOrigin,
   isEphemeralSignedUrl,
   isPreviewableDownload,
@@ -84,36 +86,68 @@ export {
   shouldCaptureDownloadItem,
   shouldPauseDownloadItem,
   shouldSkipAppOwnedDownloadOrigin,
+  shouldWaitForDownloadName,
   shouldWaitForDownloadSize,
   urlIsClaimed,
 } from './captureFilter';
 
 const DOWNLOAD_MIME = new Set([
   'application/zip',
+  'application/x-zip',
   'application/x-zip-compressed',
   'application/pdf',
   'application/octet-stream',
+  'binary/octet-stream',
+  'application/force-download',
+  'application/x-download',
+  'application/download',
   'application/x-msdownload',
   'application/x-msi',
+  'application/x-ms-installer',
+  'application/x-executable',
+  'application/x-dosexec',
+  'application/vnd.microsoft.portable-executable',
+  'application/x-mach-binary',
+  'application/x-elf',
+  'application/x-appimage',
+  'application/vnd.appimage',
   'application/gzip',
+  'application/x-gzip',
+  'application/x-compressed',
+  'application/x-7z',
   'application/x-7z-compressed',
+  'application/x-rar',
   'application/x-rar-compressed',
   'application/vnd.rar',
   'application/x-tar',
   'application/x-bzip2',
   'application/x-xz',
+  'application/zstd',
+  'application/x-zstd',
+  'application/x-lzma',
+  'application/x-lzip',
+  'application/x-lz4',
+  'application/vnd.ms-cab-compressed',
   'application/java-archive',
   'application/vnd.android.package-archive',
   'application/x-iso9660-image',
+  'application/x-cd-image',
+  'application/x-raw-disk-image',
   'application/x-apple-diskimage',
   'application/x-debian-package',
   'application/x-redhat-package-manager',
+  'application/x-bittorrent',
+  'application/epub+zip',
+  'application/x-mobipocket-ebook',
   'application/vnd.ms-excel',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'application/vnd.ms-powerpoint',
   'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.oasis.opendocument.text',
+  'application/vnd.oasis.opendocument.spreadsheet',
+  'application/vnd.oasis.opendocument.presentation',
 ]);
 
 /** MIME types that are almost never intentional file downloads. */
@@ -173,9 +207,9 @@ function contentDisposition(headers: FirefoxWebRequestHeader[] | undefined): str
 
 function contentLength(headers: FirefoxWebRequestHeader[] | undefined): number | undefined {
   const raw = headerValue(headers, 'content-length');
-  if (!raw) return undefined;
+  if (raw == null || raw.trim() === '') return undefined;
   const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
 }
 
 export function basenameFromUrl(url: string): string | undefined {
@@ -267,7 +301,7 @@ export function firefoxWebRequestDownloadCandidate(
     return null;
   }
 
-  // Navigation / plugin / opaque "other", plus large XHR file-host CDNs.
+  // Navigation / iframe / plugin / opaque "other", plus large XHR file-host CDNs.
   // Tiny XHR (suggestqueries, stats) is rejected later by size + MIME.
   const resourceType = (details.type ?? '').toLowerCase();
   if (
@@ -280,7 +314,6 @@ export function firefoxWebRequestDownloadCandidate(
       'websocket',
       'ping',
       'csp_report',
-      'sub_frame',
       'imageset',
       'web_manifest',
       'speculative',
@@ -294,9 +327,10 @@ export function firefoxWebRequestDownloadCandidate(
   const mime = contentType(headers);
   const totalBytes = contentLength(headers);
   const dispositionName = filenameFromContentDisposition(disposition);
+  const attrName = lookupDownloadAttrHint(url);
   const urlName = basenameFromUrl(url);
-  // Prefer server-provided disposition name; URL basename is a weaker signal.
-  const filename = dispositionName ?? urlName;
+  // Prefer server-provided disposition name, then <a download>, then URL basename.
+  const filename = dispositionName ?? attrName ?? urlName;
   const ext = extensionOf(filename);
   const captured = new Set(settings.capturedFileExtensions.map((e) => e.toLowerCase()));
   const ignored = new Set(
@@ -310,9 +344,10 @@ export function firefoxWebRequestDownloadCandidate(
   // Weak data extensions (csv/json/…) must never count as a "strong" filename.
   const strongExt = Boolean(ext && captured.has(ext) && !isWeakCaptureExtension(ext));
   const strongMime = DOWNLOAD_MIME.has(mime);
-  // Present but non-captured extension is a veto for MIME-only capture (e.g. f.txt + octet-stream).
+  // Present but non-captured extension is a veto for non-attachment MIME-only capture.
   const knownNonCapturedExt = Boolean(ext && !captured.has(ext));
   const isMainFrame = resourceType === 'main_frame';
+  const isSubFrame = resourceType === 'sub_frame';
   const isXhr = resourceType === 'xmlhttprequest';
   const isObject = resourceType === 'object';
   const navType = isMainFrame || isObject || resourceType === 'other';
@@ -332,8 +367,8 @@ export function firefoxWebRequestDownloadCandidate(
     return null;
   }
 
-  // Tiny bodies are wait-page stubs / trackers, even with a .rar filename.
-  if (totalBytes != null && totalBytes > 0 && totalBytes < MIN_CAPTURE_BYTES) {
+  // Tiny or 0-byte bodies are wait-page stubs / trackers, even with a .rar filename.
+  if (totalBytes != null && totalBytes < MIN_CAPTURE_BYTES) {
     return null;
   }
 
@@ -365,10 +400,20 @@ export function firefoxWebRequestDownloadCandidate(
     }
   }
 
-  // In-page PDF/Office viewers (PDF.js / <embed>, chat previews). A file-host
-  // XHR of one of these still needs attachment; archives are handled above.
+  // Inline PDFs render in Firefox's built-in PDF.js viewer unless the server
+  // explicitly marks Content-Disposition: attachment. Never hijack PDF viewing.
+  const isInlinePdf =
+    !hasAttachment
+    && (mime === 'application/pdf' || (ext === 'pdf' && (!mime || mime === 'application/pdf')));
+  if (isInlinePdf) {
+    return null;
+  }
+
+  // In-page Office viewers (chat previews, embeds, iframes). Direct main_frame
+  // navigations to .docx/.xlsx/.pptx still download because browsers cannot
+  // render them inline.
   if (
-    (isXhr || isObject) &&
+    (isXhr || isObject || isSubFrame) &&
     isPreviewableDownload(ext, mime) &&
     !hasAttachment
   ) {
@@ -381,10 +426,10 @@ export function firefoxWebRequestDownloadCandidate(
   // `Content-Disposition: attachment; filename=f.txt` is not enough, even with octet-stream.
   if (hasAttachment && strongExt) {
     reason = 'attachment_disposition';
-  } else if (hasAttachment && strongMime && !knownNonCapturedExt) {
+  } else if (hasAttachment && strongMime && !isWeakCaptureExtension(ext)) {
     reason = dispositionName ? 'attachment_disposition' : 'download_mime';
-  } else if (strongMime && (navType || isXhr) && !knownNonCapturedExt) {
-    // Direct navigation / plugin / opaque / large XHR hit on a binary MIME.
+  } else if (strongMime && (navType || isSubFrame || isXhr) && (!knownNonCapturedExt || (captured.size === 0 && !isWeakCaptureExtension(ext)))) {
+    // Direct navigation / hidden iframe / plugin / opaque / large XHR hit on a binary MIME.
     reason = 'download_mime_navigation';
   } else if (strongExt && isMainFrame && dispositionName) {
     // Top-level navigation with disposition filename matching a captured extension.
@@ -539,7 +584,7 @@ type BlockingWebRequest = {
   };
   onBeforeRedirect?: {
     addListener(
-      listener: (details: { url: string; redirectUrl?: string; requestId?: string }) => void,
+      listener: (details: { url: string; redirectUrl?: string; requestId?: string; method?: string; type?: string }) => void,
       filter: { urls: string[]; types?: string[] },
     ): void;
   };

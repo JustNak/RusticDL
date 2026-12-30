@@ -12,3 +12,5 @@ pub use bridge::{
 #[allow(unused_imports)]
 pub use protocol::PROTOCOL_VERSION;
 pub use server::start_ipc_server;
+#[cfg(unix)]
+pub(crate) use server::{connect_verified_unix_socket, ensure_private_socket_dir};

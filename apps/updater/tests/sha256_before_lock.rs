@@ -29,7 +29,12 @@ fn installer_path_bad_sha256_exits_before_lock_and_window() {
             .unwrap_or(0)
     ));
     fs::create_dir_all(&scratch).expect("scratch");
-    let lock_path = scratch.join("rusticdl-updater.lock");
+    // Master's helper lock lives under the private updater dir (XDG_STATE_HOME),
+    // not a shared TMPDIR path.
+    let lock_path = scratch
+        .join("rusticdl")
+        .join("updater")
+        .join("rusticdl-updater.lock");
 
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
@@ -66,6 +71,10 @@ fn installer_path_bad_sha256_exits_before_lock_and_window() {
             .env("TMPDIR", &scratch)
             .env("TMP", &scratch)
             .env("TEMP", &scratch)
+            .env("XDG_STATE_HOME", &scratch)
+            .env("XDG_RUNTIME_DIR", &scratch)
+            .env("XDG_CACHE_HOME", &scratch)
+            .env("HOME", &scratch)
             .output()
             .expect("run updater");
         let stderr = String::from_utf8_lossy(&output.stderr);

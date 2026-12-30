@@ -71,8 +71,15 @@ case "${cmd}" in
     label="${2:?sidebar label required}"
     geom
     # Brand 48 + pt_1 4; type rows 32, queue/settings rows 36, gap 2.
-    # Settings/About sit under flex_1 (bottom pad 12). Settings-sidebar
-    # Back is the first row; categories follow divider + SETTINGS header.
+    # The queue sidebar has no Settings row: `Settings` sends Ctrl+, (the
+    # brand menu also has Settings… and About). Settings-sidebar Back is the
+    # first row; categories follow divider + SETTINGS header.
+    if [[ "${label}" == "Settings" ]]; then
+      xdotool windowactivate --sync "${WID}"
+      xdotool key --clearmodifiers ctrl+comma
+      sleep 0.5
+      exit 0
+    fi
     case "${label}" in
       "All downloads") ry=70 ;;
       Video) ry=106 ;;
@@ -85,18 +92,23 @@ case "${cmd}" in
       Active) ry=346 ;;
       Completed) ry=384 ;;
       Failed) ry=422 ;;
-      Settings) ry=$((GH - 68)) ;;
-      About) ry=$((GH - 30)) ;;
       General) ry=145 ;;
       "Download Engine") ry=183 ;;
       System) ry=221 ;;
       Browser) ry=259 ;;
       Appearance) ry=297 ;;
+      About) ry=335 ;;
       *) echo "Unknown sidebar label: ${label}" >&2; exit 1 ;;
     esac
     # Sidebar is ~220px wide; click mid-label.
     rel_click 110 "${ry}"
     sleep 0.5
+    ;;
+  open-brand-menu)
+    # Logo + RusticDL button in the sidebar brand row (48px tall).
+    geom
+    rel_click 60 24
+    sleep 0.4
     ;;
   click-save-settings)
     geom
@@ -152,7 +164,7 @@ case "${cmd}" in
     sleep 0.5
     ;;
   *)
-    echo "Usage: ui.sh {focus|click-add-download|focus-add-url|click-start-download|click-sidebar <label>|click-save-settings|leave-settings|focus-search|clear-search|submit-dialog|pause-selection|resume-selection|click-window-close|quit}" >&2
+    echo "Usage: ui.sh {focus|click-add-download|focus-add-url|click-start-download|click-sidebar <label>|open-brand-menu|click-save-settings|leave-settings|focus-search|clear-search|submit-dialog|pause-selection|resume-selection|click-window-close|quit}" >&2
     exit 1
     ;;
 esac

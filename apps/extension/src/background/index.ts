@@ -14,13 +14,16 @@ import {
   handleFirefoxHeadersReceivedSync,
   hydrateCaptureSessions,
   onChromiumBeforeSendHeaders,
-  onChromiumDeterminingFilename,
+  onChromiumDeterminingFilenameReady,
   onChromiumHeadersReceived,
+  onDownloadAttrHint,
   onDownloadChanged,
   onDownloadCreated,
   pauseIfLikelyCapture,
 } from './captureCoordinator';
 import {
+  applyDeterminedFilename,
+  DOWNLOAD_REQUEST_TYPES,
   getChromiumDeterminingFilenameApi,
   getChromiumWebRequest,
   REQUEST_AUTH_TYPES,
@@ -49,7 +52,12 @@ import {
   updatePopupState,
 } from './state';
 import type { PopupRequest, PopupStateResponse } from '../shared/messages';
-import { isPopupRequest, isTrustedPopupSender } from './messageGuard';
+import {
+  isDownloadAttrHintMessage,
+  isPopupRequest,
+  isTrustedDownloadAttrHintSender,
+  isTrustedPopupSender,
+} from './messageGuard';
 
 const CONTEXT_MENU_ID = 'download-with-rusticdl';
 /** Periodic desktop connection / queue badge refresh (not appearance sync). */
@@ -210,11 +218,17 @@ async function updateBrowserBadge(state: PopupStateResponse) {
 
 configureCaptureCoordinator({ updateBadge: updateBrowserBadge });
 
-function registerChromiumFilenameHints(): void {
+function registerChromiumFilenameHints(
+  whenReady: Promise<ExtensionIntegrationSettings>,
+): void {
   const webRequest = getChromiumWebRequest();
+  const downloadTypesFilter = {
+    urls: ['http://*/*', 'https://*/*'],
+    types: [...DOWNLOAD_REQUEST_TYPES],
+  };
   webRequest?.onHeadersReceived?.addListener(
     (details) => onChromiumHeadersReceived(details, settingsForSyncCapture()),
-    { urls: ['http://*/*', 'https://*/*'] },
+    downloadTypesFilter,
     ['responseHeaders'],
   );
   if (webRequest?.onBeforeSendHeaders) {
@@ -244,14 +258,22 @@ function registerChromiumFilenameHints(): void {
   webRequest?.onBeforeRedirect?.addListener(
     (details) => {
       if (!details.redirectUrl) return;
-      followCaptureRedirect(details.url, details.redirectUrl);
+      followCaptureRedirect(details.url, details.redirectUrl, undefined, details.method);
     },
-    { urls: ['http://*/*', 'https://*/*'] },
+    downloadTypesFilter,
   );
 
   const determining = getChromiumDeterminingFilenameApi();
   determining?.addListener((item, suggest) => {
-    onChromiumDeterminingFilename(item, suggest, settingsForSyncCapture());
+    const name = applyDeterminedFilename(item, suggest);
+    const settings = settingsForSyncCapture();
+    if (captureSessionsReady() && settings) {
+      onChromiumDeterminingFilenameReady(item, settings, name);
+      return;
+    }
+    void whenReady.then((readySettings) =>
+      onChromiumDeterminingFilenameReady(item, readySettings, name),
+    );
   });
 }
 
@@ -261,9 +283,9 @@ function registerFirefoxWebRequestInterception() {
 
   const filter = {
     urls: ['http://*/*', 'https://*/*'],
-    // xmlhttprequest is included so file-host CDNs (Gofile/Pixeldrain fetch)
-    // can be handed off before they become an uncatchable blob: download.
-    types: ['main_frame', 'object', 'other', 'xmlhttprequest'],
+    // sub_frame catches hidden-iframe downloads; xmlhttprequest catches
+    // file-host CDNs (Gofile/Pixeldrain fetch) before they become blob: saves.
+    types: ['main_frame', 'sub_frame', 'object', 'other', 'xmlhttprequest'],
   };
 
   webRequest.onBeforeRequest?.addListener(
@@ -283,9 +305,9 @@ function registerFirefoxWebRequestInterception() {
   webRequest.onBeforeRedirect?.addListener(
     (details) => {
       if (!details.redirectUrl) return;
-      followCaptureRedirect(details.url, details.redirectUrl, details.requestId);
+      followCaptureRedirect(details.url, details.redirectUrl, details.requestId, details.method);
     },
-    { urls: ['http://*/*', 'https://*/*'] },
+    { urls: ['http://*/*', 'https://*/*'], types: filter.types },
   );
 }
 
@@ -346,8 +368,8 @@ function registerDownloadCaptureListeners(
 ): void {
   // Firefox primary: blocking webRequest. downloads.onCreated is fallback.
   registerFirefoxWebRequestInterception();
-  // Chromium: observe Content-Disposition so handoff is not a URL token.
-  registerChromiumFilenameHints();
+  // Chromium: observe Content-Disposition + HTTP method + onDeterminingFilename.
+  registerChromiumFilenameHints(whenReady);
   if (browser.downloads?.onCreated) {
     browser.downloads.onCreated.addListener((item) => {
       pauseIfLikelyCapture(item, settingsForSyncCapture());
@@ -367,6 +389,12 @@ function registerDownloadCaptureListeners(
 }
 
 browser.runtime.onMessage.addListener((message: unknown, sender) => {
+  if (isDownloadAttrHintMessage(message)) {
+    if (isTrustedDownloadAttrHintSender(sender, browser.runtime.id, message.url)) {
+      onDownloadAttrHint(message.url, message.filename, settingsForSyncCapture());
+    }
+    return undefined;
+  }
   if (!isTrustedPopupSender(sender, browser.runtime.id, browser.runtime.getURL(''))) {
     return undefined;
   }

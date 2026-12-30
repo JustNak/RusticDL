@@ -479,6 +479,14 @@ SectionEnd
         Abort "$(appRunning)"
   ${EndIf}
   app_check_done:
+  ; Best-effort stop browser native messaging host so overwriting it never hits a file lock.
+  nsis_tauri_utils::FindProcess "rusticdl-native-host.exe"
+  Pop $R0
+  ${If} $R0 = 0
+    nsis_tauri_utils::KillProcess "rusticdl-native-host.exe"
+    Pop $R0
+    Sleep 250
+  ${EndIf}
 !macroend
 
 Section Install

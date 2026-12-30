@@ -34,18 +34,31 @@ impl DownloadApp {
             self.show_toast("Progress window is already open.", cx);
             return;
         }
-        if !self.remember_capture_window(open_browser_progress_window(
-            job_id.to_string(),
-            self.ipc.clone(),
-            self.engine.clone(),
-            &self.settings,
+        if !self.remember_capture_window(
+            open_browser_progress_window(
+                job_id.to_string(),
+                self.ipc.clone(),
+                self.engine.clone(),
+                &self.settings,
+                cx,
+            ),
             cx,
-        )) {
+        ) {
             self.show_toast("Could not open the progress window.", cx);
         }
     }
 
-    fn remember_capture_window(&mut self, handle: Option<WindowHandle<Root>>) -> bool {
+    fn prune_closed_capture_windows(&mut self, cx: &mut Context<Self>) {
+        self.capture_windows
+            .retain(|handle| handle.update(cx, |_, _, _| ()).is_ok());
+    }
+
+    fn remember_capture_window(
+        &mut self,
+        handle: Option<WindowHandle<Root>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.prune_closed_capture_windows(cx);
         if let Some(handle) = handle {
             self.capture_windows.push(handle);
             true
@@ -68,13 +81,16 @@ impl DownloadApp {
         let Some(prompt) = self.ipc.claim_next_prompt_for_ui() else {
             return false;
         };
-        self.remember_capture_window(open_browser_prompt_window(
-            prompt,
-            self.ipc.clone(),
-            self.engine.clone(),
-            &self.settings,
+        self.remember_capture_window(
+            open_browser_prompt_window(
+                prompt,
+                self.ipc.clone(),
+                self.engine.clone(),
+                &self.settings,
+                cx,
+            ),
             cx,
-        ))
+        )
     }
 
     fn open_next_browser_progress(&mut self, cx: &mut Context<Self>) -> bool {
@@ -96,13 +112,16 @@ impl DownloadApp {
         let Some(job_id) = self.ipc.take_pending_progress_jobs_n(1).into_iter().next() else {
             return false;
         };
-        self.remember_capture_window(open_browser_progress_window(
-            job_id,
-            self.ipc.clone(),
-            self.engine.clone(),
-            &self.settings,
+        self.remember_capture_window(
+            open_browser_progress_window(
+                job_id,
+                self.ipc.clone(),
+                self.engine.clone(),
+                &self.settings,
+                cx,
+            ),
             cx,
-        ))
+        )
     }
 
     fn open_next_browser_complete(&mut self, cx: &mut Context<Self>) {
@@ -126,13 +145,16 @@ impl DownloadApp {
                     if self.ipc.is_progress_hud_owned(&job_id) || opened {
                         still_watch.push(job_id);
                     } else {
-                        let handle_ok = self.remember_capture_window(open_browser_complete_window(
-                            job,
-                            self.ipc.clone(),
-                            self.engine.clone(),
-                            &self.settings,
+                        let handle_ok = self.remember_capture_window(
+                            open_browser_complete_window(
+                                job,
+                                self.ipc.clone(),
+                                self.engine.clone(),
+                                &self.settings,
+                                cx,
+                            ),
                             cx,
-                        ));
+                        );
                         if !handle_ok {
                             still_watch.push(job_id);
                         } else {

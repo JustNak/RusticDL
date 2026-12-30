@@ -39,10 +39,26 @@ WINDOWS_ARTIFACTS = (
 )
 LINUX_ARTIFACTS = (
     "RusticDL-linux-x64.tar.gz",
-    "SHA256SUMS",
 )
-OS_ARTIFACTS = {"windows": WINDOWS_ARTIFACTS, "linux": LINUX_ARTIFACTS}
-OS_RUNNERS = {"windows": "windows-latest", "linux": "ubuntu-latest"}
+MACOS_ARTIFACTS = (
+    "RusticDL-macos-arm64.dmg",
+    "RusticDL-macos-arm64.tar.gz",
+)
+OS_ARTIFACTS = {
+    "windows": WINDOWS_ARTIFACTS,
+    "linux": LINUX_ARTIFACTS,
+    "macos": MACOS_ARTIFACTS,
+}
+OS_CHECKSUMMED_ASSET = {
+    "windows": "RusticDL-windows-x64-setup.exe",
+    "linux": "RusticDL-linux-x64.tar.gz",
+    "macos": "RusticDL-macos-arm64.tar.gz",
+}
+OS_RUNNERS = {
+    "windows": "windows-latest",
+    "linux": "ubuntu-latest",
+    "macos": "macos-latest",
+}
 
 API = "https://api.github.com"
 TRANSIENT_STATUS = {429, 500, 502, 503, 504}
@@ -314,6 +330,22 @@ def require_on_master(sha: str) -> None:
         fail(f"reason=sha_not_on_master sha={token_sha}")
 
 
+def require_macos_assets(release: dict[str, Any], tag: str) -> None:
+    """Refuse a nightly whose release lacks a macOS asset the stable build needs.
+
+    Stable rebuilds the nightly commit, and the macOS manifest requires every
+    name in MACOS_ARTIFACTS. A nightly older than the DMG would fail that job
+    while the other OS jobs still publish, so refuse it here.
+    """
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        assets = []
+    names = {item.get("name") for item in assets if isinstance(item, dict)}
+    for name in MACOS_ARTIFACTS:
+        if name not in names:
+            fail(f"reason=nightly_missing_asset tag={tag} asset={name}")
+
+
 def emit_ok(mode: str, sha: str, version: str, nightly_tag: str) -> None:
     require_on_master(sha)
     release_tag = f"v{version}"
@@ -355,6 +387,7 @@ def resolve_dispatch(nightly_tag: str, version: str) -> None:
         fail(
             f"reason=version_mismatch tag={nightly_tag} cargo_version={cargo_version} input_version={version}"
         )
+    require_macos_assets(release, nightly_tag)
     emit_ok("dispatch", commit, cargo_version, nightly_tag)
 
 
@@ -372,7 +405,7 @@ def resolve_tag(tag_name: str, tag_sha: str) -> None:
         fail(
             f"reason=tag_sha_mismatch tag={tag_name} sha={supplied} commit={commit}"
         )
-    matches: list[tuple[str, str, str]] = []
+    matches: list[tuple[str, str, str, dict[str, Any]]] = []
     for release in iter_releases():
         if not is_published_nightly(release):
             continue
@@ -390,11 +423,11 @@ def resolve_tag(tag_name: str, tag_sha: str) -> None:
             continue
         if nightly_commit == commit:
             published = str(release.get("published_at") or "")
-            matches.append((published, tag, nightly_commit))
+            matches.append((published, tag, nightly_commit, release))
     if not matches:
         fail(f"reason=sha_has_no_nightly tag={tag_name} sha={commit}")
-    matches.sort()
-    _published, nightly_tag, _commit = matches[-1]
+    matches.sort(key=lambda match: match[:3])
+    _published, nightly_tag, _commit, nightly_release = matches[-1]
     cargo_version = cargo_version_at(commit)
     if tag_name != f"v{cargo_version}":
         fail(
@@ -404,6 +437,7 @@ def resolve_tag(tag_name: str, tag_sha: str) -> None:
         fail(
             f"reason=nightly_tag_version_mismatch tag={nightly_tag} cargo_version={cargo_version}"
         )
+    require_macos_assets(nightly_release, nightly_tag)
     emit_ok("tag", commit, cargo_version, nightly_tag)
 
 
@@ -432,6 +466,7 @@ def resolve_latest() -> None:
         fail(
             f"reason=nightly_tag_version_mismatch tag={nightly_tag} cargo_version={cargo_version}"
         )
+    require_macos_assets(release, nightly_tag)
     print(
         f"LATEST_NIGHTLY tag={nightly_tag} version={cargo_version} sha={commit}",
         flush=True,
@@ -679,8 +714,10 @@ def write_manifest(args: argparse.Namespace) -> None:
         lines.append(f"{prefix}.sha256.{name}={sha256_file(path)}")
     if os_name == "windows":
         verify_sums(args.dist, "SHA256SUMS.windows", require_present=True)
+    elif os_name == "macos":
+        verify_sums(args.dist, "SHA256SUMS.macos", require_present=True)
     else:
-        verify_sums(args.dist, "SHA256SUMS", require_present=False)
+        verify_sums(args.dist, "SHA256SUMS.linux", require_present=True)
     lines.sort()
     text = "\n".join(lines) + "\n"
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
@@ -709,6 +746,32 @@ def parse_fragment(path: str, os_name: str) -> dict[str, str]:
     return values
 
 
+def parse_sums_file(path: str) -> dict[str, str]:
+    sums_name = os.path.basename(path)
+    if not os.path.isfile(path):
+        manifest_fail(f"reason=invalid_digest file={sums_name}")
+    raw = open(path, encoding="utf-8").read().replace("\r\n", "\n").replace("\r", "\n")
+    if raw == "" or not raw.endswith("\n"):
+        manifest_fail(f"reason=invalid_digest file={sums_name}")
+    parsed: dict[str, str] = {}
+    for line in raw.split("\n")[:-1]:
+        if line == "":
+            manifest_fail(f"reason=invalid_digest file={sums_name}")
+        match = re.fullmatch(r"(\S+)\s+\*?(\S+)", line)
+        if not match:
+            manifest_fail(f"reason=invalid_digest file={sums_name}")
+        digest, name = match.group(1), match.group(2)
+        if name != os.path.basename(name) or not ARTIFACT_NAME.fullmatch(name):
+            manifest_fail(f"reason=invalid_digest file={sums_name}")
+        reject_digest_text(name, digest)
+        if name in parsed:
+            manifest_fail(f"reason=duplicate_digest file={name}")
+        parsed[name] = digest
+    if not parsed:
+        manifest_fail(f"reason=invalid_digest file={sums_name}")
+    return parsed
+
+
 def merge_manifest(args: argparse.Namespace) -> None:
     dry_run = args.dry_run
     publish = args.publish
@@ -734,9 +797,22 @@ def merge_manifest(args: argparse.Namespace) -> None:
     if not SHA.fullmatch(commit):
         manifest_fail("reason=commit_invalid")
 
+    if args.os:
+        expected_oses: list[str] = []
+        for os_name in args.os:
+            if os_name not in OS_ARTIFACTS:
+                manifest_fail(f"reason=bad_os os={os_name}")
+            if os_name not in expected_oses:
+                expected_oses.append(os_name)
+    else:
+        expected_oses = list(OS_ARTIFACTS.keys())
+    if not expected_oses:
+        manifest_fail("reason=missing_fragment")
+
     fragments: dict[str, dict[str, str]] = {}
     build_lines: list[str] = []
-    for os_name, artifacts in OS_ARTIFACTS.items():
+    for os_name in expected_oses:
+        artifacts = OS_ARTIFACTS[os_name]
         path = os.path.join(args.fragments, f"fragment-{os_name}.txt")
         if not os.path.isfile(path):
             manifest_fail(f"reason=missing_fragment os={os_name}")
@@ -768,8 +844,17 @@ def merge_manifest(args: argparse.Namespace) -> None:
         for key in sorted(values):
             build_lines.append(f"{key}={values[key]}")
 
+    if args.sums:
+        sums = parse_sums_file(args.sums)
+        for os_name in expected_oses:
+            asset = OS_CHECKSUMMED_ASSET[os_name]
+            expected_digest = fragments[os_name][f"build.{os_name}.sha256.{asset}"]
+            if sums.get(asset) != expected_digest:
+                manifest_fail(f"reason=sums_mismatch file={asset}")
+        build_lines.append(f"release.sha256.SHA256SUMS={sha256_file(args.sums)}")
+
     build_lines.sort()
-    if len(fragments) != 2:
+    if len(fragments) != len(expected_oses):
         manifest_fail("reason=missing_fragment")
     header = [
         f"dry_run={dry_run}",
@@ -888,7 +973,7 @@ def build_parser() -> argparse.ArgumentParser:
     toolchain.add_argument("--cargo-file", required=True)
 
     manifest = sub.add_parser("manifest")
-    manifest.add_argument("--os", required=True, choices=("windows", "linux"))
+    manifest.add_argument("--os", required=True, choices=("windows", "linux", "macos"))
     manifest.add_argument("--runner", required=True)
     manifest.add_argument("--commit", required=True)
     manifest.add_argument("--version", required=True)
@@ -908,6 +993,8 @@ def build_parser() -> argparse.ArgumentParser:
     merge.add_argument("--release-tag", required=True)
     merge.add_argument("--nightly-tag", required=True)
     merge.add_argument("--commit", required=True)
+    merge.add_argument("--os", action="append", choices=("windows", "linux", "macos"))
+    merge.add_argument("--sums")
     return parser
 
 

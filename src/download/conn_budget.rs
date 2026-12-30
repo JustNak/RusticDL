@@ -191,11 +191,18 @@ async fn acquire_owned_interruptible(
     sem: Arc<Semaphore>,
     control: &AtomicU8,
 ) -> Result<OwnedSemaphorePermit, DownloadOutcome> {
+    if let Some(outcome) = control_outcome(control) {
+        return Err(outcome);
+    }
+    if let Ok(permit) = sem.clone().try_acquire_owned() {
+        return Ok(permit);
+    }
     loop {
         if let Some(outcome) = control_outcome(control) {
             return Err(outcome);
         }
         tokio::select! {
+            biased;
             result = sem.clone().acquire_owned() => {
                 return Ok(result.expect("connection budget semaphore closed"));
             }

@@ -16,11 +16,15 @@ impl DownloadApp {
         let show_badge_status = self.settings.extension.show_badge_status;
         let show_progress_after_handoff = self.settings.extension.show_progress_after_handoff;
         let capture_debug_logging = self.settings.extension.download_capture_debug_logging;
+        let form = self
+            .settings_form
+            .as_ref()
+            .expect("settings form initialized");
         let defaults = ExtensionIntegrationSettings::default();
         let hosts_def = defaults.excluded_hosts.join("\n");
-        let hosts_val = self.excluded_hosts_input.read(cx).value().to_string();
+        let hosts_val = form.excluded_hosts_input.read(cx).value().to_string();
         let ext_def = defaults.captured_file_extensions.join(", ");
-        let ext_val = self.captured_extensions_input.read(cx).value().to_string();
+        let ext_val = form.captured_extensions_input.read(cx).value().to_string();
         let app = cx.entity();
         let host_path = crate::native_host_register::sibling_native_host_path()
             .map(|path| path.display().to_string())
@@ -35,7 +39,7 @@ impl DownloadApp {
             ))
             .child(
                 settings_bays()
-                    .when(cfg!(target_os = "linux"), |bays| {
+                    .when(cfg!(any(target_os = "linux", target_os = "macos")), |bays| {
                         bays.child(
                             SettingsBay::new("Native host")
                                 .child(settings_control_row(
@@ -168,7 +172,7 @@ Needed after a portable move; updates rewrite this automatically."
                                     .child(settings_field_label("Excluded hosts", cx))
                                     .child(settings_input_with_reset(
                                         "reset-excluded-hosts",
-                                        &self.excluded_hosts_input,
+                                        &form.excluded_hosts_input,
                                         &hosts_val,
                                         &hosts_def,
                                         "factory list",
@@ -186,7 +190,7 @@ Needed after a portable move; updates rewrite this automatically."
                                     .child(settings_field_label("Captured file extensions", cx))
                                     .child(settings_input_with_reset(
                                         "reset-captured-extensions",
-                                        &self.captured_extensions_input,
+                                        &form.captured_extensions_input,
                                         &ext_val,
                                         &ext_def,
                                         "factory list",

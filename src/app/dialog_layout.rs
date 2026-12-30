@@ -3,7 +3,7 @@ use gpui::Window;
 /// Vertical offset that visually centers a gpui-component overlay dialog.
 ///
 /// Those dialogs sit near the top of the overlay by default. This matches the
-/// Add / About / What's New treatment: half the leftover viewport height,
+/// Add / What's New treatment: half the leftover viewport height,
 /// floored at 24px so a short window still has a usable top inset.
 pub(crate) fn dialog_margin_top(view_h: f32, est_h: f32) -> f32 {
     let max_top = (view_h - est_h - 20.0).max(24.0);

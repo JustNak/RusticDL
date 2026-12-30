@@ -31,6 +31,8 @@ impl DownloadApp {
                         })
                         .hint(if cfg!(target_os = "linux") {
                             "Keeps running in the background for the browser extension. Ctrl+Q quits."
+                        } else if cfg!(target_os = "macos") {
+                            "Hides the window instead of quitting. Click the Dock icon to reopen, or press Cmd+Q to quit."
                         } else {
                             "Hides to the tray instead of quitting."
                         }),
@@ -62,7 +64,11 @@ impl DownloadApp {
                                 }
                             },
                         )
-                        .hint("Opens hidden in the tray when launch at startup is On.")
+                        .hint(if cfg!(target_os = "macos") {
+                            "Starts hidden in the background when launch at startup is On."
+                        } else {
+                            "Opens hidden in the tray when launch at startup is On."
+                        })
                         .disabled(!launch_at_startup),
                     ),
             )
@@ -101,6 +107,8 @@ impl DownloadApp {
                         )
                         .hint(if cfg!(target_os = "linux") {
                             "Shown with notify-send."
+                        } else if cfg!(target_os = "macos") {
+                            "Shown via macOS Notification Center."
                         } else {
                             "Uses the tray icon even if Close to tray is Off."
                         }),

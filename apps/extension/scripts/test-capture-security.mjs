@@ -302,6 +302,67 @@ assert('unknown message type rejected', !guard.isPopupRequest({ type: 'enqueue_a
 assert('settings update without settings rejected', !guard.isPopupRequest({ type: 'extension_settings_update' }));
 assert('valid ping accepted', guard.isPopupRequest({ type: 'popup_ping' }));
 
+console.log('\nContent-script download-attr hint guard\n');
+assert(
+  'accepts valid same-origin download_attr_hint from own extension tab',
+  guard.isDownloadAttrHintMessage({
+    type: 'download_attr_hint',
+    url: 'https://site.com/C1',
+    filename: 'app.zip',
+  })
+    && guard.isTrustedDownloadAttrHintSender(
+      { id, url: 'https://site.com/page/C1', tab: { id: 1 } },
+      id,
+      'https://site.com/C1',
+    ),
+);
+assert(
+  'rejects cross-origin download_attr_hint spoofing',
+  !guard.isTrustedDownloadAttrHintSender(
+    { id, url: 'https://evil.com/page', tab: { id: 1 } },
+    id,
+    'https://bank.com/export.zip',
+  ),
+);
+assert(
+  'rejects download_attr_hint from another extension or non-tab sender',
+  !guard.isTrustedDownloadAttrHintSender(
+    { id: 'other-ext', url: 'https://site.com/page', tab: { id: 1 } },
+    id,
+    'https://site.com/C1',
+  )
+    && !guard.isTrustedDownloadAttrHintSender(
+      { id, url: 'https://site.com/page' },
+      id,
+      'https://site.com/C1',
+    ),
+);
+assert(
+  'rejects invalid download_attr_hint payloads (empty, too long, non-http)',
+  !guard.isDownloadAttrHintMessage({ type: 'download_attr_hint', url: 'https://site.com/C1', filename: '   ' })
+    && !guard.isDownloadAttrHintMessage({ type: 'download_attr_hint', url: 'javascript:alert(1)', filename: 'x.zip' })
+    && !guard.isDownloadAttrHintMessage({ type: 'download_attr_hint', url: 'https://site.com/C1', filename: 'a'.repeat(256) }),
+);
+assert(
+  'content-script tab sender still cannot call popup/settings messages',
+  !guard.isTrustedPopupSender({ id, url: 'https://site.com/page', tab: { id: 1 } }, id, base),
+);
+
+const subframeCandidate = firefox.firefoxWebRequestDownloadCandidate({
+  url: 'https://bank.com/export.zip',
+  type: 'sub_frame',
+  method: 'GET',
+  statusCode: 200,
+  originUrl: 'https://evil.com/',
+  documentUrl: 'https://evil.com/',
+  responseHeaders: [
+    { name: 'content-type', value: 'application/zip' },
+    { name: 'content-disposition', value: 'attachment; filename="export.zip"' },
+    { name: 'content-length', value: '200000' },
+  ],
+}, settings);
+assert('sub_frame iframe download is not a top-level navigation', subframeCandidate?.topLevelNavigation === false);
+
 rmSync(tmp, { recursive: true, force: true });
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

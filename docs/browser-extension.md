@@ -7,7 +7,7 @@ apps/extension/     Firefox + Chromium packages
 apps/native-host/   stdio native messaging bridge
 packages/protocol/  shared TypeScript protocol types
 docs/protocol.md    wire format notes
-scripts/            register / unregister native host (Windows + Linux)
+scripts/            register / unregister native host (Windows + macOS + Linux)
 ```
 
 ## Browser handoff
@@ -30,6 +30,13 @@ If you want downloads captured from Firefox / Chromium:
 
 4. Load the matching extension package (see [Dev setup](#dev-setup-windows)).
 5. Reload an already-loaded unpacked Chromium extension so it picks up the pinned id.
+
+**macOS — recommended install:**
+
+1. Extract **`RusticDL-macos-arm64.tar.gz`** and run `./install-macos.sh` (no sudo).
+2. That copies `RusticDL.app` to `~/Applications/` and writes native-messaging JSON manifests under `~/Library/Application Support/.../NativeMessagingHosts/` with an **absolute** host path.
+3. Launch RusticDL once (it rewrites those manifests on startup if the host sibling exists, or trigger manually from **Settings → Browser → Register browser host**).
+4. Load the matching extension package.
 
 **Linux — recommended install:**
 
@@ -106,7 +113,7 @@ cargo build -p rusticdl-native-host
 
 3. Build and load the extension the same way as Windows (`apps/extension`, then the browser-specific `dist/` folder).
 
-4. Start the desktop app (`cargo run`). On Linux it listens on `$XDG_RUNTIME_DIR/rusticdl.v1.sock` and rewrites native-messaging manifests when a sibling host binary exists.
+4. Start the desktop app (`cargo run`). On Linux it listens on `$XDG_RUNTIME_DIR/rusticdl.v1.sock` (fallback `~/.cache/rusticdl/rusticdl.v1.sock`) and on macOS it listens on `~/Library/Caches/RusticDL/rusticdl.v1.sock`, and rewrites native-messaging manifests when a sibling host binary exists.
 
 ## Closing the window on Linux
 
@@ -124,5 +131,5 @@ The extension needs the desktop app running, so with "Close to tray" on (the def
 
 | Variable | Purpose |
 | --- | --- |
-| `RUSTICDL_PIPE_PATH` | Windows named pipe, or Linux Unix-socket path (default `$XDG_RUNTIME_DIR/rusticdl.v1.sock`) |
+| `RUSTICDL_PIPE_PATH` | Windows named pipe, or Unix-socket path on macOS/Linux (default `~/Library/Caches/RusticDL/rusticdl.v1.sock` on macOS, `$XDG_RUNTIME_DIR/rusticdl.v1.sock` or `~/.cache/rusticdl/rusticdl.v1.sock` on Linux) |
 | `RUSTICDL_DESKTOP_PATH` | Path to `rusticdl` / `rusticdl.exe` for auto-launch |

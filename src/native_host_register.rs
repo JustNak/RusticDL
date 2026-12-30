@@ -1,4 +1,4 @@
-//! Register the browser native messaging host on Linux.
+//! Register the browser native messaging host on Linux and macOS.
 //!
 //! Chrome/Firefox require an **absolute** `path` in a JSON manifest under
 //! each browser's config directory. Rewriting on launch keeps that path
@@ -16,6 +16,7 @@ const FIREFOX_TEMPLATE: &str = include_str!("../apps/native-host/manifests/firef
 const PINNED_CHROMIUM_ID: &str = "looccikmfpkiagfaeiocohmcneoacmom";
 const DEFAULT_FIREFOX_ID: &str = "rusticdl@local";
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 const CHROMIUM_CONFIG_DIRS: &[&str] = &[
     "google-chrome",
     "google-chrome-beta",
@@ -26,11 +27,34 @@ const CHROMIUM_CONFIG_DIRS: &[&str] = &[
     "vivaldi",
 ];
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 const EDGE_CONFIG_DIRS: &[&str] = &[
     "microsoft-edge",
     "microsoft-edge-beta",
     "microsoft-edge-dev",
 ];
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const MACOS_CHROMIUM_SUPPORT_DIRS: &[&str] = &[
+    "Google/Chrome",
+    "Google/Chrome Beta",
+    "Google/Chrome Canary",
+    "Google/Chrome for Testing",
+    "Chromium",
+    "BraveSoftware/Brave-Browser",
+    "Vivaldi",
+    "Arc/User Data",
+];
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const MACOS_EDGE_SUPPORT_DIRS: &[&str] = &[
+    "Microsoft Edge",
+    "Microsoft Edge Beta",
+    "Microsoft Edge Dev",
+];
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const MACOS_FIREFOX_SUPPORT_DIRS: &[&str] = &["Mozilla", "LibreWolf", "Waterfox"];
 
 /// Result of writing native-messaging manifests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +65,7 @@ pub struct NativeHostRegisterReport {
 
 /// Register when a sibling native-host binary exists. `Ok(None)` if this
 /// install is desktop-only (no host next to the app).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn sync_native_host_registration() -> Result<Option<NativeHostRegisterReport>, String> {
     match sibling_native_host_path() {
         Some(host) => register_native_host_at(&host).map(Some),
@@ -54,7 +78,7 @@ pub fn register_native_host() -> Result<NativeHostRegisterReport, String> {
     let host = sibling_native_host_path().ok_or_else(|| {
         format!(
             "RusticDL Backend ({NATIVE_HOST_BIN_NAME}) was not found next to the app. \
-Install the full Linux package or run scripts/register-native-host.sh."
+Install the full package or run scripts/register-native-host.sh."
         )
     })?;
     register_native_host_at(&host)
@@ -79,7 +103,7 @@ pub fn register_native_host_at(host_path: &Path) -> Result<NativeHostRegisterRep
         .canonicalize()
         .map_err(|error| format!("Could not resolve native host path: {error}"))?;
     if !host_path.is_absolute() {
-        return Err("Native messaging host path must be absolute on Linux.".into());
+        return Err("Native messaging host path must be absolute.".into());
     }
 
     let host_path_str = host_path
@@ -111,22 +135,18 @@ pub fn register_native_host_at(host_path: &Path) -> Result<NativeHostRegisterRep
 
     let mut written = Vec::new();
 
-    if let Some(install_root) = host_path.parent() {
-        let copies = install_root.join("native-messaging");
-        fs::create_dir_all(&copies)
-            .map_err(|error| format!("Could not create {}: {error}", copies.display()))?;
-        written.push(write_utf8(
-            &copies.join(format!("{NATIVE_HOST_NAME}.chrome.json")),
-            &chromium_json,
-        )?);
-        written.push(write_utf8(
-            &copies.join(format!("{NATIVE_HOST_NAME}.edge.json")),
-            &edge_json,
-        )?);
-        written.push(write_utf8(
-            &copies.join(format!("{NATIVE_HOST_NAME}.firefox.json")),
-            &firefox_json,
-        )?);
+    if let Some(copies) = manifest_copies_dir(&host_path) {
+        if fs::create_dir_all(&copies).is_ok() {
+            for (name, body) in [
+                (format!("{NATIVE_HOST_NAME}.chrome.json"), &chromium_json),
+                (format!("{NATIVE_HOST_NAME}.edge.json"), &edge_json),
+                (format!("{NATIVE_HOST_NAME}.firefox.json"), &firefox_json),
+            ] {
+                if let Ok(path) = write_utf8(&copies.join(name), body) {
+                    written.push(path);
+                }
+            }
+        }
     }
 
     let manifest_name = format!("{NATIVE_HOST_NAME}.json");
@@ -175,6 +195,25 @@ fn chromium_extension_id() -> String {
         .unwrap_or_else(|| PINNED_CHROMIUM_ID.to_string())
 }
 
+/// Reference copies directory. On macOS, keep mutable copies under Application
+/// Support so we never mutate files inside a signed or `/Applications` `.app` bundle.
+fn manifest_copies_dir(host_path: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = host_path;
+        return home_dir().map(|home| {
+            home.join("Library/Application Support")
+                .join(crate::branding::APP_DATA_DIR_NAME)
+                .join("native-messaging")
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        host_path.parent().map(|root| root.join("native-messaging"))
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn xdg_config_home() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = dir.trim();
@@ -194,30 +233,84 @@ fn home_dir() -> Option<PathBuf> {
         .or_else(dirs::home_dir)
 }
 
-fn chromium_native_messaging_dirs() -> Vec<PathBuf> {
-    let config = xdg_config_home();
-    CHROMIUM_CONFIG_DIRS
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_chromium_native_messaging_dirs(home: &Path) -> Vec<PathBuf> {
+    let support = home.join("Library/Application Support");
+    MACOS_CHROMIUM_SUPPORT_DIRS
         .iter()
-        .map(|rel| config.join(rel).join("NativeMessagingHosts"))
+        .map(|rel| support.join(rel).join("NativeMessagingHosts"))
         .collect()
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_edge_native_messaging_dirs(home: &Path) -> Vec<PathBuf> {
+    let support = home.join("Library/Application Support");
+    MACOS_EDGE_SUPPORT_DIRS
+        .iter()
+        .map(|rel| support.join(rel).join("NativeMessagingHosts"))
+        .collect()
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_firefox_native_messaging_dirs(home: &Path) -> Vec<PathBuf> {
+    let support = home.join("Library/Application Support");
+    MACOS_FIREFOX_SUPPORT_DIRS
+        .iter()
+        .map(|rel| support.join(rel).join("NativeMessagingHosts"))
+        .collect()
+}
+
+fn chromium_native_messaging_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        return home_dir()
+            .map(|home| macos_chromium_native_messaging_dirs(&home))
+            .unwrap_or_default();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let config = xdg_config_home();
+        CHROMIUM_CONFIG_DIRS
+            .iter()
+            .map(|rel| config.join(rel).join("NativeMessagingHosts"))
+            .collect()
+    }
 }
 
 fn edge_native_messaging_dirs() -> Vec<PathBuf> {
-    let config = xdg_config_home();
-    EDGE_CONFIG_DIRS
-        .iter()
-        .map(|rel| config.join(rel).join("NativeMessagingHosts"))
-        .collect()
+    #[cfg(target_os = "macos")]
+    {
+        return home_dir()
+            .map(|home| macos_edge_native_messaging_dirs(&home))
+            .unwrap_or_default();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let config = xdg_config_home();
+        EDGE_CONFIG_DIRS
+            .iter()
+            .map(|rel| config.join(rel).join("NativeMessagingHosts"))
+            .collect()
+    }
 }
 
 fn firefox_native_messaging_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(home) = home_dir() {
-        dirs.push(home.join(".mozilla/native-messaging-hosts"));
-        dirs.push(home.join(".librewolf/native-messaging-hosts"));
-        dirs.push(home.join(".waterfox/native-messaging-hosts"));
+    #[cfg(target_os = "macos")]
+    {
+        return home_dir()
+            .map(|home| macos_firefox_native_messaging_dirs(&home))
+            .unwrap_or_default();
     }
-    dirs
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut dirs = Vec::new();
+        if let Some(home) = home_dir() {
+            dirs.push(home.join(".mozilla/native-messaging-hosts"));
+            dirs.push(home.join(".librewolf/native-messaging-hosts"));
+            dirs.push(home.join(".waterfox/native-messaging-hosts"));
+        }
+        dirs
+    }
 }
 
 #[cfg(test)]
@@ -280,14 +373,54 @@ mod tests {
         assert!(chrome
             .iter()
             .all(|path| path.is_absolute() && path.ends_with("NativeMessagingHosts")));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(firefox
+                .iter()
+                .all(|path| path.is_absolute() && path.ends_with("NativeMessagingHosts")));
+            assert!(chrome
+                .iter()
+                .any(|path| path.to_string_lossy().contains("Google/Chrome")));
+            assert!(firefox
+                .iter()
+                .any(|path| path.to_string_lossy().contains("Mozilla")));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(firefox
+                .iter()
+                .all(|path| path.is_absolute() && path.ends_with("native-messaging-hosts")));
+            assert!(chrome
+                .iter()
+                .any(|path| path.to_string_lossy().contains("google-chrome")));
+            assert!(firefox
+                .iter()
+                .any(|path| path.to_string_lossy().contains(".mozilla")));
+        }
+    }
+
+    #[test]
+    fn macos_native_messaging_dirs_target_library_application_support() {
+        let home = PathBuf::from("/Users/alice");
+        let chrome = macos_chromium_native_messaging_dirs(&home);
+        let edge = macos_edge_native_messaging_dirs(&home);
+        let firefox = macos_firefox_native_messaging_dirs(&home);
+
+        assert!(chrome.contains(
+            &home.join("Library/Application Support/Google/Chrome/NativeMessagingHosts")
+        ));
+        assert!(chrome.contains(
+            &home.join(
+                "Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+            )
+        ));
+        assert!(chrome.contains(
+            &home.join("Library/Application Support/Arc/User Data/NativeMessagingHosts")
+        ));
+        assert!(edge.contains(
+            &home.join("Library/Application Support/Microsoft Edge/NativeMessagingHosts")
+        ));
         assert!(firefox
-            .iter()
-            .all(|path| path.is_absolute() && path.ends_with("native-messaging-hosts")));
-        assert!(chrome
-            .iter()
-            .any(|path| path.to_string_lossy().contains("google-chrome")));
-        assert!(firefox
-            .iter()
-            .any(|path| path.to_string_lossy().contains(".mozilla")));
+            .contains(&home.join("Library/Application Support/Mozilla/NativeMessagingHosts")));
     }
 }

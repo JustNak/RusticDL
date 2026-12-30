@@ -6,7 +6,7 @@ use serde::Deserialize;
 use super::version::{is_nightly_version, normalize_version, should_offer_on_channel};
 use crate::branding::{
     update_asset_name, APP_NAME, APP_VERSION, CHECKSUMS_ASSET_NAME, GITHUB_OWNER, GITHUB_REPO,
-    LINUX_TARBALL_ASSET_NAME, SETUP_ASSET_NAME,
+    LINUX_TARBALL_ASSET_NAME, MACOS_TARBALL_ASSET_NAME, SETUP_ASSET_NAME,
 };
 use crate::settings::UpdateChannel;
 
@@ -342,6 +342,7 @@ fn github_client() -> Result<reqwest::Client, String> {
         .default_headers(headers)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::limited(10))
         .build()
         .map_err(|e| format!("Could not create HTTP client: {e}"))
@@ -375,6 +376,7 @@ mod tests {
         assert!(releases_list_api().contains("per_page=100"));
         assert!(SETUP_ASSET_NAME.ends_with(".exe"));
         assert!(LINUX_TARBALL_ASSET_NAME.ends_with(".tar.gz"));
+        assert!(MACOS_TARBALL_ASSET_NAME.ends_with(".tar.gz"));
         assert_eq!(CHECKSUMS_ASSET_NAME, "SHA256SUMS");
         assert!(!APP_VERSION.is_empty());
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
@@ -522,7 +524,11 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *other.bin
     fn missing_checksum_is_rejected_for_windows_and_linux_assets() {
         let unrelated =
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other.bin\n";
-        for asset in [SETUP_ASSET_NAME, LINUX_TARBALL_ASSET_NAME] {
+        for asset in [
+            SETUP_ASSET_NAME,
+            LINUX_TARBALL_ASSET_NAME,
+            MACOS_TARBALL_ASSET_NAME,
+        ] {
             let missing = match resolve_setup_sha256(None, asset) {
                 Ok(got) => panic!("expected no SHA256SUMS for {asset}, got success {got:?}"),
                 Err(err) => err,

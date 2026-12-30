@@ -4,11 +4,13 @@ use std::time::{Duration, Instant};
 use gpui::Context;
 
 use super::browser_capture;
+use super::filter::resolve_visible_filter;
 use super::DownloadApp;
 use crate::download::{Job, JobState};
+use crate::format::count_jobs;
 use crate::notifications::{
     compose_balloon, filter_notify_edges, filter_pending_by_toggles, hard_os_eligible,
-    in_app_summary_messages, linux_session_notify_at_flush, soft_os_eligible, spawn_session_notify,
+    in_app_summary_messages, session_notify_at_flush, soft_os_eligible, spawn_session_notify,
     terminal_edges, InAppToastKind, PendingOsTerminal, TerminalKind,
 };
 use crate::settings::OsNotifyMode;
@@ -57,6 +59,13 @@ impl DownloadApp {
 
         self.prune_selection(&jobs);
         self.jobs = jobs;
+        let (_, active, _, failed) = count_jobs(&self.jobs);
+        self.filter = resolve_visible_filter(self.filter, active as usize, failed as usize);
+        self.settings_return_filter = resolve_visible_filter(
+            self.settings_return_filter,
+            active as usize,
+            failed as usize,
+        );
         self.last_ui_update = Instant::now();
         self.ipc.update_jobs(Arc::clone(&self.jobs));
         self.sync_extension_settings_from_bridge(false);
@@ -141,10 +150,8 @@ impl DownloadApp {
             let context_id = self.balloon_contexts.allocate(&payload);
             tray.show_notification(&payload.title, &payload.body, payload.level, context_id);
             self.os_notify_buffer.after_flush(now);
-        } else if linux_session_notify_at_flush(
-            self.settings.os_notify_mode,
-            self.window_hidden_to_tray,
-        ) {
+        } else if session_notify_at_flush(self.settings.os_notify_mode, self.window_hidden_to_tray)
+        {
             spawn_session_notify(&payload.title, &payload.body);
             self.os_notify_buffer.after_flush(now);
         } else {

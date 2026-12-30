@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{
@@ -8,15 +9,16 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     menu::{DropdownMenu, PopupMenuItem},
-    v_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt,
+    v_flex, ActiveTheme, Icon, IconName, Sizable, StyledExt, Theme,
 };
 
 use super::layout::{QueueColumns, COL_ACTIONS_W, COL_DATE_W, COL_ETA_W, COL_SIZE_W, COL_SPEED_W};
 use super::widgets::{
-    ellipsize_name, file_type_status_tile, metric_cell, name_char_budget, soft_tooltip,
-    status_color, styled_progress,
+    composite_over, ellipsize_name, file_type_status_tile, metric_cell, name_char_budget,
+    soft_tooltip, status_color, styled_progress,
 };
 use super::DownloadApp;
+use crate::appearance::{accent_fill, connected_chrome, preset_chrome};
 use crate::download::{open_path, reveal_in_folder, EngineCommand, Job, JobState};
 use crate::format::{format_date, format_eta, format_size, format_speed};
 use crate::settings::{ProgressStyle, UiDensity};
@@ -28,9 +30,9 @@ pub(crate) fn render_job_row(
     main_w: f32,
     density: UiDensity,
     progress_style: ProgressStyle,
+    theme: &Theme,
     cx: &mut Context<DownloadApp>,
 ) -> impl IntoElement {
-    let theme = cx.theme().clone();
     let view = cx.entity();
     let id = job.id.clone();
     let id_for_select = job.id.clone();
@@ -59,21 +61,30 @@ pub(crate) fn render_job_row(
     let filename_tip: SharedString = job.filename.clone().into();
     let filename_label = ellipsize_name(&job.filename, name_char_budget(main_w, cols));
     let tone = job.state.tone();
-    let accent = status_color(tone, &theme);
+    let accent = status_color(tone, theme, accent_fill(theme, preset_chrome(cx)));
     let progress_color = if job.state == JobState::Paused {
         theme.warning
     } else {
         theme.progress_bar
     };
+    let track = preset_chrome(cx).map(|c| c.track);
     let row_h = px(density.row_h());
     let row_bg = if selected {
         theme.list_active
     } else {
         theme.list
     };
+    let card_fill = connected_chrome(cx).card_fill;
+    let cutout_bg = composite_over(row_bg, card_fill);
+    let hover_cutout_bg = if selected {
+        None
+    } else {
+        Some(composite_over(theme.list_hover, card_fill))
+    };
 
     h_flex()
         .id(SharedString::from(format!("job-row-{}", id)))
+        .group(SharedString::from(format!("job-row-{}", id)))
         .w_full()
         .h(row_h)
         .min_h(row_h)
@@ -112,7 +123,9 @@ pub(crate) fn render_job_row(
             &job.filename,
             status,
             accent,
-            &theme,
+            cutout_bg,
+            hover_cutout_bg,
+            theme,
         ))
         .child(
             // GPUI `text_ellipsis` here — it can paint zero glyphs in this
@@ -149,6 +162,7 @@ pub(crate) fn render_job_row(
                                 progress,
                                 progress_color,
                                 progress_style,
+                                track,
                             )))
                             .child(
                                 div()
@@ -215,9 +229,7 @@ pub(crate) fn render_job_row(
                                 });
                                 let can_show_progress =
                                     job.is_some_and(|j| j.state.can_show_progress_popup());
-                                let can_open = job.is_some_and(|j| {
-                                    j.state == JobState::Completed && j.target_path.exists()
-                                });
+                                let can_open = job.is_some_and(can_open_file);
                                 let can_remove = job.is_some_and(|j| j.is_removable());
                                 let can_delete = job.is_some_and(|j| j.has_deletable_file());
 
@@ -290,16 +302,8 @@ pub(crate) fn render_job_row(
                                                 let view = view.clone();
                                                 let id = id.clone();
                                                 move |_, _window, cx| {
-                                                    let _ = view.update(cx, |app, cx| {
-                                                        if let Some(job) =
-                                                            app.jobs.iter().find(|j| j.id == id)
-                                                        {
-                                                            if let Err(msg) =
-                                                                open_path(&job.target_path)
-                                                            {
-                                                                app.show_toast(msg, cx);
-                                                            }
-                                                        }
+                                                    view.update(cx, |app, cx| {
+                                                        app.open_job_file(&id, cx);
                                                     });
                                                 }
                                             }),
@@ -313,19 +317,8 @@ pub(crate) fn render_job_row(
                                             let view = view.clone();
                                             let id = id.clone();
                                             move |_, _window, cx| {
-                                                let _ = view.update(cx, |app, cx| {
-                                                    if let Some(job) =
-                                                        app.jobs.iter().find(|j| j.id == id)
-                                                    {
-                                                        let path = if job.target_path.exists() {
-                                                            job.target_path.clone()
-                                                        } else {
-                                                            job.temp_path.clone()
-                                                        };
-                                                        if let Err(msg) = reveal_in_folder(&path) {
-                                                            app.show_toast(msg, cx);
-                                                        }
-                                                    }
+                                                view.update(cx, |app, cx| {
+                                                    app.reveal_job_in_folder(&id, cx);
                                                 });
                                             }
                                         }),
@@ -389,6 +382,39 @@ pub(crate) fn render_job_row(
                         }),
                 ),
         )
+}
+
+/// "Open file" is offered only for a completed download whose file is still
+/// on disk.
+pub(crate) fn can_open_file(job: &Job) -> bool {
+    job.state == JobState::Completed && job.target_path.exists()
+}
+
+/// "Show in folder" reveals the file, or its `.part` while the file is missing.
+fn reveal_target(job: &Job) -> &Path {
+    if job.target_path.exists() {
+        &job.target_path
+    } else {
+        &job.temp_path
+    }
+}
+
+impl DownloadApp {
+    pub(crate) fn open_job_file(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
+            if let Err(msg) = open_path(&job.target_path) {
+                self.show_toast(msg, cx);
+            }
+        }
+    }
+
+    pub(crate) fn reveal_job_in_folder(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
+            if let Err(msg) = reveal_in_folder(reveal_target(job)) {
+                self.show_toast(msg, cx);
+            }
+        }
+    }
 }
 
 pub(crate) fn restart_icon() -> Icon {

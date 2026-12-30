@@ -1,23 +1,72 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+#[cfg(not(any(windows, unix)))]
 use std::sync::Mutex;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 use std::io::{Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 
+use tokio::sync::Notify;
+
 pub struct SegmentFileWriter {
+    #[cfg(any(windows, unix))]
+    file: File,
+    #[cfg(not(any(windows, unix)))]
     file: Mutex<File>,
+    in_flight: AtomicUsize,
+    drained: Notify,
+}
+
+pub(crate) struct InFlightWriteGuard {
+    writer: Arc<SegmentFileWriter>,
+}
+
+impl Drop for InFlightWriteGuard {
+    fn drop(&mut self) {
+        if self.writer.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.writer.drained.notify_waiters();
+        }
+    }
 }
 
 impl SegmentFileWriter {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = super::filesystem::open_download_file(path, true, true, true, false)?;
         Ok(Self {
+            #[cfg(any(windows, unix))]
+            file,
+            #[cfg(not(any(windows, unix)))]
             file: Mutex::new(file),
+            in_flight: AtomicUsize::new(0),
+            drained: Notify::new(),
         })
+    }
+
+    pub(crate) fn begin_write(self: &Arc<Self>) -> InFlightWriteGuard {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        InFlightWriteGuard {
+            writer: Arc::clone(self),
+        }
+    }
+
+    /// Wait until all detached/pipelined blocking writes finish so `sync_data`
+    /// sees every completed write and `drop(writer)` releases the last OS handle.
+    pub(crate) async fn wait_in_flight(&self) {
+        loop {
+            let mut notified = std::pin::pin!(self.drained.notified());
+            notified.as_mut().enable();
+            if self.in_flight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 
     #[must_use = "short count means the end-cap truncated; credit only the returned length"]
@@ -40,34 +89,54 @@ impl SegmentFileWriter {
         let max_len = (end_exclusive - offset).min(data.len() as u64) as usize;
         let to_write = &data[..max_len];
 
-        let mut file = self
-            .file
-            .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "segment file lock poisoned"))?;
-
-        write_all_at_locked(&mut file, offset, to_write)?;
+        #[cfg(any(windows, unix))]
+        {
+            write_all_at(&self.file, offset, to_write)?;
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| io::Error::new(io::ErrorKind::Other, "segment file lock poisoned"))?;
+            write_all_at_locked(&mut file, offset, to_write)?;
+        }
         Ok(to_write.len())
     }
 
     pub fn flush_sync_data(&self) -> io::Result<()> {
-        let file = self
-            .file
-            .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "segment file lock poisoned"))?;
-        file.sync_data()
+        #[cfg(any(windows, unix))]
+        {
+            self.file.sync_data()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let file = self
+                .file
+                .lock()
+                .map_err(|_| io::Error::new(io::ErrorKind::Other, "segment file lock poisoned"))?;
+            file.sync_data()
+        }
     }
 
     pub fn set_len(&self, len: u64) -> io::Result<()> {
-        let file = self
-            .file
-            .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "segment file lock poisoned"))?;
-        file.set_len(len)
+        #[cfg(any(windows, unix))]
+        {
+            self.file.set_len(len)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let file = self
+                .file
+                .lock()
+                .map_err(|_| io::Error::new(io::ErrorKind::Other, "segment file lock poisoned"))?;
+            file.set_len(len)
+        }
     }
 }
 
 #[cfg(windows)]
-fn write_all_at_locked(file: &mut File, offset: u64, data: &[u8]) -> io::Result<()> {
+fn write_all_at(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
     let mut done = 0usize;
     while done < data.len() {
         let n = file.seek_write(&data[done..], offset + done as u64)?;
@@ -82,7 +151,12 @@ fn write_all_at_locked(file: &mut File, offset: u64, data: &[u8]) -> io::Result<
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn write_all_at(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
+    file.write_all_at(data, offset)
+}
+
+#[cfg(not(any(windows, unix)))]
 fn write_all_at_locked(file: &mut File, offset: u64, data: &[u8]) -> io::Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(data)

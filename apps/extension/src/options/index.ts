@@ -9,8 +9,7 @@ import { createDefaultExtensionSettings } from '../shared/defaultExtensionSettin
 import {
   APPEARANCE_STORAGE_KEY,
   applyExtensionAppearance,
-  DEFAULT_APPEARANCE_SETTINGS,
-  normalizeAppearanceSettings,
+  watchColorScheme,
   readCachedAppearance,
 } from '../shared/appearance';
 import { normalizeFileExtensionTag, TagListController } from '../shared/tagList';
@@ -42,9 +41,12 @@ const hostsList = new TagListController({
   filterEl: document.querySelector<HTMLInputElement>('#hosts-filter'),
   countEl: document.querySelector<HTMLElement>('#hosts-count'),
   feedbackEl: document.querySelector<HTMLElement>('#hosts-feedback'),
-  emptyEl: document.querySelector<HTMLElement>('#hosts-empty'),
+  // THEMES.md polish P9: an empty host list draws nothing, not a caption.
+  collapseWhenEmpty: [
+    document.querySelector<HTMLElement>('#hosts-list'),
+    document.querySelector<HTMLElement>('#hosts-toolbar'),
+  ],
   itemNoun: 'host',
-  emptyLabel: 'No excluded hosts. All matching downloads are captured.',
   normalize: normalizeExcludedHostPattern,
   invalidMessage: (raw) =>
     `"${raw}" is not a valid host pattern. Use a hostname like example.com or *.cdn.example.com.`,
@@ -80,7 +82,7 @@ async function sendMessage<T>(message: PopupRequest): Promise<T> {
 function connectionText(connection: PopupStateResponse['connection']): string {
   switch (connection) {
     case 'connected':
-      return 'Connected to RusticDL — appearance follows the app';
+      return 'Connected';
     case 'host_missing':
       return 'Backend not registered — using last known appearance';
     case 'app_missing':
@@ -125,8 +127,12 @@ function readCaptureForm(base: ExtensionIntegrationSettings): ExtensionIntegrati
   };
 }
 
+/**
+ * Paint the background's last known appearance, offline or not ("using last
+ * known appearance"). A state without appearance leaves the page-load paint (and its cache) alone.
+ */
 function applyAppearanceFromState(state: PopupStateResponse) {
-  applyExtensionAppearance(state.appearanceSettings ?? DEFAULT_APPEARANCE_SETTINGS);
+  if (state.appearanceSettings) applyExtensionAppearance(state.appearanceSettings);
 }
 
 extsReset?.addEventListener('click', () => {
@@ -170,12 +176,14 @@ saveButton?.addEventListener('click', async () => {
   }
 });
 
+watchColorScheme();
+
 // Background may refresh appearance after connection health pings — no extra polling.
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   const appearanceChange = changes[APPEARANCE_STORAGE_KEY];
   if (appearanceChange?.newValue) {
-    applyExtensionAppearance(normalizeAppearanceSettings(appearanceChange.newValue));
+    applyExtensionAppearance(appearanceChange.newValue);
   }
 });
 
