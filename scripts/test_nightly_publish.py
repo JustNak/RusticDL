@@ -85,12 +85,35 @@ class StablePublishAssetCheck(unittest.TestCase):
     def test_check_assets_before_create(self) -> None:
         with open(STABLE, encoding="utf-8") as fh:
             lines = fh.read().split("\n")
-        names = [step_name(s) for s in steps_of(find_job(lines, "manifest"))]
+        job = find_job(lines, "manifest")
+        names = [step_name(s) for s in steps_of(job)]
         self.assertIn("Require complete release assets", names)
         self.assertIn("Create GitHub Release", names)
         self.assertLess(
             names.index("Require complete release assets"),
             names.index("Create GitHub Release"),
+        )
+        check = steps_of(job)[names.index("Require complete release assets")]
+        script = "\n".join(check)
+        self.assertIn("stable-release.py check-assets --dir publish-assets", script)
+        self.assertNotIn("needs.resolve.outputs.publish == 'true'", script)
+        merge = steps_of(job)[names.index("Merge SHA256SUMS")]
+        self.assertIn("stable-release.py verify-sums --dist publish-assets", "\n".join(merge))
+        self.assertNotIn(
+            'if [ "$PUBLISH" = "true" ]',
+            "\n".join(merge),
+        )
+        text = "\n".join(job)
+        self.assertNotIn(
+            "if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request' && needs.release-windows.result == 'success'",
+            text,
+        )
+        with open(STABLE, encoding="utf-8") as fh:
+            full = fh.read()
+        self.assertIn("Upload Windows release assets", full)
+        self.assertNotIn(
+            "if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'\n        uses: actions/upload-artifact@v4",
+            full,
         )
 
 

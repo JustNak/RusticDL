@@ -154,7 +154,10 @@ class ExactJobNames(unittest.TestCase):
         produced = macos_job_names_ci_can_produce()
         self.assertIn("Rust (macOS)", produced)
         self.assertIn("Stable release dry run / Build release (macOS)", produced)
-        self.assertIn("Seed release cache (macOS)", rerun.MACOS_JOB_NAMES)
+        # Seed is a ci/speed job. When that job exists in ci.yml, produced
+        # must list it so a parser that skips seed-* cannot stay green.
+        if any(job_id.startswith("seed-release-cache") for job_id in _job_blocks(CI_YML)):
+            self.assertIn("Seed release cache (macOS)", produced)
         for name in produced:
             self.assertIn(name, rerun.MACOS_JOB_NAMES, name)
 

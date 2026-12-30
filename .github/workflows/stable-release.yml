@@ -246,7 +246,6 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Windows release assets
-        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: stable-assets-windows
@@ -375,7 +374,6 @@ jobs:
           if-no-files-found: error
 
       - name: Upload macOS release assets
-        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: stable-assets-macos
@@ -495,7 +493,6 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Linux release assets
-        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: stable-assets-linux
@@ -562,29 +559,27 @@ jobs:
           path: sums
 
       - name: Download Windows release assets
-        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request' && needs.release-windows.result == 'success'
+        if: needs.release-windows.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: stable-assets-windows
           path: publish-assets
 
       - name: Download Linux release assets
-        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request' && needs.release-linux.result == 'success'
+        if: needs.release-linux.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: stable-assets-linux
           path: publish-assets
 
       - name: Download macOS release assets
-        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request' && needs.release-macos.result == 'success'
+        if: needs.release-macos.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: stable-assets-macos
           path: publish-assets
 
       - name: Merge SHA256SUMS
-        env:
-          PUBLISH: ${{ needs.resolve.outputs.publish }}
         run: |
           set -euo pipefail
           mkdir -p publish-assets
@@ -594,9 +589,7 @@ jobs:
             sums/SHA256SUMS.windows \
             sums/SHA256SUMS.macos
           test -s publish-assets/SHA256SUMS
-          if [ "$PUBLISH" = "true" ] && [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
-            python3 scripts/stable-release.py verify-sums --dist publish-assets
-          fi
+          python3 scripts/stable-release.py verify-sums --dist publish-assets
 
       - name: Write stable release manifest
         env:
@@ -662,7 +655,6 @@ jobs:
           echo "ALL_OS_CHECK ok windows=success macos=success linux=success"
 
       - name: Require complete release assets
-        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           python3 scripts/stable-release.py check-assets --dir publish-assets

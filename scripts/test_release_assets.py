@@ -43,8 +43,14 @@ EXPECTED_NAMES = (
     "RusticDL-macos-arm64.tar.gz",
     "SHA256SUMS",
 )
-CHECKSUMMED_NAMES = tuple(name for name in EXPECTED_NAMES if name != "SHA256SUMS")
+CHECKSUMMED_NAMES = (
+    "RusticDL-linux-x64.tar.gz",
+    "RusticDL-windows-x64-setup.exe",
+    "RusticDL-macos-arm64.tar.gz",
+    "RusticDL-macos-arm64.dmg",
+)
 DUMMY_DIGEST = "a" * 64
+PIN_SUMS = os.path.join(DATA, "SHA256SUMS-v0.4.0-nightly.20261223081100")
 
 
 def write_required_files(directory: str, names=EXPECTED_NAMES) -> None:
@@ -75,6 +81,7 @@ class RequiredAssetList(unittest.TestCase):
             + stable_release.MACOS_ARTIFACTS
             + ("SHA256SUMS",),
         )
+        self.assertEqual(stable_release.CHECKSUMMED_RELEASE_ASSETS, CHECKSUMMED_NAMES)
 
     def test_nightly_upload_steps_name_each_os_asset(self) -> None:
         with open(NIGHTLY_YML, encoding="utf-8") as fh:
@@ -130,14 +137,18 @@ class MissingFromReleaseJson(unittest.TestCase):
         )
 
 
+def run_check_assets(directory: str):
+    return subprocess.run(
+        [sys.executable, os.path.join(ROOT, "scripts", "stable-release.py"),
+         "check-assets", "--dir", directory],
+        capture_output=True,
+        text=True,
+    )
+
+
 class CheckAssetsCli(unittest.TestCase):
     def run_cli(self, directory: str):
-        return subprocess.run(
-            [sys.executable, os.path.join(ROOT, "scripts", "stable-release.py"),
-             "check-assets", "--dir", directory],
-            capture_output=True,
-            text=True,
-        )
+        return run_check_assets(directory)
 
     def test_complete_directory_prints_exact_ok_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,6 +217,31 @@ class CheckAssetsCli(unittest.TestCase):
             "PUBLISH_FAIL reason=unexpected_asset name=extra.bin\n",
         )
 
+    def test_pinned_sha256sums_fixture_prints_exact_ok_line(self) -> None:
+        with open(PIN_SUMS, "rb") as fh:
+            sums = fh.read()
+        self.assertGreater(len(sums), 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            write_required_files(tmp)
+            with open(os.path.join(tmp, "SHA256SUMS"), "wb") as fh:
+                fh.write(sums)
+            result = self.run_cli(tmp)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "ASSETS_OK " + " ".join(EXPECTED_NAMES) + "\n")
+
+    def test_zip_sum_line_prints_exact_unexpected_sum(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_required_files(tmp)
+            write_sha256sums(tmp)
+            with open(os.path.join(tmp, "SHA256SUMS"), "a", encoding="utf-8") as fh:
+                fh.write(f"{DUMMY_DIGEST}  RusticDL-windows-x64.zip\n")
+            result = self.run_cli(tmp)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(
+            result.stdout,
+            "PUBLISH_FAIL reason=unexpected_sum name=RusticDL-windows-x64.zip\n",
+        )
+
 
 class LiveGhReleaseView(unittest.TestCase):
     """Re-check GitHub when `gh` can see JustNak/RusticDL. Skip if it cannot."""
@@ -228,6 +264,38 @@ class LiveGhReleaseView(unittest.TestCase):
         self.assertEqual(stable_release.missing_release_assets(present), ())
         for name in EXPECTED_NAMES:
             self.assertIn(name, present)
+
+    def test_complete_pin_sha256sums_check_assets(self) -> None:
+        tag = "v0.4.0-nightly.20261223081100"
+        with tempfile.TemporaryDirectory() as tmp:
+            dl = subprocess.run(
+                [
+                    "gh",
+                    "release",
+                    "download",
+                    tag,
+                    "--repo",
+                    "JustNak/RusticDL",
+                    "--pattern",
+                    "SHA256SUMS",
+                    "--dir",
+                    tmp,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if dl.returncode != 0:
+                self.skipTest(dl.stderr.strip() or "gh release download failed")
+            write_required_files(
+                tmp, tuple(name for name in EXPECTED_NAMES if name != "SHA256SUMS")
+            )
+            with open(os.path.join(tmp, "SHA256SUMS"), "rb") as fh:
+                downloaded = fh.read()
+            with open(PIN_SUMS, "rb") as fh:
+                self.assertEqual(downloaded, fh.read())
+            result = run_check_assets(tmp)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "ASSETS_OK " + " ".join(EXPECTED_NAMES) + "\n")
 
     def test_incomplete_nightly_still_missing_exactly_macos_names(self) -> None:
         present = self.gh_names("v0.4.0-nightly.20261223060237")
