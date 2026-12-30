@@ -1,0 +1,85 @@
+{
+  "id": 51283540266,
+  "name": "CI",
+  "conclusion": "failure",
+  "event": "push",
+  "run_attempt": 1,
+  "html_url": "https://github.com/JustNak/RusticDL/actions/runs/51283540266",
+  "jobs": [
+    {
+      "id": 158416784705,
+      "name": "Rust (Windows)",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004136",
+      "runner_id": 1000004136,
+      "labels": [
+        "windows-latest"
+      ]
+    },
+    {
+      "id": 158416785089,
+      "name": "Extension e2e",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004138",
+      "runner_id": 1000004138,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158416785104,
+      "name": "Extension",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004137",
+      "runner_id": 1000004137,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158416785138,
+      "name": "Rust (Ubuntu)",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004139",
+      "runner_id": 1000004139,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158416785202,
+      "name": "Rust (macOS)",
+      "conclusion": "cancelled",
+      "status": "completed",
+      "runner_name": "",
+      "runner_id": 0,
+      "labels": [
+        "macos-latest"
+      ]
+    },
+    {
+      "id": 158416788214,
+      "name": "Stable release checks",
+      "conclusion": "skipped",
+      "status": "completed",
+      "runner_name": null,
+      "runner_id": null,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158416788299,
+      "name": "Stable release dry run",
+      "conclusion": "skipped",
+      "status": "completed",
+      "runner_name": null,
+      "runner_id": null,
+      "labels": []
+    }
+  ]
+}

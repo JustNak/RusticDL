@@ -49,6 +49,11 @@ OS_ARTIFACTS = {
     "linux": LINUX_ARTIFACTS,
     "macos": MACOS_ARTIFACTS,
 }
+# Published GitHub Release names (nightly and stable). One list for the
+# completeness check: per-OS upload names plus the merged SHA256SUMS file.
+REQUIRED_RELEASE_ASSETS = WINDOWS_ARTIFACTS + LINUX_ARTIFACTS + MACOS_ARTIFACTS + (
+    "SHA256SUMS",
+)
 OS_CHECKSUMMED_ASSET = {
     "windows": "RusticDL-windows-x64-setup.exe",
     "linux": "RusticDL-linux-x64.tar.gz",
@@ -880,6 +885,31 @@ def merge_manifest(args: argparse.Namespace) -> None:
             handle.write("```\n")
 
 
+def missing_release_assets(present: set[str]) -> tuple[str, ...]:
+    return tuple(name for name in REQUIRED_RELEASE_ASSETS if name not in present)
+
+
+def check_release_assets(directory: str) -> None:
+    """Fail closed if publish-assets is missing any REQUIRED_RELEASE_ASSETS name."""
+    if not os.path.isdir(directory):
+        print(f"PUBLISH_FAIL reason=assets_dir path={directory}", flush=True)
+        sys.exit(1)
+    present = {
+        name
+        for name in os.listdir(directory)
+        if os.path.isfile(os.path.join(directory, name))
+    }
+    missing = missing_release_assets(present)
+    if missing:
+        print(
+            "PUBLISH_FAIL reason=missing_asset "
+            + " ".join(f"name={name}" for name in missing),
+            flush=True,
+        )
+        sys.exit(1)
+    print("ASSETS_OK " + " ".join(REQUIRED_RELEASE_ASSETS), flush=True)
+
+
 def publish_gate(dry_run: str, publish: str, release_tag: str, commit: str) -> None:
     result = git_cmd(["rev-parse", "HEAD"])
     head = result.stdout.strip() if result.returncode == 0 else ""
@@ -995,6 +1025,9 @@ def build_parser() -> argparse.ArgumentParser:
     merge.add_argument("--commit", required=True)
     merge.add_argument("--os", action="append", choices=("windows", "linux", "macos"))
     merge.add_argument("--sums")
+
+    assets = sub.add_parser("check-assets")
+    assets.add_argument("--dir", required=True)
     return parser
 
 
@@ -1030,6 +1063,8 @@ def main(argv: list[str]) -> None:
         write_manifest(args)
     elif args.command == "merge":
         merge_manifest(args)
+    elif args.command == "check-assets":
+        check_release_assets(args.dir)
     else:
         fail("reason=bad_command")
 

@@ -1,0 +1,131 @@
+{
+  "id": 51255066494,
+  "name": "CI",
+  "conclusion": "failure",
+  "event": "pull_request",
+  "run_attempt": 2,
+  "html_url": "https://github.com/JustNak/RusticDL/actions/runs/51255066494",
+  "jobs": [
+    {
+      "id": 158333156709,
+      "name": "Stable release dry run / Build release (macOS)",
+      "conclusion": "cancelled",
+      "status": "completed",
+      "runner_name": "",
+      "runner_id": 0,
+      "labels": [
+        "macos-latest"
+      ]
+    },
+    {
+      "id": 158333157272,
+      "name": "Rust (Windows)",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004053",
+      "runner_id": 1000004053,
+      "labels": [
+        "windows-latest"
+      ]
+    },
+    {
+      "id": 158333157520,
+      "name": "Extension e2e",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004050",
+      "runner_id": 1000004050,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158333158082,
+      "name": "Extension",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004049",
+      "runner_id": 1000004049,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158333158493,
+      "name": "Stable release checks",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004051",
+      "runner_id": 1000004051,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158333159179,
+      "name": "Stable release dry run / Resolve tested nightly",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004054",
+      "runner_id": 1000004054,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158333159300,
+      "name": "Stable release dry run / Build release (Windows)",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004057",
+      "runner_id": 1000004057,
+      "labels": [
+        "windows-latest"
+      ]
+    },
+    {
+      "id": 158333160113,
+      "name": "Stable release dry run / Build release (Linux)",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004056",
+      "runner_id": 1000004056,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158333200243,
+      "name": "Rust (macOS)",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004059",
+      "runner_id": 1000004059,
+      "labels": [
+        "macos-latest"
+      ]
+    },
+    {
+      "id": 158333226330,
+      "name": "Rust (Ubuntu)",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004048",
+      "runner_id": 1000004048,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158340747599,
+      "name": "Stable release dry run / Write manifest & publish release",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004068",
+      "runner_id": 1000004068,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    }
+  ]
+}

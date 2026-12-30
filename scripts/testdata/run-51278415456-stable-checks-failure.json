@@ -1,0 +1,85 @@
+{
+  "id": 51278415456,
+  "name": "CI",
+  "conclusion": "failure",
+  "event": "pull_request",
+  "run_attempt": 1,
+  "html_url": "https://github.com/JustNak/RusticDL/actions/runs/51278415456",
+  "jobs": [
+    {
+      "id": 158399830567,
+      "name": "Rust (Windows)",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004128",
+      "runner_id": 1000004128,
+      "labels": [
+        "windows-latest"
+      ]
+    },
+    {
+      "id": 158399830931,
+      "name": "Stable release checks",
+      "conclusion": "failure",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004132",
+      "runner_id": 1000004132,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158399830973,
+      "name": "Rust (Ubuntu)",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004131",
+      "runner_id": 1000004131,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158399831016,
+      "name": "Rust (macOS)",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004135",
+      "runner_id": 1000004135,
+      "labels": [
+        "macos-latest"
+      ]
+    },
+    {
+      "id": 158399831060,
+      "name": "Extension e2e",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004133",
+      "runner_id": 1000004133,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158399831093,
+      "name": "Extension",
+      "conclusion": "success",
+      "status": "completed",
+      "runner_name": "GitHub Actions 1000004130",
+      "runner_id": 1000004130,
+      "labels": [
+        "ubuntu-latest"
+      ]
+    },
+    {
+      "id": 158399967704,
+      "name": "Stable release dry run",
+      "conclusion": "skipped",
+      "status": "completed",
+      "runner_name": null,
+      "runner_id": null,
+      "labels": []
+    }
+  ]
+}

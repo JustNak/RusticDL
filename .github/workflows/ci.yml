@@ -118,6 +118,8 @@ jobs:
 
   rust-macos:
     name: Rust (macOS)
+    # Assessment max 659s for this job; 22m is ~2x. Bounds execution, not the 900s queue cancel.
+    timeout-minutes: 22
     runs-on: macos-latest
     env:
       # Quoted so YAML does not coerce 12.0 to 12.
@@ -267,7 +269,14 @@ jobs:
       - name: Stable release script tests
         run: |
           set -euo pipefail
-          python3 -m unittest -v scripts/test_stable_release.py scripts/test_stable_gate.py 2>&1 | tee "$RUNNER_TEMP/unittest.txt"
+          python3 -m unittest -v \
+            scripts/test_stable_release.py \
+            scripts/test_stable_gate.py \
+            scripts/test_release_assets.py \
+            scripts/test_rerun_starved_macos.py \
+            scripts/test_ci_nightly_pins.py \
+            scripts/test_nightly_publish.py \
+            2>&1 | tee "$RUNNER_TEMP/unittest.txt"
           # At least 5 tests must have run, and all of them must be OK.
           grep -E -x 'Ran ([5-9]|[1-9][0-9]+) tests? in .*' "$RUNNER_TEMP/unittest.txt"
           grep -F -x 'OK' "$RUNNER_TEMP/unittest.txt"
@@ -280,9 +289,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
+          OLD_TAG=$(python3 scripts/ci_nightly_pins.py negative-old-tag)
+          OLD_VER=$(python3 scripts/ci_nightly_pins.py version-of "$OLD_TAG")
           python3 scripts/stable-release.py resolve dispatch \
-            --nightly-tag v0.3.6-nightly.20261009073656 \
-            --version 0.3.6 > "$RUNNER_TEMP/negative-old-nightly.txt" 2>&1
+            --nightly-tag "$OLD_TAG" \
+            --version "$OLD_VER" > "$RUNNER_TEMP/negative-old-nightly.txt" 2>&1
           code=$?
           cat "$RUNNER_TEMP/negative-old-nightly.txt"
           exit "$code"
@@ -293,30 +304,38 @@ jobs:
         run: |
           set -euo pipefail
           test "$OLD_NIGHTLY_OUTCOME" = "failure"
-          printf '%s\n' "RESOLVE_FAIL reason=nightly_missing_asset tag=v0.3.6-nightly.20261009073656 asset=RusticDL-macos-arm64.dmg" > "$RUNNER_TEMP/negative-old-nightly-expected.txt"
+          OLD_TAG=$(python3 scripts/ci_nightly_pins.py negative-old-tag)
+          printf '%s\n' "RESOLVE_FAIL reason=nightly_missing_asset tag=${OLD_TAG} asset=RusticDL-macos-arm64.dmg" > "$RUNNER_TEMP/negative-old-nightly-expected.txt"
           cmp -s "$RUNNER_TEMP/negative-old-nightly.txt" "$RUNNER_TEMP/negative-old-nightly-expected.txt"
           echo "NEGATIVE_OLD_NIGHTLY_WITHOUT_DMG outcome=failure"
 
-      - name: Resolve latest published nightly
+      - name: Resolve pinned known-good nightly
         id: latest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 scripts/stable-release.py resolve latest | tee "$RUNNER_TEMP/latest.txt"
+          tag=$(python3 scripts/ci_nightly_pins.py known-good-tag)
+          ver=$(python3 scripts/ci_nightly_pins.py version-of "$tag")
+          python3 scripts/stable-release.py resolve dispatch \
+            --nightly-tag "$tag" \
+            --version "$ver" | tee "$RUNNER_TEMP/pinned.txt"
 
-      - name: Assert latest nightly resolve line
+      - name: Assert pinned nightly resolve line
         run: |
           set -euo pipefail
           tag="${{ steps.latest.outputs.nightly_tag }}"
           ver="${{ steps.latest.outputs.version }}"
           sha="${{ steps.latest.outputs.sha }}"
+          pin=$(python3 scripts/ci_nightly_pins.py known-good-tag)
+          pin_ver=$(python3 scripts/ci_nightly_pins.py version-of "$pin")
           test -n "$tag"
           test -n "$ver"
           test -n "$sha"
-          grep -F -x "LATEST_NIGHTLY tag=${tag} version=${ver} sha=${sha}" "$RUNNER_TEMP/latest.txt"
-          grep -F -x "RESOLVE_OK sha=${sha} version=${ver} nightly_tag=${tag} release_tag=v${ver}" "$RUNNER_TEMP/latest.txt"
-          echo "LATEST_NIGHTLY_ASSERT tag=${tag} version=${ver} sha=${sha}"
+          test "$tag" = "$pin"
+          test "$ver" = "$pin_ver"
+          grep -F -x "RESOLVE_OK sha=${sha} version=${ver} nightly_tag=${tag} release_tag=v${ver}" "$RUNNER_TEMP/pinned.txt"
+          echo "PINNED_NIGHTLY_ASSERT tag=${tag} version=${ver} sha=${sha}"
 
       - name: Resolve nightly release (missing tag)
         id: missing
@@ -346,8 +365,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
+          OLD_TAG=$(python3 scripts/ci_nightly_pins.py negative-old-tag)
           python3 scripts/stable-release.py resolve dispatch \
-            --nightly-tag v0.3.6-nightly.20261009073656 \
+            --nightly-tag "$OLD_TAG" \
             --version 9.9.9 > "$RUNNER_TEMP/negative-mismatch.txt" 2>&1
           code=$?
           cat "$RUNNER_TEMP/negative-mismatch.txt"
@@ -357,7 +377,9 @@ jobs:
         run: |
           set -euo pipefail
           test "${{ steps.mismatch.outcome }}" = "failure"
-          grep -F -x "RESOLVE_FAIL reason=version_mismatch tag=v0.3.6-nightly.20261009073656 cargo_version=0.3.6 input_version=9.9.9" "$RUNNER_TEMP/negative-mismatch.txt"
+          OLD_TAG=$(python3 scripts/ci_nightly_pins.py negative-old-tag)
+          OLD_VER=$(python3 scripts/ci_nightly_pins.py version-of "$OLD_TAG")
+          grep -F -x "RESOLVE_FAIL reason=version_mismatch tag=${OLD_TAG} cargo_version=${OLD_VER} input_version=9.9.9" "$RUNNER_TEMP/negative-mismatch.txt"
           echo "NEGATIVE_VERSION_MISMATCH outcome=failure"
 
       - name: Resolve tag push without nightly
@@ -629,3 +651,36 @@ jobs:
       publish: false
     secrets:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  latest-nightly:
+    name: Latest nightly resolve
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve latest published nightly
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/stable-release.py resolve latest | tee "$RUNNER_TEMP/latest.txt"
+
+      - name: Assert latest nightly resolve line
+        run: |
+          set -euo pipefail
+          tag="${{ steps.latest.outputs.nightly_tag }}"
+          ver="${{ steps.latest.outputs.version }}"
+          sha="${{ steps.latest.outputs.sha }}"
+          test -n "$tag"
+          test -n "$ver"
+          test -n "$sha"
+          grep -F -x "LATEST_NIGHTLY tag=${tag} version=${ver} sha=${sha}" "$RUNNER_TEMP/latest.txt"
+          grep -F -x "RESOLVE_OK sha=${sha} version=${ver} nightly_tag=${tag} release_tag=v${ver}" "$RUNNER_TEMP/latest.txt"
+          echo "LATEST_NIGHTLY_ASSERT tag=${tag} version=${ver} sha=${sha}"

@@ -262,7 +262,8 @@ jobs:
     name: Build release (macOS)
     needs: resolve
     runs-on: macos-latest
-    timeout-minutes: 180
+    # Assessment max 733s for this job; 25m is ~2x. Bounds execution, not the 900s queue cancel.
+    timeout-minutes: 25
     env:
       RUSTICDL_VERSION: ${{ needs.resolve.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -659,6 +660,12 @@ jobs:
             exit 1
           fi
           echo "ALL_OS_CHECK ok windows=success macos=success linux=success"
+
+      - name: Require complete release assets
+        if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          python3 scripts/stable-release.py check-assets --dir publish-assets
 
       - name: Confirm stable tag
         if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request'
