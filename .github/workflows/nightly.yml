@@ -98,6 +98,9 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        env:
+          # rust-cache hashes every RUST* env; keep the real stamp on the build, not the key.
+          RUSTICDL_VERSION: "cache-key"
         with:
           prefix-key: nightly
 
@@ -114,8 +117,17 @@ jobs:
           cargo build --release -p rusticdl-updater
           cargo build --release -p rusticdl-native-host
 
+      - name: Cache cargo-packager
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-packager
+            ~/.cargo/bin/cargo-packager.exe
+          key: cargo-packager-0.11.8-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install cargo-packager
-        run: cargo install cargo-packager --locked --version 0.11.8
+        shell: bash
+        run: bash scripts/ci_install_cargo_packager.sh
 
       - name: Build browser extension
         working-directory: apps/extension
@@ -163,6 +175,9 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        env:
+          # rust-cache hashes every RUST* env; keep the real stamp on the build, not the key.
+          RUSTICDL_VERSION: "cache-key"
         with:
           prefix-key: nightly
 
@@ -220,6 +235,9 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        env:
+          # rust-cache hashes every RUST* env; keep the real stamp on the build, not the key.
+          RUSTICDL_VERSION: "cache-key"
         with:
           prefix-key: nightly
 

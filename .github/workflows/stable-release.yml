@@ -140,6 +140,9 @@ jobs:
           set -euo pipefail
           cp scripts/stable-release.py "${RUNNER_TEMP}/stable-release.py"
           test -s "${RUNNER_TEMP}/stable-release.py"
+          # Dry run checks out the nightly SHA next; keep the install helper from this workflow.
+          cp scripts/ci_install_cargo_packager.sh "${RUNNER_TEMP}/ci_install_cargo_packager.sh"
+          test -s "${RUNNER_TEMP}/ci_install_cargo_packager.sh"
           if command -v python3 >/dev/null 2>&1; then
             echo "PY=python3" >> "$GITHUB_ENV"
           elif command -v python >/dev/null 2>&1; then
@@ -186,8 +189,13 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        env:
+          # rust-cache hashes every RUST* env; keep the real stamp on the build, not the key.
+          RUSTICDL_VERSION: "cache-key"
         with:
           prefix-key: stable-release
+          shared-key: release
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -202,8 +210,17 @@ jobs:
           cargo build --release -p rusticdl-updater
           cargo build --release -p rusticdl-native-host
 
+      - name: Cache cargo-packager
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-packager
+            ~/.cargo/bin/cargo-packager.exe
+          key: cargo-packager-0.11.8-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install cargo-packager
-        run: cargo install cargo-packager --locked --version 0.11.8
+        shell: bash
+        run: bash "${RUNNER_TEMP}/ci_install_cargo_packager.sh"
 
       - name: Build browser extension
         working-directory: apps/extension
@@ -211,8 +228,34 @@ jobs:
           npm ci
           npm run build
 
+      - name: Skip packager rebuild in CI
+        # The nightly SHA's Cargo.toml still always rebuilds. CI already built
+        # release binaries; local `cargo packager` is unchanged.
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PY" - <<'PY'
+          from pathlib import Path
+          import re
+          path = Path("Cargo.toml")
+          text = path.read_text(encoding="utf-8")
+          new, n = re.subn(
+              r'^before-packaging-command = ".*"$',
+              'before-packaging-command = "echo CARGO_PACKAGER_SKIP_BUILD"',
+              text,
+              count=1,
+              flags=re.M,
+          )
+          if n != 1:
+              raise SystemExit(f"PACKAGER_HOOK_PATCH_FAIL count={n}")
+          path.write_text(new, encoding="utf-8")
+          print("PACKAGER_HOOK_SKIPPED")
+          PY
+
       - name: Package release assets
         shell: pwsh
+        env:
+          CARGO_PACKAGER_SKIP_BUILD: "1"
         run: |
           $ErrorActionPreference = "Stop"
           powershell -ExecutionPolicy Bypass -File scripts/package-release-assets.ps1
@@ -316,8 +359,13 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        env:
+          # rust-cache hashes every RUST* env; keep the real stamp on the build, not the key.
+          RUSTICDL_VERSION: "cache-key"
         with:
           prefix-key: stable-release
+          shared-key: release
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Build macOS release binaries
         run: |
@@ -442,8 +490,13 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        env:
+          # rust-cache hashes every RUST* env; keep the real stamp on the build, not the key.
+          RUSTICDL_VERSION: "cache-key"
         with:
           prefix-key: stable-release
+          shared-key: release
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Build Linux release binaries
         run: |

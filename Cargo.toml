@@ -98,7 +98,7 @@ homepage = "https://github.com/JustNak/RusticDL"
 icons = ["assets/brand/icon.ico", "assets/brand/icon-*.png"]
 formats = ["nsis"]
 out-dir = "dist-release"
-before-packaging-command = "cargo build --release -p rusticdl -p rusticdl-native-host -p rusticdl-updater"
+before-packaging-command = "scripts\\packager-before-build.cmd"
 binaries = [
   { path = "rusticdl", main = true },
   { path = "rusticdl-updater", main = false },
