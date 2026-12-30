@@ -17,8 +17,6 @@
 
 mod github;
 mod launch;
-#[cfg(test)]
-mod private_dir;
 mod version;
 
 pub use github::{

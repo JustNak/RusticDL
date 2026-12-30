@@ -66,7 +66,6 @@ pub fn download_installer(
 ) -> Result<PathBuf, String> {
     // Validate SHA-256 requirement up front before spending bandwidth.
     let expected = require_expected_sha256(expected_sha256)?;
-    let expected_hash = Some(expected.as_str());
 
     progress.set_status("Connecting to download server…".into());
     progress.set_detail(String::new());
@@ -118,7 +117,7 @@ pub fn download_installer(
     progress.set_detail(String::new());
     progress.set_progress_unknown();
 
-    if let Err(err) = verify_downloaded_file(&part_path, expected_size, expected_hash) {
+    if let Err(err) = verify_downloaded_file(&part_path, expected_size, &expected) {
         let _ = std::fs::remove_file(&part_path);
         return Err(err);
     }
@@ -280,7 +279,7 @@ fn percent_of(downloaded: u64, total: u64) -> u32 {
 pub(crate) fn verify_downloaded_file(
     path: &Path,
     expected_size: Option<u64>,
-    expected_sha256: Option<&str>,
+    expected_sha256: &str,
 ) -> Result<(), String> {
     let meta = std::fs::metadata(path)
         .map_err(|e| format!("Downloaded installer is missing or unreadable: {e}"))?;
@@ -302,9 +301,7 @@ The download may have been truncated. Try again or install manually from the rel
     #[cfg(windows)]
     verify_pe_header(path)?;
 
-    if let Some(expected) = expected_sha256 {
-        verify_sha256(path, expected)?;
-    }
+    verify_sha256(path, expected_sha256)?;
     Ok(())
 }
 
@@ -415,6 +412,118 @@ mod tests {
         dir
     }
 
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    struct NoopProgress;
+    impl ProgressSink for NoopProgress {
+        fn set_status(&self, _text: String) {}
+        fn set_detail(&self, _text: String) {}
+        fn set_phase(&self, _phase: crate::work::UpdatePhase) {}
+        fn set_progress_percent(&self, _percent: u32) {}
+        fn set_progress_unknown(&self) {}
+    }
+
+    // Starts with MZ so Windows PE-header verification is not the failing check.
+    const BODY: &[u8] = b"MZ rusticdl-sha256-fixture\n";
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap()
+    }
+
+    fn with_updater_home<R>(f: impl FnOnce(&Path) -> R) -> R {
+        let _guard = env_lock();
+        let home = unique_temp_dir("dlhome");
+        let old_state = std::env::var_os("XDG_STATE_HOME");
+        let old_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        let old_cache = std::env::var_os("XDG_CACHE_HOME");
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("XDG_STATE_HOME", &home);
+        std::env::remove_var("XDG_RUNTIME_DIR");
+        std::env::remove_var("XDG_CACHE_HOME");
+        std::env::set_var("HOME", &home);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(home.as_path())));
+        match &old_state {
+            Some(value) => std::env::set_var("XDG_STATE_HOME", value),
+            None => std::env::remove_var("XDG_STATE_HOME"),
+        }
+        match &old_runtime {
+            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+        match &old_cache {
+            Some(value) => std::env::set_var("XDG_CACHE_HOME", value),
+            None => std::env::remove_var("XDG_CACHE_HOME"),
+        }
+        match &old_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        match result {
+            Ok(value) => value,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    fn downloads_dir(home: &Path) -> PathBuf {
+        home.join("rusticdl").join("updater").join("downloads")
+    }
+
+    /// Serves one HTTP response. `hits` increments when a client connects.
+    fn spawn_one_response(
+        body: &'static [u8],
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_thread = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            hits_thread.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .ok();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+        });
+        (port, hits)
+    }
+
+    fn unblock_listener(port: u16) {
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    }
+
     #[test]
     fn verify_sha256_accepts_matching_digest() {
         let dir = unique_temp_dir("sha256");
@@ -491,17 +600,35 @@ mod tests {
     #[test]
     fn verify_downloaded_file_rejects_size_mismatch_and_empty() {
         let dir = unique_temp_dir("verify-size");
+        let dummy = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let empty = dir.join("empty.exe");
         std::fs::write(&empty, b"").expect("empty");
-        assert!(verify_downloaded_file(&empty, None, None)
+        assert!(verify_downloaded_file(&empty, None, dummy)
             .unwrap_err()
             .contains("empty"));
 
         let short = dir.join("short.exe");
         std::fs::write(&short, b"MZ123456").expect("short");
-        let err = verify_downloaded_file(&short, Some(1024), None).unwrap_err();
+        let err = verify_downloaded_file(&short, Some(1024), dummy).unwrap_err();
         assert!(err.contains("size mismatch"));
-        verify_downloaded_file(&short, Some(8), None).expect("exact MZ payload passes");
+        let matching = sha256_hex(b"MZ123456");
+        verify_downloaded_file(&short, Some(8), &matching).expect("exact MZ payload passes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_downloaded_file_requires_matching_digest() {
+        let dir = unique_temp_dir("verify-digest");
+        let path = dir.join("payload.bin");
+        std::fs::write(&path, b"MZ123456").expect("write");
+        let wrong = "0000000000000000000000000000000000000000000000000000000000000000";
+        let err = verify_downloaded_file(&path, None, wrong).unwrap_err();
+        assert!(
+            err.contains("SHA-256 mismatch"),
+            "expected SHA-256 mismatch, got {err}"
+        );
+        let matching = sha256_hex(b"MZ123456");
+        verify_downloaded_file(&path, None, &matching).expect("matching digest");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -546,5 +673,118 @@ mod tests {
             "expected missing SHA-256, got {missing}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_missing_sha256_makes_no_request_and_no_run_dir() {
+        use std::sync::atomic::Ordering;
+
+        with_updater_home(|home| {
+            let (port, hits) = spawn_one_response(BODY);
+            let url = format!("http://127.0.0.1:{port}/{SETUP_ASSET_NAME}");
+            for (label, sha) in [("absent", None), ("blank", Some("   "))] {
+                let err = match download_installer(&url, None, sha, &NoopProgress) {
+                    Ok(path) => panic!(
+                        "expected missing SHA-256 for {label}, got success {}",
+                        path.display()
+                    ),
+                    Err(err) => err,
+                };
+                assert!(
+                    err.contains("missing SHA-256"),
+                    "expected missing SHA-256 for {label}, got {err}"
+                );
+                assert_eq!(
+                    hits.load(Ordering::SeqCst),
+                    0,
+                    "HTTP request was made to {url} for {label}"
+                );
+                assert!(
+                    !downloads_dir(home).exists(),
+                    "download dir appeared for {label}: {}",
+                    downloads_dir(home).display()
+                );
+            }
+            unblock_listener(port);
+        });
+    }
+
+    #[test]
+    fn download_checksum_mismatch_removes_run_dir() {
+        with_updater_home(|home| {
+            let (port, _hits) = spawn_one_response(BODY);
+            let url = format!("http://127.0.0.1:{port}/{SETUP_ASSET_NAME}");
+            let wrong = "0000000000000000000000000000000000000000000000000000000000000000";
+            let err = match download_installer(&url, None, Some(wrong), &NoopProgress) {
+                Ok(path) => panic!(
+                    "expected SHA-256 mismatch for {}, got success",
+                    path.display()
+                ),
+                Err(err) => err,
+            };
+            let got = sha256_hex(BODY);
+            let path = err
+                .strip_prefix("SHA-256 mismatch for ")
+                .and_then(|rest| rest.split(".\n").next())
+                .unwrap_or("");
+            let expected = format!(
+                "SHA-256 mismatch for {path}.\nExpected {wrong}\nGot      {got}\n\
+The download may be corrupt. Install manually from the release page."
+            );
+            assert_eq!(err, expected, "expected {expected}, got {err}");
+            let part = PathBuf::from(path);
+            assert!(
+                part.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".part")),
+                "mismatch path should be the .part file, got {path}"
+            );
+            let final_name = part
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".part"))
+                .expect("part suffix");
+            let final_path = part.with_file_name(final_name);
+            assert!(!part.exists(), "part still exists: {}", part.display());
+            assert!(
+                !final_path.exists(),
+                "final file still exists: {}",
+                final_path.display()
+            );
+            if let Ok(entries) = std::fs::read_dir(downloads_dir(home)) {
+                let leftover: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+                assert!(leftover.is_empty(), "download dir not empty: {leftover:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn download_rejects_sha256_that_is_not_64_hex_before_request() {
+        use std::sync::atomic::Ordering;
+
+        with_updater_home(|home| {
+            let (port, hits) = spawn_one_response(BODY);
+            let url = format!("http://127.0.0.1:{port}/{SETUP_ASSET_NAME}");
+            let err = match download_installer(&url, None, Some("not-a-sha256"), &NoopProgress) {
+                Ok(path) => panic!("expected 64 hex, got success {}", path.display()),
+                Err(err) => err,
+            };
+            assert_eq!(
+                err,
+                "Update SHA-256 must be 64 hex characters. Refuse to install an unverified archive.",
+                "expected 64 hex, got {err}"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                0,
+                "HTTP request was made to {url}"
+            );
+            assert!(
+                !downloads_dir(home).exists(),
+                "download dir appeared: {}",
+                downloads_dir(home).display()
+            );
+            unblock_listener(port);
+        });
     }
 }

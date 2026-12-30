@@ -102,13 +102,11 @@ fn main() {
     std::process::exit(code);
 }
 
-/// Check `--expected-sha256` before the single-instance lock or the progress window.
-/// A local installer with a missing or malformed hash never takes either.
+/// Check `--expected-sha256` before the single-instance lock, the log file, or
+/// the progress window. Every mode (download URL and local installer) requires
+/// a valid 64-hex hash. Missing, empty, and blank values all fail closed.
 fn validate_sha256_args(args: &UpdaterArgs) -> Result<(), String> {
-    if args.installer_path.is_some() || args.expected_sha256.is_some() {
-        download::require_expected_sha256(args.expected_sha256.as_deref())?;
-    }
-    Ok(())
+    download::require_expected_sha256(args.expected_sha256.as_deref()).map(|_| ())
 }
 
 fn format_version_badge(from: Option<&str>, to: Option<&str>) -> Option<String> {
@@ -144,6 +142,30 @@ mod tests {
             err,
             "Update is missing SHA-256. Refuse to install an unverified archive."
         );
+    }
+
+    #[test]
+    fn download_url_without_sha256_is_rejected_before_the_lock() {
+        let missing = "Update is missing SHA-256. Refuse to install an unverified archive.";
+        for (label, extra) in [
+            ("absent", Vec::<&str>::new()),
+            ("empty", vec!["--expected-sha256", ""]),
+            ("blank", vec!["--expected-sha256", "   "]),
+        ] {
+            let mut argv = vec![
+                "--app-exe",
+                "rusticdl.exe",
+                "--download-url",
+                "http://127.0.0.1:9/setup.bin",
+            ];
+            argv.extend(extra);
+            let args = UpdaterArgs::parse(argv).expect(label);
+            let err = validate_sha256_args(&args).expect_err(label);
+            assert_eq!(
+                err, missing,
+                "expected missing SHA-256 for {label}, got {err}"
+            );
+        }
     }
 
     #[test]
