@@ -54,8 +54,12 @@ OS_ARTIFACTS = {
 REQUIRED_RELEASE_ASSETS = WINDOWS_ARTIFACTS + LINUX_ARTIFACTS + MACOS_ARTIFACTS + (
     "SHA256SUMS",
 )
-CHECKSUMMED_RELEASE_ASSETS = tuple(
-    name for name in REQUIRED_RELEASE_ASSETS if name != "SHA256SUMS"
+# GNU SHA256SUMS lists these four only (zips are not hashed; docs/releases.md).
+CHECKSUMMED_RELEASE_ASSETS = (
+    "RusticDL-linux-x64.tar.gz",
+    "RusticDL-windows-x64-setup.exe",
+    "RusticDL-macos-arm64.tar.gz",
+    "RusticDL-macos-arm64.dmg",
 )
 # GNU sha256sum text mode (two spaces) or binary mode (space + asterisk).
 SHA256SUMS_LINE = re.compile(r"^([0-9a-f]{64}) [ *](.+)$")
