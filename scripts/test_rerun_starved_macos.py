@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import unittest
 
@@ -17,6 +18,10 @@ import rerun_starved_macos as rerun  # noqa: E402
 
 DATA = os.path.join(ROOT, "scripts", "testdata")
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "rerun-starved-macos.yml")
+CI_YML = os.path.join(ROOT, ".github", "workflows", "ci.yml")
+STABLE_YML = os.path.join(ROOT, ".github", "workflows", "stable-release.yml")
+MATRIX_NAME = re.compile(r"\$\{\{\s*matrix\.name\s*\}\}")
+MACOS_RUNNER = re.compile(r"^macos-")
 
 STARVED = os.path.join(DATA, "run-51283540266-starved-macos.json")
 WINDOWS = os.path.join(DATA, "run-50980415197-windows-failure.json")
@@ -38,15 +43,120 @@ def load_run(path: str) -> tuple[dict, list]:
     return run, data["jobs"]
 
 
+def _unquote(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1]
+    return value
+
+
+def _job_blocks(path: str) -> dict[str, list[str]]:
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().split("\n")
+    jobs_at = None
+    for i, line in enumerate(lines):
+        if line.rstrip() == "jobs:":
+            jobs_at = i
+            break
+    if jobs_at is None:
+        raise AssertionError(f"no jobs: in {path}")
+    blocks: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in lines[jobs_at + 1 :]:
+        if line.strip() and not line.startswith(" "):
+            break
+        match = re.fullmatch(r"  ([A-Za-z0-9_-]+):", line.rstrip())
+        if match:
+            current = match.group(1)
+            blocks[current] = []
+            continue
+        if current is not None:
+            blocks[current].append(line)
+    return blocks
+
+
+def _field(block: list[str], key: str) -> str | None:
+    prefix = f"    {key}:"
+    for line in block:
+        if line.startswith(prefix):
+            return _unquote(line[len(prefix) :].strip())
+    return None
+
+
+def _matrix_include(block: list[str]) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    in_include = False
+    for line in block:
+        stripped = line.strip()
+        if stripped == "include:":
+            in_include = True
+            continue
+        if not in_include:
+            continue
+        if line.startswith("          - "):
+            current = {}
+            rows.append(current)
+            rest = stripped[2:].strip()
+            if ":" in rest:
+                key, value = rest.split(":", 1)
+                current[key.strip()] = _unquote(value.strip())
+            continue
+        if current is not None and line.startswith("            ") and ":" in stripped:
+            key, value = stripped.split(":", 1)
+            current[key.strip()] = _unquote(value.strip())
+            continue
+        if line.startswith("    ") and not line.startswith("     "):
+            in_include = False
+            current = None
+    return rows
+
+
+def _expand_macos_names(job_id: str, block: list[str]) -> list[str]:
+    title = _field(block, "name") or job_id
+    runs_on = _field(block, "runs-on") or ""
+    rows = _matrix_include(block)
+    names: list[str] = []
+    if rows:
+        for row in rows:
+            runner = runs_on
+            if "matrix.os" in runs_on:
+                runner = row.get("os") or ""
+            elif "matrix." in runs_on:
+                runner = row.get("runs-on") or row.get("os") or ""
+            if MACOS_RUNNER.match(runner):
+                names.append(MATRIX_NAME.sub(row.get("name", ""), title))
+        return names
+    if MACOS_RUNNER.match(runs_on):
+        names.append(title)
+    return names
+
+
+def macos_job_names_ci_can_produce() -> list[str]:
+    """GitHub job names for every macos-* job CI can emit (matrix-expanded)."""
+    ci_blocks = _job_blocks(CI_YML)
+    stable_blocks = _job_blocks(STABLE_YML)
+    callee_macos: list[str] = []
+    for job_id, block in stable_blocks.items():
+        callee_macos.extend(_expand_macos_names(job_id, block))
+    found: list[str] = []
+    for job_id, block in ci_blocks.items():
+        uses = _field(block, "uses") or ""
+        if uses.endswith("stable-release.yml"):
+            prefix = _field(block, "name") or job_id
+            found.extend(f"{prefix} / {name}" for name in callee_macos)
+            continue
+        found.extend(_expand_macos_names(job_id, block))
+    return found
+
+
 class ExactJobNames(unittest.TestCase):
-    def test_allowlist_is_the_ci_macos_job_names(self) -> None:
-        self.assertEqual(
-            rerun.MACOS_JOB_NAMES,
-            (
-                "Rust (macOS)",
-                "Stable release dry run / Build release (macOS)",
-            ),
-        )
+    def test_every_ci_macos_job_is_in_the_allowlist(self) -> None:
+        produced = macos_job_names_ci_can_produce()
+        self.assertIn("Rust (macOS)", produced)
+        self.assertIn("Stable release dry run / Build release (macOS)", produced)
+        self.assertIn("Seed release cache (macOS)", rerun.MACOS_JOB_NAMES)
+        for name in produced:
+            self.assertIn(name, rerun.MACOS_JOB_NAMES, name)
 
 
 class StarvedMustRerun(unittest.TestCase):
@@ -93,6 +203,94 @@ class StarvedMustRerun(unittest.TestCase):
         }
         self.assertTrue(rerun.is_starved_macos_job(fake, anns))
         self.assertFalse(rerun.is_starved_macos_job(fake, []))
+
+
+class DualStarvation(unittest.TestCase):
+    """Seed macOS starves the same way as Rust (macOS) on a master push."""
+
+    RUN = {"name": "CI", "conclusion": "failure", "run_attempt": 1}
+
+    def test_rust_and_seed_macos_both_starved_reruns(self) -> None:
+        jobs = [
+            {"name": "Rust (Windows)", "conclusion": "success", "runner_name": "x"},
+            {"name": "Rust (Ubuntu)", "conclusion": "success", "runner_name": "x"},
+            {
+                "name": "Rust (macOS)",
+                "conclusion": "cancelled",
+                "runner_name": "",
+                "id": 11,
+            },
+            {
+                "name": "Seed release cache (Windows)",
+                "conclusion": "success",
+                "runner_name": "x",
+            },
+            {
+                "name": "Seed release cache (Linux)",
+                "conclusion": "success",
+                "runner_name": "x",
+            },
+            {
+                "name": "Seed release cache (macOS)",
+                "conclusion": "cancelled",
+                "runner_name": "",
+                "id": 12,
+            },
+            {"name": "Extension", "conclusion": "success", "runner_name": "x"},
+            {"name": "Extension e2e", "conclusion": "success", "runner_name": "x"},
+            {
+                "name": "Latest nightly resolve",
+                "conclusion": "success",
+                "runner_name": "x",
+            },
+        ]
+        ok, reason = rerun.should_rerun(self.RUN, jobs)
+        self.assertEqual(
+            (ok, reason),
+            (
+                True,
+                "starved_macos:Rust (macOS),Seed release cache (macOS)",
+            ),
+        )
+        seed_only = rerun.should_rerun(
+            self.RUN,
+            [
+                {
+                    "name": "Seed release cache (macOS)",
+                    "conclusion": "cancelled",
+                    "runner_name": "",
+                    "id": 1,
+                }
+            ],
+        )
+        self.assertEqual(
+            seed_only,
+            (True, "starved_macos:Seed release cache (macOS)"),
+        )
+        rust_only = rerun.should_rerun(
+            self.RUN,
+            [
+                {
+                    "name": "Rust (macOS)",
+                    "conclusion": "cancelled",
+                    "runner_name": "",
+                    "id": 1,
+                }
+            ],
+        )
+        self.assertEqual(rust_only, (True, "starved_macos:Rust (macOS)"))
+
+    def test_genuine_macos_failure_does_not_rerun(self) -> None:
+        jobs = [
+            {
+                "name": "Rust (macOS)",
+                "conclusion": "failure",
+                "runner_name": "GitHub Actions 1",
+                "id": 1,
+            }
+        ]
+        ok, reason = rerun.should_rerun(self.RUN, jobs)
+        self.assertEqual((ok, reason), (False, "not_starved:Rust (macOS)"))
 
 
 class RealFailureMustNotRerun(unittest.TestCase):
