@@ -27,6 +27,7 @@ import {
   normalizeCaptureUrl,
   preferredSuggestedFilename,
   rememberDownloadRedirect,
+  sanitizeSuggestedFilename,
   shouldCaptureDownloadItem,
   shouldPauseDownloadItem,
   shouldWaitForDownloadName,
@@ -424,9 +425,13 @@ export function restoreDownloadOptions(
   const options: { url: string; filename?: string; incognito?: boolean; cookieStoreId?: string } = {
     url: snapshot.url,
   };
-  const name = snapshot.filename?.split(/[\\/]/).pop();
-  if (name && !/[\\/:]/.test(name)) {
-    options.filename = name;
+  // Path / drive-letter names must not be restored as relative download names
+  // (Chromium would write outside the downloads folder). Sanitize only after
+  // that check so `C:evil` stays rejected instead of becoming `C_evil`.
+  const rawBase = snapshot.filename?.split(/[\\/]/).pop();
+  if (rawBase && !/[\\/:]/.test(rawBase)) {
+    const name = sanitizeSuggestedFilename(rawBase);
+    if (name) options.filename = name;
   }
   if (isFirefox) {
     if (snapshot.incognito) options.incognito = true;

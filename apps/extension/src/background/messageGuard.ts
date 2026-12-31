@@ -1,5 +1,5 @@
 import type { PopupRequest } from '../shared/messages';
-import { httpOrigin } from './captureFilter';
+import { httpOrigin, sanitizeSuggestedFilename } from './captureFilter';
 
 export type DownloadAttrHintMessage = {
   type: 'download_attr_hint';
@@ -47,8 +47,11 @@ export function isDownloadAttrHintMessage(message: unknown): message is Download
   const raw = message as Partial<DownloadAttrHintMessage>;
   if (raw.type !== 'download_attr_hint') return false;
   if (typeof raw.url !== 'string' || typeof raw.filename !== 'string') return false;
-  const filename = raw.filename.trim();
-  return filename.length > 0 && filename.length <= 255 && Boolean(httpOrigin(raw.url));
+  // Reject path-like and empty-after-sanitize names; bidi/format chars are
+  // stripped by sanitizeSuggestedFilename so a spoofed extension cannot pass.
+  const filename = sanitizeSuggestedFilename(raw.filename);
+  if (!filename || filename.length > 255 || /[\\/]/.test(raw.filename)) return false;
+  return Boolean(httpOrigin(raw.url));
 }
 
 /**
