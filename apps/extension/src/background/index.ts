@@ -2,7 +2,6 @@ import {
   isErrorResponse,
   toUserFacingMessage,
   type ExtensionIntegrationSettings,
-  type HostToExtensionResponse,
 } from '@rusticdl/protocol';
 import browser from './browser';
 import {
@@ -170,7 +169,7 @@ function createContextMenuItem(): Promise<void> {
   ).then(() => undefined);
 }
 
-async function refreshConnectionState(): Promise<HostToExtensionResponse> {
+async function refreshConnectionState(): Promise<PopupStateResponse> {
   const response = await pingNativeHost();
   if (isErrorResponse(response)) {
     const connection = connectionForErrorCode(response.code);
@@ -180,7 +179,7 @@ async function refreshConnectionState(): Promise<HostToExtensionResponse> {
       connection,
     );
     await updateBrowserBadge(state);
-    return response;
+    return state;
   }
 
   const previousMenuEnabled = cachedSettings?.contextMenuEnabled;
@@ -192,7 +191,7 @@ async function refreshConnectionState(): Promise<HostToExtensionResponse> {
     await ensureContextMenu();
   }
   await updateBrowserBadge(state);
-  return response;
+  return state;
 }
 
 async function updateBrowserBadge(state: PopupStateResponse) {
@@ -406,22 +405,19 @@ async function handlePopupMessage(message: PopupRequest): Promise<PopupStateResp
   switch (message.type) {
     case 'popup_get_state':
       return getPopupState();
-    case 'popup_ping': {
-      await refreshConnectionState();
-      return getPopupState();
-    }
+    case 'popup_ping':
+      // refreshConnectionState already persisted + returned popup state.
+      return refreshConnectionState();
     case 'popup_open_app': {
       const response = await openApp();
       if (isErrorResponse(response)) {
-        await setHostError(
+        return setHostError(
           response.code,
           response.message || toUserFacingMessage(response.code, response.message),
           connectionForErrorCode(response.code),
         );
-      } else {
-        await setLastResult('connected', response);
       }
-      return getPopupState();
+      return setLastResult('connected', response);
     }
     case 'popup_open_options': {
       await browser.runtime.openOptionsPage();
@@ -430,11 +426,11 @@ async function handlePopupMessage(message: PopupRequest): Promise<PopupStateResp
     case 'extension_settings_update': {
       const settings = rememberSettings(await setExtensionSettings(message.settings));
       const response = await saveExtensionSettings(settings);
-      if (!isErrorResponse(response) && response.ok && response.type === 'pong') {
-        await setLastResult('connected', response);
-      }
+      const state = !isErrorResponse(response) && response.ok && response.type === 'pong'
+        ? await setLastResult('connected', response)
+        : await getPopupState();
       await ensureContextMenu();
-      return getPopupState();
+      return state;
     }
     case 'appearance_settings_get': {
       const appearanceSettings = await getAppearanceSettings();

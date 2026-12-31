@@ -6,7 +6,8 @@
   "scripts": {
     "build": "node ./scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node ./scripts/test-firefox-capture.mjs && node ./scripts/test-capture-security.mjs && node ./scripts/test-popup.mjs && node ./scripts/test-theme-palette.mjs && node ./scripts/test-popup-browser.mjs",
+    "test": "node ./scripts/test-firefox-capture.mjs && node ./scripts/test-capture-security.mjs && node ./scripts/bench-extension-state.mjs && node ./scripts/test-popup.mjs && node ./scripts/test-theme-palette.mjs && node ./scripts/test-popup-browser.mjs",
+    "bench:state": "node ./scripts/bench-extension-state.mjs",
     "e2e": "playwright test -c e2e/playwright.config.ts"
   },
   "dependencies": {

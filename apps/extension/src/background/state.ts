@@ -20,6 +20,8 @@ import {
 const STATE_KEY = 'popup-state';
 const EXTENSION_SETTINGS_KEY = 'extension-settings';
 
+const STORAGE_KEYS = [STATE_KEY, APPEARANCE_STORAGE_KEY, EXTENSION_SETTINGS_KEY] as const;
+
 const defaultState: PopupStateResponse = {
   connection: 'checking',
   isSubmitting: false,
@@ -28,62 +30,106 @@ const defaultState: PopupStateResponse = {
   extensionVersion: readExtensionVersion(),
 };
 
-export async function getAppearanceSettings(): Promise<AppearanceSettings> {
-  const stored = await browser.storage.local.get(APPEARANCE_STORAGE_KEY);
-  const fromDedicated = stored[APPEARANCE_STORAGE_KEY] as Partial<AppearanceSettings> | undefined;
-  if (fromDedicated) {
-    return normalizeAppearanceSettings(fromDedicated);
-  }
+type LocalBundle = {
+  popup: Partial<PopupStateResponse> | undefined;
+  appearance: Partial<AppearanceSettings> | undefined;
+  extensionSettings: Partial<ExtensionIntegrationSettings> | undefined;
+  /** True when appearance lived only inside popup-state and needs a dedicated write. */
+  needsAppearanceMigration: boolean;
+};
 
-  // One-time migration: older builds kept appearance only inside popup-state.
-  const popupStored = await browser.storage.local.get(STATE_KEY);
-  const legacy = (popupStored[STATE_KEY] as Partial<PopupStateResponse> | undefined)
-    ?.appearanceSettings;
-  const migrated = normalizeAppearanceSettings(legacy);
-  await browser.storage.local.set({ [APPEARANCE_STORAGE_KEY]: migrated });
-  return migrated;
+async function readLocalBundle(): Promise<LocalBundle> {
+  const stored = await browser.storage.local.get([...STORAGE_KEYS]);
+  const popup = stored[STATE_KEY] as Partial<PopupStateResponse> | undefined;
+  const appearance = stored[APPEARANCE_STORAGE_KEY] as Partial<AppearanceSettings> | undefined;
+  const extensionSettings = stored[EXTENSION_SETTINGS_KEY] as
+    | Partial<ExtensionIntegrationSettings>
+    | undefined;
+  return {
+    popup,
+    appearance,
+    extensionSettings,
+    needsAppearanceMigration: !appearance && Boolean(popup?.appearanceSettings),
+  };
+}
+
+function appearanceFromBundle(bundle: LocalBundle): AppearanceSettings {
+  if (bundle.appearance) {
+    return normalizeAppearanceSettings(bundle.appearance);
+  }
+  return normalizeAppearanceSettings(bundle.popup?.appearanceSettings);
+}
+
+function popupFromBundle(bundle: LocalBundle): PopupStateResponse {
+  const state = { ...defaultState, ...(bundle.popup ?? {}) };
+  return {
+    ...state,
+    extensionVersion: state.extensionVersion ?? readExtensionVersion(),
+    // Appearance always comes from the dedicated key (FOUC cache / live sync).
+    appearanceSettings: appearanceFromBundle(bundle),
+    // Popup UI keeps reading the embedded copy inside popup-state (same as
+    // before the storage batch). Capture code uses getExtensionSettings().
+    extensionSettings: normalizeExtensionSettings(state.extensionSettings),
+  };
+}
+
+export async function getAppearanceSettings(): Promise<AppearanceSettings> {
+  const bundle = await readLocalBundle();
+  const normalized = appearanceFromBundle(bundle);
+  if (bundle.needsAppearanceMigration) {
+    await browser.storage.local.set({ [APPEARANCE_STORAGE_KEY]: normalized });
+  }
+  return normalized;
 }
 
 export async function setAppearanceSettings(
   settings: Partial<AppearanceSettings> | AppearanceSettings,
 ): Promise<AppearanceSettings> {
   const normalized = normalizeAppearanceSettings(settings);
-  const current = await getAppearanceSettings();
+  const bundle = await readLocalBundle();
+  const current = appearanceFromBundle(bundle);
   // Both sides come out of normalizeAppearanceSettings, so key order matches and
   // this also catches a palette change with the same accents.
   if (JSON.stringify(current) === JSON.stringify(normalized)) {
     return current;
   }
-  await browser.storage.local.set({ [APPEARANCE_STORAGE_KEY]: normalized });
-  await updatePopupState({ appearanceSettings: normalized });
+  const nextPopup: PopupStateResponse = {
+    ...popupFromBundle(bundle),
+    appearanceSettings: normalized,
+  };
+  await browser.storage.local.set({
+    [APPEARANCE_STORAGE_KEY]: normalized,
+    [STATE_KEY]: nextPopup,
+  });
   return normalized;
 }
 
 export async function getPopupState(): Promise<PopupStateResponse> {
-  const stored = await browser.storage.local.get(STATE_KEY);
-  const state = { ...defaultState, ...(stored[STATE_KEY] as Partial<PopupStateResponse> | undefined) };
-  const appearanceSettings = await getAppearanceSettings();
-  return {
-    ...state,
-    extensionVersion: state.extensionVersion ?? readExtensionVersion(),
-    // Always prefer the dedicated local store over anything cached in popup-state.
-    appearanceSettings,
-  };
+  const bundle = await readLocalBundle();
+  const state = popupFromBundle(bundle);
+  if (bundle.needsAppearanceMigration) {
+    await browser.storage.local.set({ [APPEARANCE_STORAGE_KEY]: state.appearanceSettings });
+  }
+  return state;
 }
 
 export async function updatePopupState(
   update: Partial<PopupStateResponse>,
 ): Promise<PopupStateResponse> {
-  const current = await getPopupState();
+  const bundle = await readLocalBundle();
+  const current = popupFromBundle(bundle);
   const nextState: PopupStateResponse = {
     ...current,
     ...update,
-    // Cached desktop appearance (or defaults when never connected).
     appearanceSettings: normalizeAppearanceSettings(
       update.appearanceSettings ?? current.appearanceSettings,
     ),
   };
-  await browser.storage.local.set({ [STATE_KEY]: nextState });
+  const writes: Record<string, unknown> = { [STATE_KEY]: nextState };
+  if (bundle.needsAppearanceMigration || update.appearanceSettings) {
+    writes[APPEARANCE_STORAGE_KEY] = nextState.appearanceSettings;
+  }
+  await browser.storage.local.set(writes);
   return nextState;
 }
 
@@ -98,8 +144,15 @@ export async function setExtensionSettings(
   settings: ExtensionIntegrationSettings,
 ): Promise<ExtensionIntegrationSettings> {
   const normalized = normalizeExtensionSettings(settings);
-  await browser.storage.local.set({ [EXTENSION_SETTINGS_KEY]: normalized });
-  await updatePopupState({ extensionSettings: normalized });
+  const bundle = await readLocalBundle();
+  const nextPopup: PopupStateResponse = {
+    ...popupFromBundle(bundle),
+    extensionSettings: normalized,
+  };
+  await browser.storage.local.set({
+    [EXTENSION_SETTINGS_KEY]: normalized,
+    [STATE_KEY]: nextPopup,
+  });
   return normalized;
 }
 
@@ -108,34 +161,44 @@ export async function setHostError(
   message: string,
   connection: PopupStateResponse['connection'],
 ) {
-  const extensionSettings = await getExtensionSettings();
-  return updatePopupState({
+  const bundle = await readLocalBundle();
+  const extensionSettings = normalizeExtensionSettings(bundle.extensionSettings);
+  const nextState: PopupStateResponse = {
+    ...popupFromBundle(bundle),
     connection,
     isSubmitting: false,
     extensionSettings,
     lastResult: undefined,
     lastError: { code, message },
-  });
+  };
+  await browser.storage.local.set({ [STATE_KEY]: nextState });
+  return nextState;
 }
 
+/**
+ * Apply a native-host response into local storage in one read + one write.
+ * Previously nested get/setAppearance + get/setExtension + updatePopupState
+ * issued ~10 storage ops per ping and raced under MV3 suspend.
+ */
 export async function setLastResult(
   connection: PopupStateResponse['connection'],
   response: HostToExtensionResponse,
 ) {
-  const currentState = await getPopupState();
+  const bundle = await readLocalBundle();
+  const currentState = popupFromBundle(bundle);
   const payload =
     response.ok && response.type === 'pong' ? (response.payload as PongPayload) : undefined;
+
   const extensionSettings = payload?.extensionSettings
-    ? await setExtensionSettings(payload.extensionSettings)
-    : await getExtensionSettings();
+    ? normalizeExtensionSettings(payload.extensionSettings)
+    : normalizeExtensionSettings(bundle.extensionSettings);
 
-  // Desktop is authoritative for theme/accent. Piggyback on pong (ping, settings
-  // save, open-app) — no dedicated appearance polling.
   const appearanceSettings = payload?.appearanceSettings
-    ? await setAppearanceSettings(payload.appearanceSettings)
-    : await getAppearanceSettings();
+    ? normalizeAppearanceSettings(payload.appearanceSettings)
+    : appearanceFromBundle(bundle);
 
-  return updatePopupState({
+  const nextState: PopupStateResponse = {
+    ...currentState,
     connection: payload?.connectionState ?? connection,
     isSubmitting: false,
     queueSummary: payload?.queueSummary ?? currentState.queueSummary,
@@ -144,7 +207,17 @@ export async function setLastResult(
     desktopAppVersion: payload?.appVersion ?? currentState.desktopAppVersion,
     lastResult: response,
     lastError: response.ok ? undefined : { code: response.code, message: response.message },
-  });
+  };
+
+  const writes: Record<string, unknown> = { [STATE_KEY]: nextState };
+  if (payload?.extensionSettings) {
+    writes[EXTENSION_SETTINGS_KEY] = extensionSettings;
+  }
+  if (payload?.appearanceSettings || bundle.needsAppearanceMigration) {
+    writes[APPEARANCE_STORAGE_KEY] = appearanceSettings;
+  }
+  await browser.storage.local.set(writes);
+  return nextState;
 }
 
 function readExtensionVersion(): string {
