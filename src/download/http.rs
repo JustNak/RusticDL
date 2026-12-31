@@ -1544,8 +1544,10 @@ pub(crate) async fn apply_preflight(
     }
     ctx.preflight_done = true;
     let client = download_client().ok()?;
-    // Browser captures mint a one-time Inst-FS / Drive Location; discover it without consuming the hop.
-    if ctx.handoff_auth.is_some() {
+    // Browser captures mint a one-time Inst-FS / Drive Location; discover it
+    // without consuming the hop. Only Cookie/Authorization count — User-Agent
+    // / Referer alone (always sent by the extension) must not skip range probes.
+    if super::handoff::handoff_auth_has_session_secrets(ctx.handoff_auth.as_ref()) {
         if let Some(location) = super::preflight::discover_handoff_location(
             &client,
             &ctx.job.url,
