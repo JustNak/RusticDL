@@ -346,25 +346,41 @@ pub(crate) fn resolve_redirect_location(
     current: &str,
     location: &str,
 ) -> Result<String, DownloadError> {
-    match url::Url::parse(location) {
-        Ok(absolute) => Ok(absolute.to_string()),
-        Err(_) => {
-            let base = url::Url::parse(current).map_err(|error| {
-                download_error(
-                    FailureCategory::Http,
-                    format!("Invalid URL during redirect: {error}"),
-                    false,
-                )
-            })?;
-            base.join(location).map(|u| u.to_string()).map_err(|error| {
-                download_error(
-                    FailureCategory::Http,
-                    format!("Invalid redirect target: {error}"),
-                    false,
-                )
-            })
-        }
+    let base = url::Url::parse(current).map_err(|error| {
+        download_error(
+            FailureCategory::Http,
+            format!("Invalid URL during redirect: {error}"),
+            false,
+        )
+    })?;
+    let next = match url::Url::parse(location) {
+        Ok(absolute) => absolute,
+        Err(_) => base.join(location).map_err(|error| {
+            download_error(
+                FailureCategory::Http,
+                format!("Invalid redirect target: {error}"),
+                false,
+            )
+        })?,
+    };
+    // Browser handoffs follow Location on the desktop. Reject non-http(s) and
+    // https→http downgrades so a captive portal / malicious hop cannot pivot
+    // the transfer onto file:/javascript:/cleartext.
+    if next.scheme() != "http" && next.scheme() != "https" {
+        return Err(download_error(
+            FailureCategory::Http,
+            format!("Redirect uses unsupported scheme '{}'.", next.scheme()),
+            false,
+        ));
     }
+    if base.scheme() == "https" && next.scheme() != "https" {
+        return Err(download_error(
+            FailureCategory::Http,
+            "Refusing https→http redirect downgrade.".into(),
+            false,
+        ));
+    }
+    Ok(next.to_string())
 }
 
 pub(crate) fn should_retry_status(status: StatusCode) -> bool {
@@ -832,6 +848,43 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, oneshot};
+
+    #[test]
+    fn resolve_redirect_rejects_non_http_schemes() {
+        let err = resolve_redirect_location(
+            "https://cdn.example/file.zip",
+            "javascript:alert(1)",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("unsupported scheme"));
+        let err = resolve_redirect_location("https://cdn.example/a", "file:///etc/passwd")
+            .unwrap_err();
+        assert!(err.message.contains("unsupported scheme"));
+        let err = resolve_redirect_location("https://cdn.example/a", "data:text/plain,hi")
+            .unwrap_err();
+        assert!(err.message.contains("unsupported scheme"));
+    }
+
+    #[test]
+    fn resolve_redirect_rejects_https_to_http_downgrade() {
+        let err = resolve_redirect_location(
+            "https://secure.example/start",
+            "http://insecure.example/final.bin",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("https→http"));
+        // Relative join that would land on http when current is https is impossible
+        // when the base is https; absolute same-host upgrade and http→https are ok.
+        assert!(resolve_redirect_location(
+            "http://insecure.example/start",
+            "https://secure.example/final.bin",
+        )
+        .is_ok());
+        assert_eq!(
+            resolve_redirect_location("https://cdn.example/a", "/b.bin").unwrap(),
+            "https://cdn.example/b.bin"
+        );
+    }
 
     async fn spawn_scripted_server(
         replies: Vec<String>,

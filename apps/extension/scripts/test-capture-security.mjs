@@ -302,6 +302,47 @@ assert('unknown message type rejected', !guard.isPopupRequest({ type: 'enqueue_a
 assert('settings update without settings rejected', !guard.isPopupRequest({ type: 'extension_settings_update' }));
 assert('valid ping accepted', guard.isPopupRequest({ type: 'popup_ping' }));
 
+console.log('\nRedirect scheme downgrade / non-http\n');
+{
+  filter.resetDownloadRedirectsForTests();
+  assert(
+    'https→http capture redirect is refused',
+    !filter.isAllowedCaptureRedirect('https://secure.example/a.zip', 'http://insecure.example/a.zip'),
+  );
+  assert(
+    'javascript: capture redirect is refused',
+    !filter.isAllowedCaptureRedirect('https://secure.example/a.zip', 'javascript:alert(1)'),
+  );
+  assert(
+    'file: capture redirect is refused',
+    !filter.isAllowedCaptureRedirect('https://secure.example/a.zip', 'file:///etc/passwd'),
+  );
+  assert(
+    'http→https upgrade is allowed',
+    filter.isAllowedCaptureRedirect('http://insecure.example/a.zip', 'https://secure.example/a.zip'),
+  );
+  assert(
+    'https→https is allowed',
+    filter.isAllowedCaptureRedirect('https://a.example/a.zip', 'https://cdn.example/a.zip'),
+  );
+  filter.rememberDownloadRedirect(
+    'https://secure.example/start',
+    'http://insecure.example/final.bin',
+  );
+  assert(
+    'downgrade hop is not recorded in the redirect map',
+    filter.lookupRedirectSessionUrl('http://insecure.example/final.bin') === undefined
+      && filter.lookupRedirectSessionUrl('https://secure.example/start') === undefined,
+  );
+  filter.rememberDownloadRedirect('https://lms.example/files/1/download', 'https://cdn.example/signed');
+  assert(
+    'https hop still remints the session URL',
+    filter.lookupRedirectSessionUrl('https://cdn.example/signed')
+      === 'https://lms.example/files/1/download',
+  );
+  filter.resetDownloadRedirectsForTests();
+}
+
 console.log('\nFilename bidi / format sanitization\n');
 {
   const rlo = 'photo.jpg\u202Eexe';
