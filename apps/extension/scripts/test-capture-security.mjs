@@ -302,6 +302,37 @@ assert('unknown message type rejected', !guard.isPopupRequest({ type: 'enqueue_a
 assert('settings update without settings rejected', !guard.isPopupRequest({ type: 'extension_settings_update' }));
 assert('valid ping accepted', guard.isPopupRequest({ type: 'popup_ping' }));
 
+console.log('\nFilename bidi / format sanitization\n');
+{
+  const rlo = 'photo.jpg\u202Eexe';
+  const sanitized = filter.sanitizeSuggestedFilename(rlo);
+  assert('U+202E RLO is stripped from suggested filenames', sanitized === 'photo.jpg_exe');
+  assert('downloadBasename applies the same sanitize', filter.downloadBasename(rlo) === 'photo.jpg_exe');
+  assert(
+    'Content-Disposition filename* with RLO is sanitized',
+    filter.filenameFromContentDisposition(
+      'attachment; filename="fallback.bin"; filename*=UTF-8\'\'photo.jpg%E2%80%AEexe',
+    ) === 'photo.jpg_exe',
+  );
+  assert(
+    'download_attr_hint with RLO is still accepted after sanitize (name usable)',
+    guard.isDownloadAttrHintMessage({
+      type: 'download_attr_hint',
+      url: 'https://site.com/C1',
+      filename: rlo,
+    }),
+  );
+  assert(
+    'restore drops nothing useful after sanitize — RLO cannot spoof extension',
+    coordinator.restoreDownloadOptions({ url: 'https://a.com/f', filename: rlo }, false)?.filename
+      === 'photo.jpg_exe',
+  );
+  assert(
+    'ZWSP / BOM format chars are stripped',
+    filter.sanitizeSuggestedFilename('a\u200Bb\uFEFFc.zip') === 'a_b_c.zip',
+  );
+}
+
 console.log('\nContent-script download-attr hint guard\n');
 assert(
   'accepts valid same-origin download_attr_hint from own extension tab',

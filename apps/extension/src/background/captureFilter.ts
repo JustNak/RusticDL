@@ -134,10 +134,33 @@ export function filenameExtension(filename: string | undefined): string | undefi
   return ext;
 }
 
+/**
+ * Unicode format / bidi controls that can spoof a filename's apparent extension
+ * (e.g. U+202E RIGHT-TO-LEFT OVERRIDE turns `photo.jpg\u202eexe` into a visual
+ * `exe.jpg`). Not covered by JS `\p{Cc}` / Rust `char::is_control`.
+ */
+const FILENAME_FORMAT_CHARS =
+  /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]/g;
+
+/**
+ * Strip path separators, Windows-forbidden glyphs, ASCII controls, and bidi /
+ * format characters from a suggested download name. Used on every untrusted
+ * filename that crosses the extension → desktop trust boundary.
+ */
+export function sanitizeSuggestedFilename(filename: string | undefined): string | undefined {
+  if (!filename) return undefined;
+  const base = filename.split(/[\\/]/).pop() ?? filename;
+  const cleaned = base
+    .replace(FILENAME_FORMAT_CHARS, '_')
+    .replace(/[<>:"|?*]/g, '_')
+    .replace(/\.+$/g, '')
+    .trim();
+  return cleaned || undefined;
+}
+
 /** Last path segment, ignoring folders Chrome/Firefox put on DownloadItem.filename. */
 export function downloadBasename(filename: string | undefined): string | undefined {
-  const base = filename?.split(/[\\/]/).pop()?.trim();
-  return base || undefined;
+  return sanitizeSuggestedFilename(filename?.trim());
 }
 
 /**

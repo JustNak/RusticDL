@@ -635,12 +635,26 @@ pub fn derive_filename_from_url(raw_url: &str) -> Option<String> {
     }
 }
 
+/// Unicode format / bidi controls (Cf) that are not `char::is_control` but can
+/// spoof a filename's visible extension (U+202E RIGHT-TO-LEFT OVERRIDE, etc.).
+fn is_filename_format_char(character: char) -> bool {
+    matches!(
+        character,
+        '\u{200B}'..='\u{200F}' // ZWSP..RLM
+            | '\u{202A}'..='\u{202E}' // LRE..RLO
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}' // BOM / ZWNBSP
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
 pub fn sanitize_filename(input: &str) -> String {
     let sanitized: String = input
         .chars()
         .map(|character| match character {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            character if character.is_control() => '_',
+            character if character.is_control() || is_filename_format_char(character) => '_',
             _ => character,
         })
         .collect();
@@ -919,6 +933,18 @@ mod tests {
     #[test]
     fn sanitizes_unsafe_names() {
         assert_eq!(sanitize_filename("a/b\\c:d?.zip"), "a_b_c_d_.zip");
+    }
+
+    #[test]
+    fn sanitizes_bidi_and_format_chars_in_filenames() {
+        // U+202E RLO can make `photo.jpg\u{202E}exe` look like `exe.jpg`.
+        assert_eq!(sanitize_filename("photo.jpg\u{202E}exe"), "photo.jpg_exe");
+        assert_eq!(
+            sanitize_filename("report\u{202A}pdf\u{202C}.zip"),
+            "report_pdf_.zip"
+        );
+        assert!(!sanitize_filename("a\u{200B}b.zip").contains('\u{200B}'));
+        assert!(!sanitize_filename("a\u{FEFF}b.zip").contains('\u{FEFF}'));
     }
 
     #[cfg(unix)]
