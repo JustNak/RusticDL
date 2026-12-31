@@ -2242,6 +2242,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn handoff_direct_url_qualifies_multi() {
+        let body: Vec<u8> = (0..2 * MIN_SEGMENT_SIZE).map(|i| (i % 19) as u8).collect();
+        let (base, seen, _handle) = spawn_range_server(body.clone(), RangeServeMode::Honest).await;
+
+        let dir =
+            std::env::temp_dir().join(format!("rusticdl-multi-ho-direct-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("out.bin");
+        let temp = PathBuf::from(format!("{}.part", target.display()));
+        let url = format!("{base}/auth.bin");
+        let job = Job::new(url, "out.bin".into(), target.clone(), temp);
+
+        let auth = HandoffAuth {
+            headers: vec![
+                HandoffAuthHeader {
+                    name: "Cookie".into(),
+                    value: "sid=abc123".into(),
+                },
+                HandoffAuthHeader {
+                    name: "User-Agent".into(),
+                    value: "RusticDL-test".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let on_progress: TransferEventCallback = Arc::new(|_: TransferEvent| {});
+        let ctx = test_ctx(job, on_progress, Some(auth), 2);
+
+        let outcome = run_transfer(ctx).await.expect("handoff multi");
+        assert!(matches!(outcome, DownloadOutcome::Completed));
+        assert_eq!(std::fs::read(&target).unwrap(), body);
+
+        let seen = seen.lock().unwrap();
+        let segment_gets: Vec<_> = seen
+            .iter()
+            .filter(|r| {
+                let lower = r.to_ascii_lowercase();
+                r.starts_with("GET ")
+                    && lower.contains("range: bytes=")
+                    && !lower.contains("range: bytes=0-0")
+                    && !lower.contains("range: bytes=1-1")
+            })
+            .cloned()
+            .collect();
+        assert!(
+            segment_gets.len() >= 2,
+            "direct handoff URL should split into Range segments, got {seen:?}"
+        );
+        for req in &segment_gets {
+            assert!(
+                req.to_ascii_lowercase().contains("cookie: sid=abc123"),
+                "segment GET missing handoff cookie: {req}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn preallocate_hole_is_not_legacy_partial() {
         assert!(looks_like_preallocate_hole(0, 10_000, 10_000));

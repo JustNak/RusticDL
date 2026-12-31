@@ -30,6 +30,9 @@ pub struct PreflightPlan {
     pub skip_range_probes: bool,
     pub prove_ranges: bool,
     pub multi_min_bytes: u64,
+    /// When false, a 3xx ends preflight instead of fetching `Location`.
+    /// Browser handoff uses this so a late one-time hop is not consumed.
+    pub follow_redirects: bool,
 }
 
 impl Default for PreflightPlan {
@@ -38,6 +41,7 @@ impl Default for PreflightPlan {
             skip_range_probes: false,
             prove_ranges: true,
             multi_min_bytes: 0,
+            follow_redirects: true,
         }
     }
 }
@@ -80,6 +84,7 @@ pub async fn run_preflight_planned(
         start_url,
         handoff_auth,
         control,
+        plan.follow_redirects,
     )
     .await;
 
@@ -96,6 +101,9 @@ pub async fn run_preflight_planned(
     let mut head_ok = false;
 
     if let Some((head_response, final_url)) = head_result {
+        if !plan.follow_redirects && head_response.status().is_redirection() {
+            return None;
+        }
         resolved = final_url;
         let status = head_response.status();
         head_ok = status.is_success();
@@ -130,9 +138,13 @@ pub async fn run_preflight_planned(
                 &resolved,
                 handoff_auth,
                 control,
+                plan.follow_redirects,
             )
             .await
             {
+                if !plan.follow_redirects && probe_response.status().is_redirection() {
+                    return None;
+                }
                 resolved = probe_url;
                 let one_byte_206 = closed_slice_matches(&probe_response, 0, 0);
                 apply_zero_range_probe(
@@ -170,9 +182,13 @@ pub async fn run_preflight_planned(
                 &resolved,
                 handoff_auth,
                 control,
+                plan.follow_redirects,
             )
             .await
             {
+                if !plan.follow_redirects && mid_response.status().is_redirection() {
+                    return None;
+                }
                 resolved = mid_url;
                 if closed_slice_matches(&mid_response, 1, 1) {
                     let _ = mid_response.chunk().await;
@@ -285,6 +301,9 @@ fn content_length_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 /// Canvas `/files/:id/download` 302s to a one-time Inst-FS / Drive URL. Following
 /// that hop here (HEAD or Range 0-0) consumes the token; the transfer GET then
 /// 401s. Callers pin the Location and let the first transfer request use it.
+///
+/// HEAD success is not enough to call the URL direct: some hosts answer HEAD
+/// with 200 and redirect only the GET. Probe Range 0-0 without following.
 pub async fn discover_handoff_location(
     client: &Client,
     job_url: &str,
@@ -320,11 +339,42 @@ pub async fn discover_handoff_location(
             }
             return None;
         }
-        if status.is_success() {
-            return None;
-        }
+        // Keep going after HEAD 200 so a GET-only redirect is still pinned.
     }
     None
+}
+
+async fn send_preflight_once(
+    client: &Client,
+    kind: TransferRequestKind,
+    job_url: &str,
+    url: &str,
+    handoff_auth: Option<&HandoffAuth>,
+) -> Result<reqwest::Response, super::job::DownloadError> {
+    let request =
+        build_transfer_request(client, kind, job_url, url, handoff_auth).timeout(PREFLIGHT_TIMEOUT);
+    match request.send().await {
+        Ok(resp) => Ok(resp),
+        Err(error) if super::fetch::should_try_http3(&error) && url.starts_with("https://") => {
+            build_transfer_request(client, kind, job_url, url, handoff_auth)
+                .timeout(PREFLIGHT_TIMEOUT)
+                .version(reqwest::Version::HTTP_3)
+                .send()
+                .await
+                .map_err(|h3_err| {
+                    super::job::download_error(
+                        super::job::FailureCategory::Network,
+                        h3_err.to_string(),
+                        true,
+                    )
+                })
+        }
+        Err(error) => Err(super::job::download_error(
+            super::job::FailureCategory::Network,
+            error.to_string(),
+            true,
+        )),
+    }
 }
 
 async fn send_with_redirects(
@@ -334,38 +384,20 @@ async fn send_with_redirects(
     url: &str,
     handoff_auth: Option<&HandoffAuth>,
     control: &AtomicU8,
+    follow_redirects: bool,
 ) -> Option<(reqwest::Response, String)> {
+    if !follow_redirects {
+        if control_outcome(control).is_some() {
+            return None;
+        }
+        return send_preflight_once(client, kind, job_url, url, handoff_auth)
+            .await
+            .ok()
+            .map(|response| (response, url.to_string()));
+    }
     send_following_redirects(url, control, |current| {
         let current_owned = current.to_string();
-        let request = build_transfer_request(client, kind, job_url, current, handoff_auth)
-            .timeout(PREFLIGHT_TIMEOUT);
-        async move {
-            match request.send().await {
-                Ok(resp) => Ok(resp),
-                Err(error)
-                    if super::fetch::should_try_http3(&error)
-                        && current_owned.starts_with("https://") =>
-                {
-                    build_transfer_request(client, kind, job_url, &current_owned, handoff_auth)
-                        .timeout(PREFLIGHT_TIMEOUT)
-                        .version(reqwest::Version::HTTP_3)
-                        .send()
-                        .await
-                        .map_err(|h3_err| {
-                            super::job::download_error(
-                                super::job::FailureCategory::Network,
-                                h3_err.to_string(),
-                                true,
-                            )
-                        })
-                }
-                Err(error) => Err(super::job::download_error(
-                    super::job::FailureCategory::Network,
-                    error.to_string(),
-                    true,
-                )),
-            }
-        }
+        async move { send_preflight_once(client, kind, job_url, &current_owned, handoff_auth).await }
     })
     .await
     .ok()
@@ -504,6 +536,52 @@ Content-Length: 0\r\n\
     }
 
     #[tokio::test]
+    async fn discover_handoff_location_pins_get_only_redirect() {
+        let head_ok = "HTTP/1.1 200 OK\r\n\
+Connection: close\r\n\
+Accept-Ranges: bytes\r\n\
+Content-Length: 10485760\r\n\
+\r\n"
+            .to_string();
+        let redirect = "HTTP/1.1 302 Found\r\n\
+Connection: close\r\n\
+Location: /signed.bin?token=once\r\n\
+Content-Length: 0\r\n\
+\r\n"
+            .to_string();
+        let must_not_hit = "HTTP/1.1 401 Unauthorized\r\n\
+Connection: close\r\n\
+Content-Length: 0\r\n\
+\r\n"
+            .to_string();
+        let (base, mut reqs, _handle) =
+            spawn_scripted_server(vec![head_ok, redirect, must_not_hit]).await;
+        let start = format!("{base}/files/1/download");
+        let client = download_client().unwrap();
+        let control = AtomicU8::new(0);
+        let auth = HandoffAuth {
+            headers: vec![HandoffAuthHeader {
+                name: "Cookie".into(),
+                value: "canvas=1".into(),
+            }],
+            ..Default::default()
+        };
+
+        let location = discover_handoff_location(&client, &start, &start, Some(&auth), &control)
+            .await
+            .expect("GET redirect Location");
+        assert_eq!(location, format!("{base}/signed.bin?token=once"));
+
+        let head = reqs.recv().await.expect("HEAD");
+        assert!(head.starts_with("HEAD "), "{head}");
+        let probe = reqs.recv().await.expect("Range probe");
+        assert!(probe.starts_with("GET "), "{probe}");
+        tokio::time::timeout(std::time::Duration::from_millis(80), reqs.recv())
+            .await
+            .expect_err("signed hop must not be fetched after a GET-only redirect");
+    }
+
+    #[tokio::test]
     async fn apply_preflight_handoff_pins_unfetched_location() {
         use crate::download::bandwidth::GlobalBandwidthLimiter;
         use crate::download::conn_budget::ConnectionBudget;
@@ -567,6 +645,253 @@ Content-Length: 0\r\n\
         tokio::time::timeout(std::time::Duration::from_millis(80), reqs.recv())
             .await
             .expect_err("signed hop must stay unused so the transfer GET can use the token");
+    }
+
+    #[tokio::test]
+    async fn apply_preflight_handoff_direct_url_proves_ranges() {
+        use crate::download::bandwidth::GlobalBandwidthLimiter;
+        use crate::download::conn_budget::ConnectionBudget;
+        use crate::download::context::TransferContext;
+        use crate::download::engine::EngineRuntimeConfig;
+        use crate::download::http::apply_preflight;
+        use crate::download::job::Job;
+        use crate::download::progress::{NoopIdentity, TransferEvent};
+        use std::path::PathBuf;
+
+        let head = "HTTP/1.1 200 OK\r\n\
+Connection: close\r\n\
+Accept-Ranges: bytes\r\n\
+Content-Length: 10485760\r\n\
+ETag: \"direct\"\r\n\
+\r\n"
+            .to_string();
+        // discover HEAD + Range 0-0, then planned preflight HEAD + 0-0 + 1-1.
+        let (base, mut reqs, _handle) = spawn_scripted_server(vec![
+            head.clone(),
+            range_206(10485760, 0),
+            head,
+            range_206(10485760, 0),
+            range_206(10485760, 1),
+        ])
+        .await;
+        let url = format!("{base}/direct.bin");
+        let control = Arc::new(AtomicU8::new(0));
+        let on_progress = Arc::new(|_: TransferEvent| {});
+        let auth = HandoffAuth {
+            headers: vec![HandoffAuthHeader {
+                name: "Cookie".into(),
+                value: "sid=direct".into(),
+            }],
+            ..Default::default()
+        };
+        let job = Job::new(
+            url.clone(),
+            "direct.bin".into(),
+            PathBuf::from("C:\\dl\\direct.bin"),
+            PathBuf::from("C:\\dl\\direct.bin.part"),
+        );
+        let mut ctx = TransferContext::from_runtime(
+            job,
+            control,
+            on_progress,
+            Some(auth),
+            GlobalBandwidthLimiter::new(None),
+            ConnectionBudget::new(32, 8),
+            Arc::new(NoopIdentity),
+            &EngineRuntimeConfig::default(),
+        );
+
+        let info = apply_preflight(&mut ctx)
+            .await
+            .expect("direct handoff URL should preflight");
+        assert_eq!(info.total_bytes, Some(10485760));
+        assert_eq!(info.accept_ranges, Some(true));
+        assert_eq!(info.etag.as_deref(), Some("\"direct\""));
+        assert_eq!(ctx.resolved_url, url);
+
+        let first = reqs.recv().await.expect("discover HEAD");
+        assert!(
+            first.to_ascii_lowercase().contains("cookie: sid=direct"),
+            "handoff cookie missing on discover:\n{first}"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_preflight_handoff_pins_get_only_redirect() {
+        use crate::download::bandwidth::GlobalBandwidthLimiter;
+        use crate::download::conn_budget::ConnectionBudget;
+        use crate::download::context::TransferContext;
+        use crate::download::engine::EngineRuntimeConfig;
+        use crate::download::http::apply_preflight;
+        use crate::download::job::Job;
+        use crate::download::progress::{NoopIdentity, TransferEvent};
+        use std::path::PathBuf;
+
+        let head_ok = "HTTP/1.1 200 OK\r\n\
+Connection: close\r\n\
+Accept-Ranges: bytes\r\n\
+Content-Length: 10485760\r\n\
+\r\n"
+            .to_string();
+        let redirect = "HTTP/1.1 302 Found\r\n\
+Connection: close\r\n\
+Location: /signed.bin?token=once\r\n\
+Content-Length: 0\r\n\
+\r\n"
+            .to_string();
+        let must_not_hit = "HTTP/1.1 401 Unauthorized\r\n\
+Connection: close\r\n\
+Content-Length: 0\r\n\
+\r\n"
+            .to_string();
+        let (base, mut reqs, _handle) =
+            spawn_scripted_server(vec![head_ok, redirect, must_not_hit]).await;
+        let start = format!("{base}/files/1/download");
+        let control = Arc::new(AtomicU8::new(0));
+        let on_progress = Arc::new(|_: TransferEvent| {});
+        let auth = HandoffAuth {
+            headers: vec![HandoffAuthHeader {
+                name: "Cookie".into(),
+                value: "canvas=1".into(),
+            }],
+            ..Default::default()
+        };
+        let job = Job::new(
+            start.clone(),
+            "file.bin".into(),
+            PathBuf::from("C:\\dl\\file.bin"),
+            PathBuf::from("C:\\dl\\file.bin.part"),
+        );
+        let mut ctx = TransferContext::from_runtime(
+            job,
+            control,
+            on_progress,
+            Some(auth),
+            GlobalBandwidthLimiter::new(None),
+            ConnectionBudget::new(32, 8),
+            Arc::new(NoopIdentity),
+            &EngineRuntimeConfig::default(),
+        );
+
+        let info = apply_preflight(&mut ctx).await;
+        assert!(
+            info.is_none(),
+            "GET-only redirect must skip range proof so the token stays unused"
+        );
+        assert_eq!(ctx.resolved_url, format!("{base}/signed.bin?token=once"));
+        let _ = reqs.recv().await.expect("HEAD");
+        let probe = reqs.recv().await.expect("Range probe");
+        assert!(probe.starts_with("GET "), "{probe}");
+        tokio::time::timeout(std::time::Duration::from_millis(80), reqs.recv())
+            .await
+            .expect_err("signed hop must stay unused");
+    }
+
+    #[tokio::test]
+    async fn handoff_redirect_transfer_does_not_burn_one_time_token() {
+        use crate::download::bandwidth::GlobalBandwidthLimiter;
+        use crate::download::conn_budget::ConnectionBudget;
+        use crate::download::context::TransferContext;
+        use crate::download::engine::EngineRuntimeConfig;
+        use crate::download::job::Job;
+        use crate::download::progress::{NoopIdentity, TransferEvent};
+        use crate::download::transfer::run_transfer;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let body = b"one-time-body".to_vec();
+        let consumed = Arc::new(AtomicBool::new(false));
+        let consumed_task = consumed.clone();
+        let body_task = body.clone();
+        let _handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let mut collected = Vec::new();
+                loop {
+                    let n = match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    collected.extend_from_slice(&buf[..n]);
+                    if collected.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&collected).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("");
+                if path.starts_with("/files/1/download") {
+                    let reply = "HTTP/1.1 302 Found\r\n\
+Connection: close\r\n\
+Location: /signed.bin?token=once\r\n\
+Content-Length: 0\r\n\
+\r\n";
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    continue;
+                }
+                if path.starts_with("/signed.bin") {
+                    if consumed_task.swap(true, AtomicOrdering::SeqCst) {
+                        let reply = "HTTP/1.1 401 Unauthorized\r\n\
+Connection: close\r\n\
+Content-Length: 0\r\n\
+\r\n";
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                    } else {
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\n\
+Connection: close\r\n\
+Content-Length: {}\r\n\
+\r\n",
+                            body_task.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                        let _ = socket.write_all(&body_task).await;
+                    }
+                    let _ = socket.shutdown().await;
+                    continue;
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rusticdl-ho-once-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("out.bin");
+        let temp = PathBuf::from(format!("{}.part", target.display()));
+        let url = format!("{base}/files/1/download");
+        let job = Job::new(url, "out.bin".into(), target.clone(), temp);
+        let auth = HandoffAuth {
+            headers: vec![HandoffAuthHeader {
+                name: "Cookie".into(),
+                value: "canvas=1".into(),
+            }],
+            ..Default::default()
+        };
+        let ctx = TransferContext::from_runtime(
+            job,
+            Arc::new(AtomicU8::new(0)),
+            Arc::new(|_: TransferEvent| {}),
+            Some(auth),
+            GlobalBandwidthLimiter::new(None),
+            ConnectionBudget::new(32, 8),
+            Arc::new(NoopIdentity),
+            &EngineRuntimeConfig::default(),
+        );
+        let outcome = run_transfer(ctx)
+            .await
+            .expect("one-time hop download should complete");
+        assert!(matches!(
+            outcome,
+            crate::download::job::DownloadOutcome::Completed
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1133,6 +1458,7 @@ Content-Length: 10485760\r\n\
                 skip_range_probes: true,
                 prove_ranges: false,
                 multi_min_bytes: 1,
+                follow_redirects: true,
             },
         )
         .await
@@ -1170,6 +1496,7 @@ Content-Length: 64\r\n\
                 skip_range_probes: false,
                 prove_ranges: true,
                 multi_min_bytes: 5 * 1024 * 1024,
+                follow_redirects: true,
             },
         )
         .await
