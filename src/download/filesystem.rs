@@ -938,10 +938,7 @@ mod tests {
     #[test]
     fn sanitizes_bidi_and_format_chars_in_filenames() {
         // U+202E RLO can make `photo.jpg\u{202E}exe` look like `exe.jpg`.
-        assert_eq!(
-            sanitize_filename("photo.jpg\u{202E}exe"),
-            "photo.jpg_exe"
-        );
+        assert_eq!(sanitize_filename("photo.jpg\u{202E}exe"), "photo.jpg_exe");
         assert_eq!(
             sanitize_filename("report\u{202A}pdf\u{202C}.zip"),
             "report_pdf_.zip"
