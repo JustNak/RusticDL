@@ -302,6 +302,27 @@ assert('unknown message type rejected', !guard.isPopupRequest({ type: 'enqueue_a
 assert('settings update without settings rejected', !guard.isPopupRequest({ type: 'extension_settings_update' }));
 assert('valid ping accepted', guard.isPopupRequest({ type: 'popup_ping' }));
 
+console.log('\nHandoff User-Agent fidelity (preflight secret gate is desktop-side)\n');
+{
+  setUserAgent(CHROME_UA);
+  globalThis.__browser = cookieBrowser({
+    stores: [{ id: '0' }],
+    jar: { default: {} },
+    calls: [],
+  });
+  const auth = await native.collectHandoffAuth('https://cdn.example/file.zip', {});
+  assert(
+    'extension still forwards the browser User-Agent for fidelity',
+    auth?.headers?.some((h) => h.name === 'User-Agent' && h.value === CHROME_UA),
+  );
+  assert(
+    'UA-only handoff has no Cookie/Authorization secrets',
+    !(auth?.headers ?? []).some((h) => /^(cookie|authorization)$/i.test(h.name))
+      && !(auth?.originAuth ?? []).some((e) =>
+        e.headers.some((h) => /^(cookie|authorization)$/i.test(h.name))),
+  );
+}
+
 console.log('\nRedirect scheme downgrade / non-http\n');
 {
   filter.resetDownloadRedirectsForTests();

@@ -320,6 +320,9 @@ export async function collectHandoffAuth(
     headers.push({ name: 'Origin', value: new URL(referrer).origin });
   }
 
+  // Always forward the browser UA for host fidelity. Desktop preflight only
+  // treats Cookie/Authorization as session secrets — UA/Referer alone must not
+  // skip range probes (see handoff_auth_has_session_secrets).
   if (typeof navigator !== 'undefined' && navigator.userAgent) {
     headers.push({ name: 'User-Agent', value: navigator.userAgent });
   }

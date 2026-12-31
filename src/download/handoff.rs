@@ -113,9 +113,28 @@ pub fn handoff_headers_for_request<'a>(
     out
 }
 
+/// True when handoff carries Cookie/Authorization the desktop must not burn
+/// during preflight (Inst-FS / Drive one-time Locations). User-Agent, Referer,
+/// and Origin alone do **not** count — the extension always sends those, and
+/// treating them as auth used to skip range probes for every browser capture.
+pub fn handoff_auth_has_session_secrets(handoff_auth: Option<&HandoffAuth>) -> bool {
+    let Some(auth) = handoff_auth else {
+        return false;
+    };
+    auth.headers.iter().any(is_secret_handoff_header_ref)
+        || auth
+            .origin_auth
+            .iter()
+            .any(|entry| entry.headers.iter().any(is_secret_handoff_header_ref))
+}
+
+fn is_secret_handoff_header_ref(header: &HandoffAuthHeader) -> bool {
+    is_secret_handoff_header(&header.name)
+}
+
 // Inst-FS / Drive tokens are one-use; the real GET then 401s with the "fresh token" message.
 pub fn should_pin_preflight_url(handoff_auth: Option<&HandoffAuth>) -> bool {
-    handoff_auth.is_none()
+    !handoff_auth_has_session_secrets(handoff_auth)
 }
 
 pub fn session_url_after_auth_denied<'a>(
@@ -124,7 +143,7 @@ pub fn session_url_after_auth_denied<'a>(
     handoff_auth: Option<&HandoffAuth>,
     already_replayed: bool,
 ) -> Option<&'a str> {
-    if already_replayed || handoff_auth.is_none() {
+    if already_replayed || !handoff_auth_has_session_secrets(handoff_auth) {
         return None;
     }
     if job_url == current_url {
@@ -244,12 +263,49 @@ mod tests {
     }
 
     #[test]
-    fn preflight_pin_skipped_when_handoff_present() {
-        let auth = HandoffAuth {
+    fn preflight_pin_skipped_only_when_session_secrets_present() {
+        let with_cookie = HandoffAuth {
             headers: vec![cookie("canvas=1")],
             ..Default::default()
         };
-        assert!(!should_pin_preflight_url(Some(&auth)));
+        let ua_only = HandoffAuth {
+            headers: vec![HandoffAuthHeader {
+                name: "User-Agent".into(),
+                value: "Mozilla/5.0".into(),
+            }],
+            ..Default::default()
+        };
+        let referer_only = HandoffAuth {
+            headers: vec![
+                HandoffAuthHeader {
+                    name: "Referer".into(),
+                    value: "https://school.example/".into(),
+                },
+                HandoffAuthHeader {
+                    name: "User-Agent".into(),
+                    value: "Mozilla/5.0".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let origin_cookie = HandoffAuth {
+            headers: vec![HandoffAuthHeader {
+                name: "User-Agent".into(),
+                value: "Mozilla/5.0".into(),
+            }],
+            origin_auth: vec![OriginHandoffAuth {
+                origin: "https://school.instructure.com".into(),
+                headers: vec![cookie("canvas=1")],
+            }],
+        };
+        assert!(!should_pin_preflight_url(Some(&with_cookie)));
+        assert!(handoff_auth_has_session_secrets(Some(&with_cookie)));
+        assert!(should_pin_preflight_url(Some(&ua_only)));
+        assert!(!handoff_auth_has_session_secrets(Some(&ua_only)));
+        assert!(should_pin_preflight_url(Some(&referer_only)));
+        assert!(!handoff_auth_has_session_secrets(Some(&referer_only)));
+        assert!(!should_pin_preflight_url(Some(&origin_cookie)));
+        assert!(handoff_auth_has_session_secrets(Some(&origin_cookie)));
         assert!(should_pin_preflight_url(None));
     }
 
@@ -257,6 +313,13 @@ mod tests {
     fn auth_denied_replays_session_url_once() {
         let auth = HandoffAuth {
             headers: vec![cookie("canvas=1")],
+            ..Default::default()
+        };
+        let ua_only = HandoffAuth {
+            headers: vec![HandoffAuthHeader {
+                name: "User-Agent".into(),
+                value: "Mozilla/5.0".into(),
+            }],
             ..Default::default()
         };
         let job = "https://school.instructure.com/files/1/download";
@@ -276,6 +339,11 @@ mod tests {
         assert_eq!(
             session_url_after_auth_denied(job, burned, None, false),
             None
+        );
+        assert_eq!(
+            session_url_after_auth_denied(job, burned, Some(&ua_only), false),
+            None,
+            "UA-only handoff must not trigger session remint"
         );
     }
 }
