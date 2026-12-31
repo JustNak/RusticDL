@@ -851,17 +851,14 @@ mod tests {
 
     #[test]
     fn resolve_redirect_rejects_non_http_schemes() {
-        let err = resolve_redirect_location(
-            "https://cdn.example/file.zip",
-            "javascript:alert(1)",
-        )
-        .unwrap_err();
-        assert!(err.message.contains("unsupported scheme"));
-        let err = resolve_redirect_location("https://cdn.example/a", "file:///etc/passwd")
+        let err = resolve_redirect_location("https://cdn.example/file.zip", "javascript:alert(1)")
             .unwrap_err();
         assert!(err.message.contains("unsupported scheme"));
-        let err = resolve_redirect_location("https://cdn.example/a", "data:text/plain,hi")
-            .unwrap_err();
+        let err =
+            resolve_redirect_location("https://cdn.example/a", "file:///etc/passwd").unwrap_err();
+        assert!(err.message.contains("unsupported scheme"));
+        let err =
+            resolve_redirect_location("https://cdn.example/a", "data:text/plain,hi").unwrap_err();
         assert!(err.message.contains("unsupported scheme"));
     }
 
