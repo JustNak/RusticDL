@@ -1545,6 +1545,7 @@ pub(crate) async fn apply_preflight(
     ctx.preflight_done = true;
     let client = download_client().ok()?;
     // Browser captures mint a one-time Inst-FS / Drive Location; discover it without consuming the hop.
+    // Direct authenticated URLs still preflight so large handoff jobs can qualify for multi.
     if ctx.handoff_auth.is_some() {
         if let Some(location) = super::preflight::discover_handoff_location(
             &client,
@@ -1556,8 +1557,8 @@ pub(crate) async fn apply_preflight(
         .await
         {
             ctx.resolved_url = location;
+            return None;
         }
-        return None;
     }
 
     let oracle = resume_oracle(&ctx.job);
@@ -1565,6 +1566,7 @@ pub(crate) async fn apply_preflight(
         skip_range_probes: oracle.is_resume_error(),
         prove_ranges: matches!(oracle, ResumeOracle::FreshSingle),
         multi_min_bytes: ctx.multi_min_bytes,
+        follow_redirects: ctx.handoff_auth.is_none(),
     };
     let info = super::preflight::run_preflight_planned(
         &client,

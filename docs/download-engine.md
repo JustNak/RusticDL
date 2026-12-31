@@ -4,7 +4,7 @@ Large files can split across parallel HTTP Range connections. Smaller files, ser
 
 | Behavior | What it does |
 | --- | --- |
-| **Multi-segment** | Parallel `Range` GETs into one `.part` when the file is at or above **Min size** and preflight proves Range with 206 (including a non-zero offset). HEAD `Accept-Ranges` alone is not enough |
+| **Multi-segment** | Parallel `Range` GETs into one `.part` when the file is at or above **Min size** and preflight proves Range with 206 (including a non-zero offset). HEAD `Accept-Ranges` alone is not enough. Browser handoff uses the same preflight on a direct URL (session headers included). A one-time redirect hop is pinned and left unfetched so the token stays unused |
 | **Range resume** | Single-stream jobs append from the existing `.part` length |
 | **Map resume** | Multi jobs persist a segment map in `state.json` and resume each segment from `start + written`. After a map exists, file length is **not** treated as downloaded bytes (preallocate would look “complete”) |
 | **Global speed limit** | One process-wide budget shared by every body reader (single-stream and segments). `0` = unlimited |
