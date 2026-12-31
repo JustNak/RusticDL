@@ -141,7 +141,19 @@ export async function loadBackground() {
       },
       storage: {
         local: {
-          get: async (key) => (typeof key === 'string' ? (key in store ? { [key]: store[key] } : {}) : { ...store }),
+          get: async (key) => {
+            if (typeof key === 'string') {
+              return key in store ? { [key]: store[key] } : {};
+            }
+            if (Array.isArray(key)) {
+              const out = {};
+              for (const k of key) {
+                if (k in store) out[k] = store[k];
+              }
+              return out;
+            }
+            return { ...store };
+          },
           set: async (items) => Object.assign(store, JSON.parse(JSON.stringify(items))),
         },
       },
