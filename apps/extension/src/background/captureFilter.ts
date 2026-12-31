@@ -632,8 +632,25 @@ export function resetDownloadRedirectsForTests(): void {
  * URL rather than an intermediate/final hop that may carry a consumed token.
  * Non-GET redirects (e.g. POST → 303 → GET) are not chained back to the POST.
  */
+/**
+ * True when a captured redirect hop is safe to remember for session remint.
+ * Requires http(s) on both sides and refuses https→http downgrades (same rule
+ * the desktop `resolve_redirect_location` uses after handoff).
+ */
+export function isAllowedCaptureRedirect(from: string, to: string): boolean {
+  if (!isHttpDownloadUrl(from) || !isHttpDownloadUrl(to)) return false;
+  try {
+    const source = new URL(from);
+    const target = new URL(to);
+    if (source.protocol === 'https:' && target.protocol !== 'https:') return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function rememberDownloadRedirect(from: string, to: string, method?: string): void {
-  if (!isHttpDownloadUrl(from) || !isHttpDownloadUrl(to)) return;
+  if (!isAllowedCaptureRedirect(from, to)) return;
   if (method && method.toUpperCase() !== 'GET') return;
   pruneDownloadRedirects();
   const fromKey = normalizeCaptureUrl(from);
