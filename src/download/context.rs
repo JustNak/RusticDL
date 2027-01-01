@@ -26,6 +26,7 @@ pub struct TransferContext {
     /// Other jobs' final paths and temps. Content-Disposition adoption must
     /// not rename onto either, including a Windows case variant.
     pub occupied_paths: Vec<PathBuf>,
+    pub direct: super::direct::DirectStart,
 }
 
 impl TransferContext {
@@ -55,6 +56,7 @@ impl TransferContext {
             resolved_url,
             preflight_done: false,
             occupied_paths: Vec::new(),
+            direct: Default::default(),
         }
     }
 }

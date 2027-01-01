@@ -59,6 +59,11 @@ const RANGE_REJECT_BEFORE_RESTART: u32 = 2;
 /// before this attempt stops. One disagreement is reconnected so a following
 /// 416 can still confirm the bytes already saved.
 const LENGTHLESS_MISMATCH_BEFORE_GIVEUP: u32 = 1;
+/// A 206 slice at least this long is continued at once. Tiny slices keep the
+/// reconnect backoff so a server dripping bytes cannot cause a request storm.
+const MIN_CONTINUED_SLICE: u64 = 16 * 1024;
+/// How often one attempt may go back to `job.url` for a fresh redirect target.
+const MAX_REDIRECT_REFRESHES: u32 = 8;
 
 const FULL_REPLACE_NOTICE: &str =
     "Remote file changed or server ignored resume; restarting download from the beginning.";
@@ -136,14 +141,26 @@ pub async fn run_http_download_with_ctx(
         }
     };
 
+    // The GET opened while planning is this loop's first response.
+    let mut opened = ctx.direct.take_single();
+    if existing_bytes > 0 {
+        opened = None;
+    }
+    let (held_permit, mut opened) = match opened {
+        Some(body) => (Some(body.permit), Some(body.result)),
+        None => (None, None),
+    };
     let host = host_key_for_budget(&ctx.resolved_url);
-    let _permit = match ctx
-        .conn_budget
-        .acquire_interruptible(&host, &ctx.control)
-        .await
-    {
-        Ok(permit) => permit,
-        Err(outcome) => return Ok(outcome),
+    let _permit = match held_permit {
+        Some(permit) => permit,
+        None => match ctx
+            .conn_budget
+            .acquire_interruptible(&host, &ctx.control)
+            .await
+        {
+            Ok(permit) => permit,
+            Err(outcome) => return Ok(outcome),
+        },
     };
 
     let job_url = ctx.job.url.clone();
@@ -174,6 +191,14 @@ pub async fn run_http_download_with_ctx(
     let reconnect_baseline = ctx.job.reconnect_count;
     // One remint from job.url after a 401 on a burned Inst-FS / Drive hop.
     let mut replayed_session = false;
+    let mut redirect_refreshes: u32 = 0;
+    let mut head_only_size = ctx.direct.head_only_size.take();
+    let mut last_progress = Instant::now();
+    let mut window_start = last_progress;
+    let mut window_bytes: u64 = 0;
+    let mut eta_smoother = EtaSmoother::new();
+    // True right after a complete but capped 206 slice.
+    let mut continuing_slice = false;
 
     let control = ctx.control.clone();
     let on_progress = ctx.on_progress.clone();
@@ -188,20 +213,26 @@ pub async fn run_http_download_with_ctx(
             return Ok(outcome);
         }
 
-        let fetch_result = fetch_range(FetchRequest {
-            client: &client,
-            job_url: &job_url,
-            url: &current_url,
-            range: RangeSpec::Open {
-                start: existing_bytes,
-            },
-            validators: &validators,
-            handoff: handoff_auth.as_ref(),
-            follow_redirects: true,
-            control: &control,
-            header_timeout: STALL_TIMEOUT,
-        })
-        .await;
+        let fetch_result = match opened.take() {
+            Some(result) => result,
+            None => {
+                fetch_range(FetchRequest {
+                    client: &client,
+                    job_url: &job_url,
+                    url: &current_url,
+                    range: RangeSpec::Open {
+                        start: existing_bytes,
+                    },
+                    validators: &validators,
+                    handoff: handoff_auth.as_ref(),
+                    follow_redirects: true,
+                    control: &control,
+                    header_timeout: STALL_TIMEOUT,
+                })
+                .await
+            }
+        };
+        let was_continuing = std::mem::take(&mut continuing_slice);
 
         let (response, final_url, range_status, retry_after) = match fetch_result {
             Ok(outcome) => (
@@ -242,6 +273,27 @@ pub async fn run_http_download_with_ctx(
                 }
             }
         };
+        // A redirect target that served bytes and now refuses has usually
+        // expired. Ask the original URL for a fresh one.
+        let expired_target = current_url != job_url
+            && existing_bytes > 0
+            && redirect_refreshes < MAX_REDIRECT_REFRESHES
+            && matches!(
+                range_status,
+                RangeStatus::AuthDenied { .. }
+                    | RangeStatus::Other {
+                        status: StatusCode::GONE | StatusCode::NOT_FOUND,
+                        ..
+                    }
+            );
+        if expired_target && !replayed_session {
+            replayed_session = true;
+            redirect_refreshes += 1;
+            current_url = job_url.clone();
+            ctx.resolved_url = current_url.clone();
+            drop(response);
+            continue;
+        }
         if let RangeStatus::AuthDenied { status } = range_status {
             if let Some(replay) = session_url_after_auth_denied(
                 &job_url,
@@ -250,6 +302,7 @@ pub async fn run_http_download_with_ctx(
                 replayed_session,
             ) {
                 replayed_session = true;
+                redirect_refreshes += 1;
                 current_url = replay.to_string();
                 ctx.resolved_url = current_url.clone();
                 drop(response);
@@ -266,6 +319,21 @@ pub async fn run_http_download_with_ctx(
         }
 
         let mut full_replace = false;
+        let mut replaced_head_identity = false;
+        let slice_end = match &range_status {
+            RangeStatus::Partial {
+                start,
+                end,
+                total: Some(total),
+            } if *start == existing_bytes
+                && end >= start
+                && end.saturating_add(1) < *total
+                && end - start + 1 >= MIN_CONTINUED_SLICE =>
+            {
+                Some(end + 1)
+            }
+            _ => None,
+        };
         let range_total = match &range_status {
             RangeStatus::RangeNotSatisfiable { at } => {
                 // The candidate body closed cleanly and this 416 names that
@@ -610,7 +678,7 @@ pub async fn run_http_download_with_ctx(
         // quietly adopt a different entity size. A ranged restart may adopt a
         // new size only when ETag or Last-Modified says the resource changed.
         let announced_length = response.content_length();
-        let expected_size = known_expected_size(total_bytes, &validators);
+        let mut expected_size = known_expected_size(total_bytes, &validators);
         let accept_new_size = full_replace
             && resume_identity_mismatch(
                 &validators,
@@ -623,6 +691,38 @@ pub async fn run_http_download_with_ctx(
         if let Err(error) = reject_encoded_body(response.headers()) {
             checkpoint_partial(ctx, existing_bytes, total_bytes).await;
             return Err(error);
+        }
+        // Only HEAD vouched for the expected size. Let a `Content-Range` total
+        // settle the disagreement before failing the download.
+        if let Some(head_size) = head_only_size.take() {
+            if let Some((actual, expected)) =
+                content_length_size_mismatch(http_status, announced_length, expected_size)
+            {
+                if existing_bytes == 0
+                    && expected == head_size
+                    && actual > 0
+                    && current_url == job_url
+                {
+                    let confirmed = super::preflight::confirm_total_with_range(
+                        &client,
+                        &job_url,
+                        &current_url,
+                        handoff_auth.as_ref(),
+                        &control,
+                    )
+                    .await;
+                    if let Some(outcome) = control_outcome(&control) {
+                        return Ok(outcome);
+                    }
+                    if confirmed == Some(actual) {
+                        expected_size = Some(actual);
+                        validators = content_validators_from_headers(response.headers(), actual);
+                        ctx.job.total_bytes = actual;
+                        ctx.job.validators = validators.clone();
+                        replaced_head_identity = true;
+                    }
+                }
+            }
         }
         if !accept_new_size {
             if let Some((total, expected)) =
@@ -668,7 +768,8 @@ pub async fn run_http_download_with_ctx(
         }
 
         // Capture validators for this response; keep local copy for reconnect If-Range.
-        let validators_patch = if full_replace {
+        let validators_before = validators.clone();
+        let validators_patch = if full_replace || replaced_head_identity {
             let snap = content_validators_from_headers(response.headers(), total_bytes);
             validators = snap.clone();
             Some(snap)
@@ -720,30 +821,38 @@ pub async fn run_http_download_with_ctx(
         if full_replace {
             transfer_format_version = 0;
         }
-        committer
-            .commit(
-                &mut ctx.job,
-                CommitIdentity {
-                    downloaded_bytes: Some(existing_bytes),
-                    total_bytes: Some(total_bytes),
-                    progress: Some(progress_percent(existing_bytes, total_bytes)),
-                    filename: Some(filename.clone()),
-                    target_path: Some(target_path.clone()),
-                    temp_path: Some(temp_path.clone()),
-                    resume_supported: Some(resume_supported),
-                    validators: validators_patch,
-                    replace_validators: full_replace,
-                    transfer_format_version: full_replace.then_some(0),
-                    map: if full_replace {
-                        MapUpdate::Clear
-                    } else {
-                        MapUpdate::Unchanged
+        // Continuing a capped slice changes nothing durable.
+        let unchanged = was_continuing
+            && !full_replace
+            && validators == validators_before
+            && ctx.job.total_bytes == total_bytes
+            && ctx.job.temp_path == temp_path;
+        if !unchanged {
+            committer
+                .commit(
+                    &mut ctx.job,
+                    CommitIdentity {
+                        downloaded_bytes: Some(existing_bytes),
+                        total_bytes: Some(total_bytes),
+                        progress: Some(progress_percent(existing_bytes, total_bytes)),
+                        filename: Some(filename.clone()),
+                        target_path: Some(target_path.clone()),
+                        temp_path: Some(temp_path.clone()),
+                        resume_supported: Some(resume_supported),
+                        validators: validators_patch,
+                        replace_validators: full_replace || replaced_head_identity,
+                        transfer_format_version: full_replace.then_some(0),
+                        map: if full_replace {
+                            MapUpdate::Clear
+                        } else {
+                            MapUpdate::Unchanged
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(|message| download_error(FailureCategory::Internal, message, false))?;
+                )
+                .await
+                .map_err(|message| download_error(FailureCategory::Internal, message, false))?;
+        }
         let mut starting = ProgressTick {
             downloaded_bytes: Some(existing_bytes),
             total_bytes: Some(total_bytes),
@@ -757,7 +866,9 @@ pub async fn run_http_download_with_ctx(
         if cumulative_reconnects > reconnect_baseline {
             starting.reconnect_count = Some(cumulative_reconnects);
         }
-        on_progress(TransferEvent::Tick(starting));
+        if !unchanged {
+            on_progress(TransferEvent::Tick(starting));
+        }
         if full_replace {
             on_progress(TransferEvent::Toast(FULL_REPLACE_NOTICE.into()));
         }
@@ -811,46 +922,43 @@ pub async fn run_http_download_with_ctx(
         }
         let mut sink = sink.with_target(write_limit);
         let mut downloaded = existing_bytes;
-        let mut last_progress = Instant::now();
-        let mut window_start = Instant::now();
-        let mut window_bytes: u64 = 0;
-        let mut since_progress_check: u64 = 0;
-        let mut eta_smoother = EtaSmoother::new();
-
-        on_progress(TransferEvent::Tick(ProgressTick::downloading(
-            downloaded,
-            total_bytes,
-            0,
-            0,
-            progress_percent(downloaded, total_bytes),
-        )));
+        if !unchanged {
+            last_progress = Instant::now();
+            window_start = last_progress;
+            window_bytes = 0;
+            eta_smoother = EtaSmoother::new();
+            on_progress(TransferEvent::Tick(ProgressTick::downloading(
+                downloaded,
+                total_bytes,
+                0,
+                0,
+                progress_percent(downloaded, total_bytes),
+            )));
+        }
 
         let body_result = stream_body(response, &mut sink, &control, limiter.as_ref(), |n| {
             downloaded = downloaded.saturating_add(n);
             window_bytes = window_bytes.saturating_add(n);
-            since_progress_check = since_progress_check.saturating_add(n);
-            if n == 0 || since_progress_check >= 256 * 1024 {
-                since_progress_check = 0;
-                if last_progress.elapsed() >= PROGRESS_INTERVAL {
-                    let elapsed = window_start.elapsed().as_secs_f64().max(0.001);
-                    let speed = (window_bytes as f64 / elapsed) as u64;
-                    window_start = Instant::now();
-                    window_bytes = 0;
-                    let remaining = total_bytes.saturating_sub(downloaded);
-                    let eta_secs = if speed == 0 {
-                        0
-                    } else {
-                        eta_smoother.observe(speed, remaining).1
-                    };
-                    on_progress(TransferEvent::Tick(ProgressTick::downloading(
-                        downloaded,
-                        total_bytes,
-                        speed,
-                        eta_secs,
-                        progress_percent(downloaded, total_bytes),
-                    )));
-                    last_progress = Instant::now();
-                }
+            // Time-based, so a slow steady stream still reports progress.
+            if last_progress.elapsed() >= PROGRESS_INTERVAL {
+                let elapsed = window_start.elapsed().as_secs_f64().max(0.001);
+                let speed = (window_bytes as f64 / elapsed) as u64;
+                window_start = Instant::now();
+                window_bytes = 0;
+                let remaining = total_bytes.saturating_sub(downloaded);
+                let eta_secs = if speed == 0 {
+                    0
+                } else {
+                    eta_smoother.observe(speed, remaining).1
+                };
+                on_progress(TransferEvent::Tick(ProgressTick::downloading(
+                    downloaded,
+                    total_bytes,
+                    speed,
+                    eta_secs,
+                    progress_percent(downloaded, total_bytes),
+                )));
+                last_progress = Instant::now();
             }
         })
         .await;
@@ -946,6 +1054,18 @@ pub async fn run_http_download_with_ctx(
                     }
                 }
                 drop(sink);
+                // The server delivered every byte this 206 promised and more
+                // of the file remains. That is a capped slice, not a failure.
+                if is_incomplete_download(&error)
+                    && slice_end == Some(downloaded)
+                    && write_limit > downloaded
+                {
+                    short_reconnects = 0;
+                    existing_bytes = downloaded;
+                    continuing_slice = true;
+                    replayed_session = false;
+                    continue;
+                }
                 if is_remote_size_mismatch(&error) {
                     discard_rejected_partial(ctx, &temp_path).await;
                     return Err(error);
@@ -963,6 +1083,7 @@ pub async fn run_http_download_with_ctx(
                 }
                 if downloaded > existing_bytes {
                     short_reconnects = 0;
+                    replayed_session = false;
                 }
                 existing_bytes = downloaded;
                 match prepare_reconnect(
@@ -1285,6 +1406,45 @@ pub(crate) fn disposition_switch_allowed(
     rename_ok || (existing_bytes == 0 && new_file_len == Some(0))
 }
 
+/// The name and paths a fresh transfer would adopt for this response, when
+/// they differ from the job's.
+pub(crate) async fn adopted_paths_for_fresh(
+    ctx: &TransferContext,
+    disposition: Option<String>,
+    final_url: &str,
+) -> Option<(String, PathBuf, PathBuf)> {
+    let job = &ctx.job;
+    if job.replace_existing {
+        return None;
+    }
+    let candidate = match disposition {
+        Some(name)
+            if job.filename == "download.bin"
+                || filename_from_url_fallback(&job.url).as_deref()
+                    == Some(job.filename.as_str()) =>
+        {
+            name
+        }
+        Some(_) => return None,
+        None if job.filename == "download.bin" => filename_from_response_url(final_url)?,
+        None => return None,
+    };
+    let mut filename = job.filename.clone();
+    let mut target = job.target_path.clone();
+    let mut temp = job.temp_path.clone();
+    adopt_filename(
+        &mut filename,
+        candidate,
+        &job.filename,
+        &mut target,
+        &mut temp,
+        0,
+        &ctx.occupied_paths,
+    )
+    .await;
+    (filename != job.filename || target != job.target_path).then_some((filename, target, temp))
+}
+
 async fn adopt_filename(
     filename: &mut String,
     candidate: String,
@@ -1544,19 +1704,10 @@ pub(crate) async fn apply_preflight(
     }
     ctx.preflight_done = true;
     let client = download_client().ok()?;
-    // Browser captures mint a one-time Inst-FS / Drive Location; discover it without consuming the hop.
-    if ctx.handoff_auth.is_some() {
-        if let Some(location) = super::preflight::discover_handoff_location(
-            &client,
-            &ctx.job.url,
-            &ctx.resolved_url,
-            ctx.handoff_auth.as_ref(),
-            &ctx.control,
-        )
-        .await
-        {
-            ctx.resolved_url = location;
-        }
+    // Browser captures and signed links can be single-use. Send them no probe;
+    // the GET that downloads the file goes first.
+    if ctx.handoff_auth.is_some() || super::preflight::looks_signed(&ctx.resolved_url) {
+        ctx.direct.wanted = true;
         return None;
     }
 
@@ -1566,7 +1717,7 @@ pub(crate) async fn apply_preflight(
         prove_ranges: matches!(oracle, ResumeOracle::FreshSingle),
         multi_min_bytes: ctx.multi_min_bytes,
     };
-    let info = super::preflight::run_preflight_planned(
+    let (probed, head_only) = super::preflight::probe_tracked(
         &client,
         &ctx.job.url,
         &ctx.resolved_url,
@@ -1574,7 +1725,25 @@ pub(crate) async fn apply_preflight(
         &ctx.control,
         plan,
     )
-    .await?;
+    .await;
+    let info = match probed {
+        super::preflight::ProbeOutcome::Probed(info) => info,
+        super::preflight::ProbeOutcome::Redirected
+        | super::preflight::ProbeOutcome::Unavailable => {
+            ctx.direct.wanted = true;
+            return None;
+        }
+    };
+    // No Range probe confirmed this size. If the GET disagrees, a
+    // `Content-Range` total gets to settle it.
+    if head_only
+        && plan.prove_ranges
+        && ctx.job.total_bytes == 0
+        && ctx.job.validators.is_empty()
+        && !ctx.job.rejected_partial
+    {
+        ctx.direct.head_only_size = info.total_bytes;
+    }
     ctx.resolved_url = info.final_url.clone();
     let identity = preflight_commit_identity(&ctx.job, &info);
     // Do not merge preflight ETag/LM onto the transfer-local job: If-Range on the GET owns identity.

@@ -217,10 +217,92 @@ pub async fn fetch_range(req: FetchRequest<'_>) -> Result<FetchOutcome, Download
     })
 }
 
+/// Continue a redirect chain from a 3xx that was already received for
+/// `req.url`, so the redirecting URL is not requested a second time.
+pub(crate) async fn continue_redirect(
+    req: FetchRequest<'_>,
+    redirect: reqwest::Response,
+) -> Result<FetchOutcome, DownloadError> {
+    let mut send = |current: &str| {
+        let current = current.to_string();
+        let req = &req;
+        async move {
+            send_transfer_get(
+                req.client,
+                req.job_url,
+                &current,
+                req.range,
+                req.validators,
+                req.handoff,
+                req.control,
+                req.header_timeout,
+            )
+            .await
+        }
+    };
+    let (response, final_url) =
+        follow_redirects_from(req.url, Some(redirect), req.control, &mut send).await?;
+    let status = classify_range_status(&response, req.range);
+    let retry_after = parse_retry_after(response.headers());
+    Ok(FetchOutcome {
+        response,
+        final_url,
+        status,
+        retry_after,
+    })
+}
+
+/// One request with no redirect following. Pause and Cancel interrupt it.
+pub(crate) async fn send_probe(
+    client: &Client,
+    kind: TransferRequestKind,
+    job_url: &str,
+    url: &str,
+    handoff: Option<&HandoffAuth>,
+    control: &AtomicU8,
+) -> Result<reqwest::Response, ProbeError> {
+    let build = || build_transfer_request(client, kind, job_url, url, handoff);
+    match send_with_header_stall(build(), control, PREFLIGHT_TIMEOUT).await {
+        Ok(response) => Ok(response),
+        Err(HeaderSendError::Reqwest(error))
+            if should_try_http3(&error) && url.starts_with("https://") =>
+        {
+            send_with_header_stall(build().version(Version::HTTP_3), control, PREFLIGHT_TIMEOUT)
+                .await
+                .map_err(|error| match error {
+                    HeaderSendError::Stalled => ProbeError::TimedOut,
+                    _ => ProbeError::Failed,
+                })
+        }
+        Err(HeaderSendError::Stalled) => Err(ProbeError::TimedOut),
+        Err(HeaderSendError::Reqwest(error)) if error.is_timeout() => Err(ProbeError::TimedOut),
+        Err(_) => Err(ProbeError::Failed),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeError {
+    TimedOut,
+    Failed,
+}
+
 pub async fn send_following_redirects<F, Fut>(
     start_url: &str,
     control: &AtomicU8,
     mut send_once: F,
+) -> Result<(reqwest::Response, String), DownloadError>
+where
+    F: FnMut(&str) -> Fut,
+    Fut: Future<Output = Result<reqwest::Response, DownloadError>>,
+{
+    follow_redirects_from(start_url, None, control, &mut send_once).await
+}
+
+async fn follow_redirects_from<F, Fut>(
+    start_url: &str,
+    mut first: Option<reqwest::Response>,
+    control: &AtomicU8,
+    send_once: &mut F,
 ) -> Result<(reqwest::Response, String), DownloadError>
 where
     F: FnMut(&str) -> Fut,
@@ -234,7 +316,10 @@ where
             return Err(download_error_from_control(outcome));
         }
 
-        let response = send_once(&current).await?;
+        let response = match first.take() {
+            Some(response) => response,
+            None => send_once(&current).await?,
+        };
 
         if response.status().is_redirection() {
             let location = response
@@ -380,7 +465,7 @@ pub(crate) fn should_retry_status(status: StatusCode) -> bool {
 }
 
 /// Strong ETags are usable for If-Range. Weak form is `W/"…"` (RFC 7232).
-fn is_strong_etag(etag: &str) -> bool {
+pub(crate) fn is_strong_etag(etag: &str) -> bool {
     let t = etag.trim();
     !t.is_empty() && !t.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("W/"))
 }
