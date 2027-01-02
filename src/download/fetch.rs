@@ -502,7 +502,7 @@ pub(crate) fn build_download_request(
             url,
             handoff_auth,
         ),
-        existing_bytes,
+        existing_bytes > 0,
         validators,
     )
 }
@@ -621,10 +621,10 @@ the host or copy the browser's final download URL."
 
 fn apply_if_range(
     mut request: reqwest::RequestBuilder,
-    start: u64,
+    ranged: bool,
     validators: &ContentValidators,
 ) -> reqwest::RequestBuilder {
-    if start > 0 {
+    if ranged {
         if let Some(if_range) = if_range_header_value(validators) {
             if let Ok(value) = reqwest::header::HeaderValue::from_str(if_range) {
                 request = request.header(IF_RANGE, value);
@@ -697,10 +697,12 @@ async fn send_transfer_get(
     control: &AtomicU8,
     header_timeout: Duration,
 ) -> Result<reqwest::Response, DownloadError> {
+    // A closed range from byte 0 is a segment like any other.
+    let ranged = !matches!(range, RangeSpec::Open { start: 0 });
     let primary = send_with_header_stall(
         apply_if_range(
             build_transfer_request(client, range_kind(range), job_url, url, handoff),
-            range.start(),
+            ranged,
             validators,
         ),
         control,
@@ -718,7 +720,7 @@ async fn send_transfer_get(
             match send_with_header_stall(
                 apply_if_range(
                     build_transfer_request(client, range_kind(range), job_url, url, handoff),
-                    range.start(),
+                    ranged,
                     validators,
                 )
                 .version(Version::HTTP_3),

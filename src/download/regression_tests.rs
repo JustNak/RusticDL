@@ -15,7 +15,7 @@ use super::context::TransferContext;
 use super::engine::EngineRuntimeConfig;
 use super::fetch::CONTROL_PAUSED;
 use super::handoff::{HandoffAuth, HandoffAuthHeader};
-use super::job::{DownloadError, DownloadOutcome, Job, TransferMode};
+use super::job::{DownloadError, DownloadOutcome, FailureCategory, Job, TransferMode};
 use super::progress::{ProgressHint, TestProgress, TransferEvent};
 use super::segment::{partition, SegmentState};
 use super::transfer::run_transfer;
@@ -801,6 +801,105 @@ async fn multi_resume_follows_redirect() {
     fx.assert_file(&body);
     let asked = srv.bodies().iter().filter(|r| r.path == "/go").count();
     assert_eq!(asked, 1, "{:?}", srv.seen());
+}
+
+async fn expiring(auth: Option<HandoffAuth>, multi: bool) {
+    let body = payload(4 * MIB);
+    let generation = Arc::new(AtomicUsize::new(0));
+    let srv = server(body.clone(), move |r| {
+        if r.path == "/go" {
+            let id = generation.fetch_add(1, Ordering::SeqCst) + 1;
+            return redirect(&format!("/cdn/{id}"));
+        }
+        let id: usize = r.path.trim_start_matches("/cdn/").parse().unwrap();
+        if id != generation.load(Ordering::SeqCst) {
+            return status("403 Forbidden");
+        }
+        if !r.is_probe() && r.start() == 0 {
+            // Expire this link and cut the body so the client must come back.
+            generation.fetch_add(1, Ordering::SeqCst);
+            return Reply::Serve(Serve {
+                cut: Some(512 * KIB),
+                ..paced(8 * MIB)
+            });
+        }
+        Reply::Serve(paced(8 * MIB))
+    })
+    .await;
+    let fx = Fixture::new();
+    let cfg = EngineRuntimeConfig {
+        multi_connection_enabled: multi,
+        ..config()
+    };
+    complete(fx.ctx(fx.job(srv.url("/go")), auth, cfg), 20).await;
+    fx.assert_file(&body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_refreshes_expired_redirect_target() {
+    expiring(None, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_refreshes_expired_redirect_target() {
+    expiring(None, false).await;
+}
+
+// ---- Integrity ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn segments_with_different_etags_are_not_mixed() {
+    mixed_etags("").await;
+    mixed_etags("W/").await;
+}
+
+async fn mixed_etags(prefix: &'static str) {
+    let body = payload(4 * MIB);
+    let srv = server(body.clone(), move |r| {
+        let tag = if r.start() >= 3 * MIB { "v2" } else { "v1" };
+        Reply::Serve(Serve {
+            headers: format!("ETag: {prefix}\"{tag}\"\r\n"),
+            delay_ms: if tag == "v2" { 200 } else { 0 },
+            ..paced(4 * MIB)
+        })
+    })
+    .await;
+    let fx = Fixture::new();
+    let job = fx.resumed(srv.url("/file.bin"), &body, 4, 1);
+    let err = run(fx.ctx(job, None, config()), 15)
+        .await
+        .expect_err("mixed versions must fail");
+    assert_eq!(err.category, FailureCategory::Resume);
+    assert!(!fx.target().exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_refetches_bytes_missing_from_part_file() {
+    let body = payload(4 * MIB);
+    let srv = server(body.clone(), |_| serve()).await;
+    let fx = Fixture::new();
+    let job = fx.resumed(srv.url("/file.bin"), &body, 4, 2);
+    std::fs::remove_file(fx.temp()).unwrap();
+    complete(fx.ctx(job, None, config()), 15).await;
+    fx.assert_file(&body);
+}
+
+// ---- Connection budget ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_respects_configured_connection_count() {
+    let body = payload(8 * MIB);
+    let srv = server(body.clone(), |_| Reply::Serve(paced(16 * MIB))).await;
+    let fx = Fixture::new();
+    let job = fx.resumed(srv.url("/file.bin"), &body, 8, 1);
+    let cfg = EngineRuntimeConfig {
+        multi_max_segments: 2,
+        ..config()
+    };
+    complete(fx.ctx(job, None, cfg), 15).await;
+    fx.assert_file(&body);
+    let peak = srv.peak.load(Ordering::SeqCst);
+    assert!(peak <= 2, "{peak} connections with a limit of 2");
 }
 
 // ---- Single stream ----

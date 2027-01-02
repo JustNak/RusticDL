@@ -62,6 +62,8 @@ const LENGTHLESS_MISMATCH_BEFORE_GIVEUP: u32 = 1;
 /// A 206 slice at least this long is continued at once. Tiny slices keep the
 /// reconnect backoff so a server dripping bytes cannot cause a request storm.
 const MIN_CONTINUED_SLICE: u64 = 16 * 1024;
+/// How often one attempt may go back to `job.url` for a fresh redirect target.
+const MAX_REDIRECT_REFRESHES: u32 = 8;
 
 const FULL_REPLACE_NOTICE: &str =
     "Remote file changed or server ignored resume; restarting download from the beginning.";
@@ -191,6 +193,7 @@ pub async fn run_http_download_with_ctx(
     let reconnect_baseline = ctx.job.reconnect_count;
     // One remint from job.url after a 401 on a burned Inst-FS / Drive hop.
     let mut replayed_session = false;
+    let mut redirect_refreshes: u32 = 0;
     let mut head_only_size = ctx.direct.head_only_size.take();
     let mut last_progress = Instant::now();
     let mut window_start = last_progress;
@@ -281,6 +284,27 @@ pub async fn run_http_download_with_ctx(
                 }
             }
         };
+        // A redirect target that served bytes and now refuses has usually
+        // expired. Ask the original URL for a fresh one.
+        let expired_target = current_url != job_url
+            && existing_bytes > 0
+            && redirect_refreshes < MAX_REDIRECT_REFRESHES
+            && matches!(
+                range_status,
+                RangeStatus::AuthDenied { .. }
+                    | RangeStatus::Other {
+                        status: StatusCode::GONE | StatusCode::NOT_FOUND,
+                        ..
+                    }
+            );
+        if expired_target && !replayed_session {
+            replayed_session = true;
+            redirect_refreshes += 1;
+            current_url = job_url.clone();
+            ctx.resolved_url = current_url.clone();
+            drop(response);
+            continue;
+        }
         if let RangeStatus::AuthDenied { status } = range_status {
             if let Some(replay) = session_url_after_auth_denied(
                 &job_url,
@@ -289,6 +313,7 @@ pub async fn run_http_download_with_ctx(
                 replayed_session,
             ) {
                 replayed_session = true;
+                redirect_refreshes += 1;
                 current_url = replay.to_string();
                 ctx.resolved_url = current_url.clone();
                 drop(response);
@@ -1168,6 +1193,7 @@ pub async fn run_http_download_with_ctx(
                 }
                 if downloaded > existing_bytes {
                     short_reconnects = 0;
+                    replayed_session = false;
                 }
                 existing_bytes = downloaded;
                 match prepare_reconnect(
