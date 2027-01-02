@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::bandwidth::GlobalBandwidthLimiter;
-use super::conn_budget::ConnectionBudget;
+use super::conn_budget::{host_key_for_budget, ConnectionBudget};
 use super::context::TransferContext;
 use super::engine::EngineRuntimeConfig;
 use super::fetch::CONTROL_PAUSED;
@@ -59,6 +59,8 @@ enum Reply {
     Raw(String),
     /// `Reply` after a delay in milliseconds.
     Late(u64, Box<Reply>),
+    /// `Reply` once this counter reaches the given value.
+    After((Arc<AtomicUsize>, usize), Box<Reply>),
     Hang,
     Drop,
 }
@@ -253,10 +255,17 @@ async fn server_counted(
                         tokio::time::sleep(Duration::from_millis(ms)).await;
                         *reply
                     }
+                    Reply::After((count, want), reply) => {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while count.load(Ordering::SeqCst) < want && Instant::now() < deadline {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        *reply
+                    }
                     other => other,
                 };
                 match reply {
-                    Reply::Drop | Reply::Late(..) => {}
+                    Reply::Drop | Reply::Late(..) | Reply::After(..) => {}
                     Reply::Hang => hang(&mut sock).await,
                     Reply::Raw(text) => {
                         let _ = sock.write_all(text.as_bytes()).await;
@@ -845,6 +854,61 @@ async fn single_refreshes_expired_redirect_target() {
     expiring(None, false).await;
 }
 
+// ---- Connection caps ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forbidden_excess_connections_retire() {
+    let body = payload(6 * MIB);
+    let active = Arc::new(AtomicUsize::new(0));
+    let seen = active.clone();
+    let srv = server_counted(body.clone(), active, move |r| {
+        if !r.is_probe() && seen.load(Ordering::SeqCst) >= 2 {
+            return status("403 Forbidden");
+        }
+        Reply::Serve(paced(8 * MIB))
+    })
+    .await;
+    let fx = Fixture::new();
+    // Resumed with bytes on disk, so falling back to one stream is not allowed.
+    let job = fx.resumed(srv.url("/file.bin"), &body, 8, 1);
+    let cfg = EngineRuntimeConfig {
+        multi_max_segments: 8,
+        ..config()
+    };
+    complete(fx.ctx(job, None, cfg), 25).await;
+    fx.assert_file(&body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_excess_connections_retire() {
+    let body = payload(6 * MIB);
+    let active = Arc::new(AtomicUsize::new(0));
+    let seen = active.clone();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let counted = drops.clone();
+    let srv = server_counted(body.clone(), active, move |r| {
+        if !r.is_probe() && seen.load(Ordering::SeqCst) >= 1 {
+            counted.fetch_add(1, Ordering::SeqCst);
+            return Reply::Drop;
+        }
+        Reply::Serve(paced(3 * MIB / 2))
+    })
+    .await;
+    let fx = Fixture::new();
+    let job = fx.resumed(srv.url("/file.bin"), &body, 6, 1);
+    let cfg = EngineRuntimeConfig {
+        multi_max_segments: 6,
+        ..config()
+    };
+    complete(fx.ctx(job, None, cfg), 25).await;
+    fx.assert_file(&body);
+    let drops = drops.load(Ordering::SeqCst);
+    assert!(
+        drops <= 10,
+        "excess workers kept hammering the host: {drops} drops"
+    );
+}
+
 // ---- Integrity ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -887,6 +951,41 @@ async fn resume_refetches_bytes_missing_from_part_file() {
 // ---- Connection budget ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finished_transfer_does_not_wait_for_busy_budget() {
+    let body = payload(8 * MIB);
+    let srv = server(body.clone(), |_| {
+        Reply::Serve(Serve {
+            delay_ms: 300,
+            ..paced(8 * MIB)
+        })
+    })
+    .await;
+    let fx = Fixture::new();
+    let url = srv.url("/file.bin");
+    // One large segment left, so the other workers queue as helpers.
+    let job = fx.resumed(url.clone(), &body, 2, 1);
+    let mut ctx = fx.ctx(job, None, config());
+    let budget = ConnectionBudget::new(32, 1);
+    ctx.conn_budget = budget.clone();
+    let transfer = tokio::spawn(run(ctx, 8));
+    while srv.bodies().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Another download queues for this host first and keeps what it gets.
+    let host = host_key_for_budget(&url);
+    let other = tokio::spawn(async move { budget.acquire(&host).await });
+    let outcome = transfer
+        .await
+        .expect("transfer hung on the connection budget");
+    assert!(
+        matches!(outcome, Ok(DownloadOutcome::Completed)),
+        "{outcome:?}"
+    );
+    other.abort();
+    fx.assert_file(&body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_respects_configured_connection_count() {
     let body = payload(8 * MIB);
     let srv = server(body.clone(), |_| Reply::Serve(paced(16 * MIB))).await;
@@ -900,6 +999,62 @@ async fn resume_respects_configured_connection_count() {
     fx.assert_file(&body);
     let peak = srv.peak.load(Ordering::SeqCst);
     assert!(peak <= 2, "{peak} connections with a limit of 2");
+}
+
+// ---- Unhealthy connections ----
+
+async fn faulty_first(spec: Option<Serve>, secs: u64) {
+    let body = payload(4 * MIB);
+    let first = once();
+    let srv = server(body.clone(), move |r| {
+        if !r.is_probe() && r.start() == MIB && first() {
+            return spec.clone().map_or(Reply::Hang, Reply::Serve);
+        }
+        Reply::Serve(paced(4 * MIB))
+    })
+    .await;
+    let fx = Fixture::new();
+    complete(fx.ctx(fx.job(srv.url("/file.bin")), None, config()), secs).await;
+    fx.assert_file(&body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_segment_body_is_replaced() {
+    let spec = Serve {
+        stall: Some(128 * KIB),
+        ..Default::default()
+    };
+    faulty_first(Some(spec), 15).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_segment_headers_are_replaced() {
+    faulty_first(None, 15).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crawling_segment_is_rescued() {
+    // 1 MiB at 40 KiB/s would take 25 s alone.
+    faulty_first(Some(paced(40 * KIB)), 12).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_request_throttling_switches_to_chunks() {
+    let body = payload(6 * MIB);
+    let srv = server(body.clone(), |_| {
+        Reply::Serve(Serve {
+            throttle_after: Some((512 * KIB, 32 * KIB)),
+            ..paced(16 * MIB)
+        })
+    })
+    .await;
+    let fx = Fixture::new();
+    let cfg = EngineRuntimeConfig {
+        multi_max_segments: 2,
+        ..config()
+    };
+    complete(fx.ctx(fx.job(srv.url("/file.bin")), None, cfg), 15).await;
+    fx.assert_file(&body);
 }
 
 // ---- Single stream ----

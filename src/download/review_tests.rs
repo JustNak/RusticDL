@@ -406,6 +406,51 @@ async fn h2_resumed_segment_at_offset_zero_sends_if_range() {
     assert_requests(&srv, 1);
 }
 
+// ---- M3 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m3_request_quota_finishes_on_open_body() {
+    let body = payload(6 * MIB);
+    let n = counter();
+    let refused = Arc::new(AtomicUsize::new(0));
+    let srv = server(body.clone(), move |_| {
+        if n() < 4 {
+            // No body ends, and so asks again, before both refusals.
+            Reply::Serve(Serve {
+                hold: Some((refused.clone(), 2)),
+                ..Default::default()
+            })
+        } else {
+            // Both excess requests are in flight before either is refused.
+            refused.fetch_add(1, Ordering::SeqCst);
+            Reply::After((refused.clone(), 2), Box::new(status("403 Forbidden")))
+        }
+    })
+    .await;
+    let fx = Fixture::new();
+    complete(fx.ctx(fx.job(srv.url(SIGNED)), handoff(), workers(6)), 20).await;
+    fx.assert_file(&body);
+    assert_requests(&srv, 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m3_late_refusal_still_finishes_on_open_body() {
+    // The full body reaches the end of its segment before the refusal lands.
+    let body = payload(3 * MIB);
+    let srv = server(body.clone(), |r| {
+        if r.start() >= 2 * MIB {
+            Reply::Late(400, Box::new(status("403 Forbidden")))
+        } else {
+            serve()
+        }
+    })
+    .await;
+    let fx = Fixture::new();
+    complete(fx.ctx(fx.job(srv.url(SIGNED)), handoff(), workers(3)), 20).await;
+    fx.assert_file(&body);
+    assert_requests(&srv, 3);
+}
+
 // ---- M4 ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -442,6 +487,176 @@ async fn m4_one_time_redirector_survives_range_probe() {
     assert!(fx.went_multi());
     assert_eq!(hits(&srv, "/go"), 2);
     assert_requests(&srv, 4);
+}
+
+// ---- M5 ----
+
+async fn steal_after_expiry(refusal: &'static str, delay: u64) {
+    let body = payload(4 * MIB);
+    let n = counter();
+    let srv = server(body.clone(), move |r| {
+        if n() >= 2 {
+            return Reply::Late(delay, Box::new(status(refusal)));
+        }
+        if r.start() == MIB {
+            serve()
+        } else {
+            Reply::Serve(paced(3 * MIB / 2))
+        }
+    })
+    .await;
+    let fx = Fixture::new();
+    let job = resumed_with(&fx, srv.url(SIGNED), &body, &[MIB, MIB, 2 * MIB], &[MIB]);
+    complete(fx.ctx(job, None, workers(2)), 20).await;
+    fx.assert_file(&body);
+    assert_requests(&srv, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m5_refused_tail_steal_returns_to_open_connection() {
+    steal_after_expiry("403 Forbidden", 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m5_late_gone_tail_steal_returns_to_open_connection() {
+    steal_after_expiry("410 Gone", 1500).await;
+}
+
+// ---- M6 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m6_gap_before_first_byte_causes_no_splits() {
+    let body = payload(4 * 768 * KIB);
+    let srv = server(body.clone(), |r| {
+        if r.start() == 768 * KIB {
+            serve()
+        } else {
+            Reply::Serve(Serve {
+                gap_ms: 700,
+                ..paced(16 * MIB)
+            })
+        }
+    })
+    .await;
+    let fx = Fixture::new();
+    let job = resumed_with(&fx, srv.url(SIGNED), &body, &[768 * KIB; 4], &[768 * KIB]);
+    complete(fx.ctx(job, None, workers(3)), 20).await;
+    fx.assert_file(&body);
+    assert_requests(&srv, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m6_gap_on_every_response_causes_no_splits() {
+    let body = payload(6 * 896 * KIB);
+    let srv = server(body.clone(), |r| {
+        Reply::Serve(Serve {
+            gap_ms: if r.start() == 896 * KIB { 300 } else { 900 },
+            ..paced(32 * MIB)
+        })
+    })
+    .await;
+    let fx = Fixture::new();
+    let job = resumed_with(&fx, srv.url(SIGNED), &body, &[896 * KIB; 6], &[896 * KIB]);
+    complete(fx.ctx(job, None, workers(5)), 20).await;
+    fx.assert_file(&body);
+    assert_requests(&srv, 5);
+}
+
+// ---- M7 ----
+
+async fn capped_with(code: &'static str) {
+    let body = payload(7 * MIB);
+    let active = Arc::new(AtomicUsize::new(0));
+    let seen = active.clone();
+    let refused = Arc::new(AtomicUsize::new(0));
+    let counted = refused.clone();
+    let srv = server_counted(body.clone(), active, move |_| {
+        if seen.load(Ordering::SeqCst) >= 1 {
+            counted.fetch_add(1, Ordering::SeqCst);
+            return status(code);
+        }
+        Reply::Serve(Serve {
+            hold: Some((counted.clone(), 4)),
+            ..paced(8 * MIB)
+        })
+    })
+    .await;
+    let fx = Fixture::new();
+    let job = resumed_with(
+        &fx,
+        srv.url(SIGNED),
+        &body,
+        &[MIB, 2 * MIB, 2 * MIB, 2 * MIB],
+        &[MIB],
+    );
+    complete(fx.ctx(job, None, workers(3)), 25).await;
+    fx.assert_file(&body);
+    // Three segments served once each; two excess workers refused twice each.
+    assert_eq!(refused.load(Ordering::SeqCst), 4);
+    assert_requests(&srv, 7);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m7_connection_cap_with_500_retires_workers() {
+    capped_with("500 Internal Server Error").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m7_connection_cap_with_509_retires_workers() {
+    capped_with("509 Bandwidth Limit Exceeded").await;
+}
+
+// ---- M8 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m8_parallelism_recovers_after_brief_outage() {
+    // Pieces too small to split, so every request is for a whole piece.
+    let piece = 120 * KIB;
+    let body = payload(7 * piece);
+    let n = counter();
+    // One connection gets through; the next four requests are dropped.
+    let srv = server(body.clone(), move |_| match n() {
+        1..=4 => Reply::Drop,
+        _ => Reply::Serve(paced(piece)),
+    })
+    .await;
+    let fx = Fixture::new();
+    let job = resumed_with(&fx, srv.url(SIGNED), &body, &[piece; 7], &[piece]);
+    complete(fx.ctx(job, None, workers(3)), 20).await;
+    fx.assert_file(&body);
+    let peak = srv.peak.load(Ordering::SeqCst);
+    assert_eq!(peak, 3, "parallelism did not recover");
+    assert_requests(&srv, 10);
+}
+
+/// Every segment is taken by the time the retired worker may come back, so
+/// it has to share the one still running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m8_parallelism_recovers_with_no_segment_left_queued() {
+    let body = payload(4 * MIB);
+    let n = counter();
+    // The first segment ends while the second one's worker sits out.
+    let srv = server(body.clone(), move |r| {
+        if r.start() == MIB / 2 {
+            Reply::Serve(paced(MIB))
+        } else if n() < 2 {
+            Reply::Drop
+        } else {
+            Reply::Serve(paced(MIB))
+        }
+    })
+    .await;
+    let fx = Fixture::new();
+    let lens = [MIB / 2, MIB / 2, 3 * MIB];
+    let job = resumed_with(&fx, srv.url(SIGNED), &body, &lens, &[MIB / 2]);
+    complete(fx.ctx(job, None, workers(2)), 20).await;
+    fx.assert_file(&body);
+    assert_eq!(
+        srv.peak.load(Ordering::SeqCst),
+        2,
+        "parallelism did not recover"
+    );
+    assert_requests(&srv, 5);
 }
 
 // ---- M9 ----

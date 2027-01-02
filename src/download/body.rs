@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -675,32 +675,146 @@ pub async fn stream_body(
     limiter: &GlobalBandwidthLimiter,
     on_chunk: impl FnMut(u64),
 ) -> Result<StreamEnd, DownloadError> {
-    stream_body_interruptible(response, sink, control, None, limiter, on_chunk).await
-}
-
-pub(crate) async fn stream_body_interruptible(
-    response: reqwest::Response,
-    sink: &mut impl BodySink,
-    control: &AtomicU8,
-    recycle: Option<&AtomicBool>,
-    limiter: &GlobalBandwidthLimiter,
-    on_chunk: impl FnMut(u64),
-) -> Result<StreamEnd, DownloadError> {
     // Last gate for every writer (`http` single-stream, lengthless confirm,
     // and multi-segment). Headers are checked before the body is pulled.
     reject_encoded_body(response.headers())?;
     let policy = eos_policy_for_response(&response, sink.target_offset());
-    stream_body_with_stall_and_recycle(
+    stream_body_with_stall(
         response,
         sink,
         control,
-        recycle,
         limiter,
         STALL_TIMEOUT,
         policy,
         on_chunk,
     )
     .await
+}
+
+/// A response body that can be read in several stretches. Bytes the sink
+/// declined are kept for the next stretch.
+pub(crate) struct OpenStream<S> {
+    stream: S,
+    leftover: Vec<u8>,
+    policy: EosPolicy,
+}
+
+pub(crate) fn open_stream(
+    response: reqwest::Response,
+) -> Result<
+    OpenStream<impl Stream<Item = Result<impl AsRef<[u8]> + Send, DownloadError>> + Unpin + Send>,
+    DownloadError,
+> {
+    reject_encoded_body(response.headers())?;
+    let policy = eos_policy_for_response(&response, Some(0));
+    let stream = response
+        .bytes_stream()
+        .map(|item| item.map_err(|error| stream_error(&error)));
+    Ok(OpenStream {
+        stream: Box::pin(stream),
+        leftover: Vec::new(),
+        policy,
+    })
+}
+
+impl<S, B> OpenStream<S>
+where
+    S: Stream<Item = Result<B, DownloadError>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    pub(crate) async fn stream_into(
+        &mut self,
+        sink: &mut impl BodySink,
+        control: &AtomicU8,
+        recycle: &(dyn Fn() -> bool + Sync),
+        limiter: &GlobalBandwidthLimiter,
+        mut on_chunk: impl FnMut(u64),
+    ) -> Result<StreamEnd, DownloadError> {
+        if !self.leftover.is_empty() {
+            if let Some(outcome) = control_outcome(control) {
+                sink.flush().await?;
+                return Ok(StreamEnd::Control(outcome));
+            }
+            let n = sink.write_chunk(&self.leftover).await?;
+            let whole = n == self.leftover.len();
+            self.leftover.drain(..n);
+            if n > 0 {
+                on_chunk(n as u64);
+            }
+            if !whole || sink.satisfied_early() {
+                sink.flush().await?;
+                return Ok(StreamEnd::Exhausted {
+                    downloaded: sink.offset(),
+                });
+            }
+        }
+        stream_body_loop_inner(
+            &mut self.stream,
+            sink,
+            control,
+            Some(recycle),
+            Some(&mut self.leftover),
+            limiter,
+            STALL_TIMEOUT,
+            self.policy,
+            on_chunk,
+        )
+        .await
+    }
+
+    /// Read and discard `n` bytes. `false` when interrupted by the user.
+    pub(crate) async fn skip(&mut self, n: u64, control: &AtomicU8) -> Result<bool, DownloadError> {
+        if n == 0 {
+            return Ok(true);
+        }
+        let mut sink = SkipSink { offset: 0, end: n };
+        let limiter = GlobalBandwidthLimiter::new(None);
+        let end = self
+            .stream_into(&mut sink, control, &|| false, &limiter, |_| {})
+            .await?;
+        if matches!(end, StreamEnd::Control(_)) {
+            return Ok(false);
+        }
+        if sink.offset() < n {
+            return Err(download_error(
+                FailureCategory::Network,
+                format!("Download incomplete ({} of {n} bytes).", sink.offset()),
+                true,
+            ));
+        }
+        Ok(true)
+    }
+}
+
+struct SkipSink {
+    offset: u64,
+    end: u64,
+}
+
+#[async_trait]
+impl BodySink for SkipSink {
+    async fn write_chunk(&mut self, data: &[u8]) -> Result<usize, DownloadError> {
+        let n = (self.end - self.offset).min(data.len() as u64);
+        self.offset += n;
+        Ok(n as usize)
+    }
+    async fn flush(&mut self) -> Result<(), DownloadError> {
+        Ok(())
+    }
+    fn offset(&self) -> u64 {
+        self.offset
+    }
+    fn satisfied_early(&self) -> bool {
+        self.offset >= self.end
+    }
+}
+
+fn stream_error(error: &reqwest::Error) -> DownloadError {
+    download_error(
+        FailureCategory::Network,
+        format!("Download stream failed: {}", format_reqwest_error(error)),
+        reqwest_failure_is_retryable(error),
+    )
 }
 
 fn eos_policy_for_response(response: &reqwest::Response, target: Option<u64>) -> EosPolicy {
@@ -734,7 +848,6 @@ fn eos_policy(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn stream_body_with_stall(
     response: reqwest::Response,
     sink: &mut impl BodySink,
@@ -744,44 +857,16 @@ pub(crate) async fn stream_body_with_stall(
     policy: EosPolicy,
     on_chunk: impl FnMut(u64),
 ) -> Result<StreamEnd, DownloadError> {
-    stream_body_with_stall_and_recycle(
-        response,
-        sink,
-        control,
-        None,
-        limiter,
-        stall_timeout,
-        policy,
-        on_chunk,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn stream_body_with_stall_and_recycle(
-    response: reqwest::Response,
-    sink: &mut impl BodySink,
-    control: &AtomicU8,
-    recycle: Option<&AtomicBool>,
-    limiter: &GlobalBandwidthLimiter,
-    stall_timeout: Duration,
-    policy: EosPolicy,
-    on_chunk: impl FnMut(u64),
-) -> Result<StreamEnd, DownloadError> {
-    let stream = response.bytes_stream().map(|item| match item {
-        Ok(chunk) => Ok(chunk),
-        Err(error) => Err(download_error(
-            FailureCategory::Network,
-            format!("Download stream failed: {}", format_reqwest_error(&error)),
-            reqwest_failure_is_retryable(&error),
-        )),
-    });
+    let stream = response
+        .bytes_stream()
+        .map(|item| item.map_err(|error| stream_error(&error)));
     futures_util::pin_mut!(stream);
     stream_body_loop_inner(
         stream,
         sink,
         control,
-        recycle,
+        None,
+        None,
         limiter,
         stall_timeout,
         policy,
@@ -809,6 +894,7 @@ where
         sink,
         control,
         None,
+        None,
         limiter,
         stall_timeout,
         policy,
@@ -822,7 +908,8 @@ async fn stream_body_loop_inner<S, B>(
     mut stream: S,
     sink: &mut impl BodySink,
     control: &AtomicU8,
-    recycle: Option<&AtomicBool>,
+    recycle: Option<&(dyn Fn() -> bool + Sync)>,
+    mut leftover: Option<&mut Vec<u8>>,
     limiter: &GlobalBandwidthLimiter,
     stall_timeout: Duration,
     policy: EosPolicy,
@@ -843,7 +930,7 @@ where
             sink.flush().await?;
             return Ok(StreamEnd::Control(outcome));
         }
-        if recycle.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if recycle.is_some_and(|stop| stop()) {
             sink.flush().await?;
             return Ok(StreamEnd::Exhausted {
                 downloaded: sink.offset(),
@@ -908,6 +995,9 @@ where
                         }
 
                         if n == 0 || n < data.len() || sink.satisfied_early() {
+                            if let Some(rest) = leftover.as_deref_mut() {
+                                rest.extend_from_slice(&data[n..]);
+                            }
                             break;
                         }
                     }

@@ -18,6 +18,7 @@ pub mod multi;
 pub mod preflight;
 pub mod progress;
 pub mod resume;
+pub mod schedule;
 pub mod segment;
 pub mod segment_io;
 pub mod transfer;
