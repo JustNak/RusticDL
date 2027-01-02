@@ -6,13 +6,15 @@ use std::time::{Duration, Instant};
 use reqwest::StatusCode;
 use tokio::sync::Notify;
 
-use super::body::{reject_encoded_body, stream_body_interruptible, PositionedSink, StreamEnd};
+use super::body::{open_stream, reject_encoded_body, OpenStream, PositionedSink, StreamEnd};
 use super::client::download_client_for_slot;
-use super::conn_budget::{host_key_for_budget, ConnectionBudget};
+use super::conn_budget::{host_key_for_budget, ConnectionBudget, ConnectionPermit};
 use super::context::TransferContext;
+use super::direct::PrimedSegment;
 use super::eta::EtaSmoother;
 use super::fetch::{
-    classify_segment_status, control_outcome, fetch_range, sleep_interruptible, FetchRequest,
+    classify_segment_status, continue_redirect, control_outcome, etags_differ, fetch_charged,
+    last_modified_differs, present, sleep_interruptible, Charge, FetchOutcome, FetchRequest,
     RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{ensure_parent_directory, is_untracked_preallocate_hole, metadata_len};
@@ -32,6 +34,10 @@ use super::resume::{
     resume_oracle, ResumeOracle, FALLBACK_LEGACY_PARTIAL, FALLBACK_MAP_INCONSISTENT,
     FALLBACK_MAP_MISSING,
 };
+use super::schedule::{
+    min_piece, split_keep, worth_waiting, Clock, ConnMonitor, Observed, Supervisor, EVICT_COLLAPSE,
+    EVICT_NONE, TICK_MS,
+};
 use super::segment::{partition, Segment, SegmentMap, SegmentState, MIN_SEGMENT_SIZE};
 use super::segment_io::{try_preallocate, SegmentFileWriter};
 use super::verify::verify_sha256_if_expected;
@@ -42,12 +48,23 @@ const MIN_SPLIT_REMAINING: u64 = MIN_SPLIT_HALF * 2;
 const SPLIT_ALIGN: u64 = 4096;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 const CHECKPOINT_MIN_DIRTY_BYTES: u64 = 32 * 1024 * 1024;
-const SLOW_OUTLIER_WINDOW: Duration = Duration::from_secs(8);
-const SLOW_OUTLIER_MAX_BPS: u64 = 32 * 1024;
-const SLOW_OUTLIER_PEER_FLOOR_BPS: u64 = 512 * 1024;
-const SLOW_OUTLIER_MIN_REMAINING: u64 = 512 * 1024;
-const MAX_SOFT_RECYCLES: u32 = 6;
+const MAX_RESPAWNS: u32 = 2;
+const DROPS_BEFORE_RETIRE: u32 = 2;
+const SIBLING_GRACE: Duration = Duration::from_millis(1500);
+const DENIED_RETRY_DELAY: Duration = Duration::from_millis(300);
+const MAX_ROUTE_REFRESHES: u32 = 16;
+const REFRESH_MIN_AGE: Duration = Duration::from_secs(1);
 const RATE_LIMIT_HITS_BEFORE_RETIRE: u32 = 2;
+const REFRESH_RETRIES: u32 = 4;
+/// How long an open body waits for requests inside the range it covers.
+const COVER_WAIT: Duration = Duration::from_secs(3);
+/// Pause before a retired worker tries the host again.
+const REVIVE_AFTER_DROP: Duration = Duration::from_secs(1);
+const REVIVE_AFTER_REFUSAL: Duration = Duration::from_secs(4);
+const MAX_FAILED_REVIVALS: u32 = 2;
+/// Seconds a running segment must have left to be shared with a returning
+/// worker.
+const REVIVE_SPLIT_MIN_S: f64 = 1.0;
 
 pub(crate) const RESUME_RESTART_MESSAGE: &str = "Multi-part incomplete; Restart required.";
 
@@ -109,6 +126,7 @@ pub async fn run_multi_segment_download(
     // A fully written map would finalize the file without fetching. Those
     // bytes were rejected, so this attempt is a single download from 0.
     if ctx.job.rejected_partial {
+        ctx.direct.release();
         return run_http_download_with_ctx(ctx).await;
     }
     if matches!(resume_oracle(&ctx.job), ResumeOracle::LegacySingle) {
@@ -168,6 +186,7 @@ pub async fn run_multi_segment_download(
 
     let total = map.total_bytes;
     if map.written_sum() >= total && total > 0 {
+        ctx.direct.release();
         return finalize_completed(ctx, writer, &map).await;
     }
 
@@ -324,6 +343,10 @@ where
         PreparedMap::Reuse(map) | PreparedMap::Fresh(map) => map,
     };
 
+    if reused && !all_written_zero(&map) {
+        drop_unbacked_progress(&mut map, &ctx.job.temp_path).await?;
+    }
+
     apply_multi_identity(ctx, &map, total);
     if let Err(message) = persist
         .commit(&mut ctx.job, multi_identity_commit(&map))
@@ -390,6 +413,64 @@ where
     }
 
     Ok(map)
+}
+
+/// Forget progress the `.part` file cannot hold, for example after the user
+/// deleted, truncated, or replaced it. Trusting the map would fill that range
+/// with zeros.
+async fn drop_unbacked_progress(
+    map: &mut SegmentMap,
+    temp_path: &Path,
+) -> Result<(), DownloadError> {
+    let path = temp_path.to_path_buf();
+    let ranges: Vec<(u64, u64)> = map.segments.iter().map(|s| (s.start, s.written)).collect();
+    let backed = tokio::task::spawn_blocking(move || backed_progress(&path, &ranges))
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|result| result)
+        .map_err(|error| {
+            download_error(
+                FailureCategory::Disk,
+                format!("Could not inspect the partial download file: {error}"),
+                false,
+            )
+        })?;
+    for (segment, backed) in map.segments.iter_mut().zip(backed) {
+        if segment.written > backed {
+            segment.written = backed;
+            segment.state = if backed == 0 {
+                SegmentState::Pending
+            } else {
+                SegmentState::Active
+            };
+        }
+    }
+    Ok(())
+}
+
+/// How much of each `(start, written)` range the file really holds.
+fn backed_progress(path: &Path, ranges: &[(u64, u64)]) -> std::io::Result<Vec<u64>> {
+    let on_disk = match std::fs::symlink_metadata(super::filesystem::io_path(path)) {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(_) => {
+            return Err(std::io::Error::other("it is not a regular file"));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error),
+    };
+    let mut backed: Vec<u64> = ranges
+        .iter()
+        .map(|&(start, written)| written.min(on_disk.saturating_sub(start)))
+        .collect();
+    if backed.iter().any(|&n| n > 0) {
+        let file = super::filesystem::open_download_file(path, true, false, false, false)?;
+        for (&(start, _), len) in ranges.iter().zip(backed.iter_mut()) {
+            if *len > 0 {
+                *len = super::segment_io::data_before_hole(&file, start, *len);
+            }
+        }
+    }
+    Ok(backed)
 }
 
 fn apply_multi_identity(ctx: &mut TransferContext, map: &SegmentMap, total: u64) {
@@ -511,6 +592,7 @@ async fn fallback_to_single(
     ctx: &mut TransferContext,
     reason: &str,
 ) -> Result<DownloadOutcome, DownloadError> {
+    ctx.direct.release();
     rollback_multi_identity(ctx, reason, true).await;
     run_http_download_with_ctx(ctx).await
 }
@@ -557,7 +639,15 @@ struct SegmentSlot {
     claimed: bool,
     /// Set once this slot has received live 206 bytes during this run.
     proven_live: Arc<AtomicBool>,
+    monitor: Arc<ConnMonitor>,
     state: SegmentState,
+    /// Last byte carried by the response body its owner holds open.
+    cover: Option<u64>,
+    /// The host refused a request for this slot. The open body of the slot
+    /// with this id will fill it.
+    orphan_of: Option<u64>,
+    /// Its first request has not been answered yet.
+    expected: bool,
 }
 
 impl SegmentSlot {
@@ -573,8 +663,46 @@ impl SegmentSlot {
             synced_written: segment.written.min(segment.length()),
             claimed: false,
             proven_live: Arc::new(AtomicBool::new(false)),
+            monitor: Arc::default(),
             state: segment.state,
+            cover: None,
+            orphan_of: None,
+            expected: false,
         }
+    }
+
+    fn incomplete(&self) -> bool {
+        self.committed_written() < self.length()
+    }
+
+    fn queued(&self) -> bool {
+        !self.claimed && self.orphan_of.is_none() && self.incomplete()
+    }
+
+    fn claim(&mut self) -> ClaimedSlot {
+        self.claimed = true;
+        self.orphan_of = None;
+        self.state = SegmentState::Active;
+        ClaimedSlot {
+            id: self.id,
+            start: self.start,
+            dynamic_end: self.dynamic_end.clone(),
+            accepted_cursor: self.accepted_cursor.clone(),
+            committed_offset: self.committed_offset.clone(),
+            proven_live: self.proven_live.clone(),
+            monitor: self.monitor.clone(),
+        }
+    }
+
+    fn cursor(&self) -> u64 {
+        self.accepted_cursor
+            .load(Ordering::SeqCst)
+            .max(self.committed_offset.load(Ordering::SeqCst))
+            .max(self.start)
+    }
+
+    fn remaining(&self) -> u64 {
+        self.end.saturating_add(1).saturating_sub(self.cursor())
     }
 
     fn length(&self) -> u64 {
@@ -616,6 +744,11 @@ struct MultiState {
     next_id: u64,
     splits_done: u32,
     max_splits: u32,
+    /// The host stopped granting requests. Open bodies finish the file.
+    refused: Option<DownloadError>,
+    /// Workers retired under a connection cap. Splitting would only add
+    /// requests the host turns away.
+    capped: bool,
 }
 
 impl MultiState {
@@ -633,7 +766,55 @@ impl MultiState {
             slots,
             next_id,
             splits_done: 0,
-            max_splits: max_segments.max(1).saturating_mul(4),
+            max_splits: max_segments.max(1).saturating_mul(8),
+            refused: None,
+            capped: false,
+        }
+    }
+
+    fn may_split(&self) -> bool {
+        self.splits_done < self.max_splits && self.refused.is_none() && !self.capped
+    }
+
+    /// One worker back from retirement may share a running segment to find
+    /// out whether the host takes more connections again.
+    fn may_try_split(&self) -> bool {
+        self.capped && self.splits_done < self.max_splits && self.refused.is_none()
+    }
+
+    /// The nearest open body that still carries every byte `id` lacks.
+    fn cover_for(&self, id: u64) -> Option<u64> {
+        let slot = self.slots.iter().find(|s| s.id == id)?;
+        let from = slot.cursor();
+        self.slots
+            .iter()
+            .filter(|s| s.id != id)
+            .filter(|s| {
+                // The accepted cursor can overshoot a split point.
+                let at = s.cursor().min(s.end.saturating_add(1));
+                s.cover.is_some_and(|end| end >= slot.end) && at <= from
+            })
+            .max_by_key(|s| s.cursor())
+            .map(|s| s.id)
+    }
+
+    /// The body of `id` is gone. Its orphans move to another body or back to
+    /// the queue.
+    fn drop_cover(&mut self, id: u64) {
+        if let Some(slot) = self.slot_mut(id) {
+            slot.cover = None;
+        }
+        let orphans: Vec<u64> = self
+            .slots
+            .iter()
+            .filter(|s| s.orphan_of == Some(id))
+            .map(|s| s.id)
+            .collect();
+        for orphan in orphans {
+            let next = self.cover_for(orphan);
+            if let Some(slot) = self.slot_mut(orphan) {
+                slot.orphan_of = next;
+            }
         }
     }
 
@@ -726,6 +907,21 @@ struct ClaimedSlot {
     accepted_cursor: Arc<AtomicU64>,
     committed_offset: Arc<AtomicU64>,
     proven_live: Arc<AtomicBool>,
+    monitor: Arc<ConnMonitor>,
+}
+
+impl ClaimedSlot {
+    fn remaining(&self) -> u64 {
+        let cursor = self
+            .accepted_cursor
+            .load(Ordering::Acquire)
+            .max(self.committed_offset.load(Ordering::Acquire))
+            .max(self.start);
+        self.dynamic_end
+            .load(Ordering::Acquire)
+            .saturating_add(1)
+            .saturating_sub(cursor)
+    }
 }
 
 struct SharedMulti {
@@ -735,9 +931,51 @@ struct SharedMulti {
     reconnects: AtomicU32,
     window_bytes: AtomicU64,
     dirty_bytes: AtomicU64,
+    received: AtomicU64,
     finished: AtomicBool,
     window: Mutex<SpeedWindow>,
     work_notify: Notify,
+    /// Wakes open bodies waiting to learn whether they are needed.
+    cover_notify: Notify,
+    clock: Clock,
+    supervisor: Supervisor,
+    route: Mutex<Route>,
+    /// Serializes redirect resolution and refresh across workers.
+    route_lock: tokio::sync::Mutex<()>,
+    /// ETag and Last-Modified every segment body must agree with.
+    identity: Mutex<ContentValidators>,
+    /// Mirrors `MultiState::refused` for readers that hold no lock.
+    refused: AtomicBool,
+    revival: Mutex<Revival>,
+}
+
+/// Workers that stepped back, and when one of them may try again.
+#[derive(Default)]
+struct Revival {
+    retired: u32,
+    /// One retired worker is trying the host right now.
+    trying: bool,
+    failures: u32,
+    not_before: Option<Instant>,
+}
+
+/// The URL segment requests go to, shared by all workers.
+#[derive(Default)]
+struct Route {
+    url: String,
+    generation: u64,
+    since: Option<Instant>,
+    /// A response from this generation was accepted.
+    served: bool,
+    refreshes: u32,
+    /// Bytes received in this transfer when the last refresh happened.
+    refreshed_at: Option<u64>,
+    /// This URL may redirect, so one worker asks before the others do.
+    unresolved: bool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -794,23 +1032,19 @@ fn last_smoothed(shared: &SharedMulti) -> (Option<u64>, Option<u64>) {
     (window.eta.last_speed(), window.eta.last_eta())
 }
 
-fn claim_or_steal_work(shared: &SharedMulti, preferred_id: Option<u64>) -> Option<ClaimedSlot> {
+fn claim_or_steal_work(
+    shared: &SharedMulti,
+    preferred_id: Option<u64>,
+    thief_rate: f64,
+    trial: bool,
+) -> Option<ClaimedSlot> {
     let mut state = lock_state(&shared.state);
 
     // 1. Honor the worker's initial segment assignment if still unclaimed and incomplete.
     if let Some(id) = preferred_id {
         if let Some(slot) = state.slot_mut(id) {
-            if !slot.claimed && slot.committed_written() < slot.length() {
-                slot.claimed = true;
-                slot.state = SegmentState::Active;
-                return Some(ClaimedSlot {
-                    id: slot.id,
-                    start: slot.start,
-                    dynamic_end: slot.dynamic_end.clone(),
-                    accepted_cursor: slot.accepted_cursor.clone(),
-                    committed_offset: slot.committed_offset.clone(),
-                    proven_live: slot.proven_live.clone(),
-                });
+            if slot.queued() {
+                return Some(slot.claim());
             }
         }
     }
@@ -821,62 +1055,33 @@ fn claim_or_steal_work(shared: &SharedMulti, preferred_id: Option<u64>) -> Optio
         .slots
         .iter()
         .enumerate()
-        .filter(|(_, s)| !s.claimed && s.committed_written() < s.length())
+        .filter(|(_, s)| s.queued())
         .max_by_key(|(_, s)| s.length().saturating_sub(s.committed_written()))
         .map(|(idx, _)| idx);
 
     if let Some(idx) = best_unclaimed {
-        let slot = &mut state.slots[idx];
-        slot.claimed = true;
-        slot.state = SegmentState::Active;
-        return Some(ClaimedSlot {
-            id: slot.id,
-            start: slot.start,
-            dynamic_end: slot.dynamic_end.clone(),
-            accepted_cursor: slot.accepted_cursor.clone(),
-            committed_offset: slot.committed_offset.clone(),
-            proven_live: slot.proven_live.clone(),
-        });
+        return Some(state.slots[idx].claim());
     }
 
-    // 3. Dynamic work-stealing: split the active proven-live segment with the largest
-    //    remaining bytes so fast workers help rescue tail/slow segments.
-    if state.splits_done >= state.max_splits {
+    // 3. Dynamic work-stealing: split the active segment expected to finish
+    //    last, in proportion to how fast each side is moving.
+    let trial = trial && state.may_try_split();
+    if !state.may_split() && !trial {
         return None;
     }
-
-    let victim = state
+    let (thief, setup) = steal_terms(shared, thief_rate);
+    let (victim_idx, mid) = state
         .slots
         .iter()
         .enumerate()
+        .filter(|(_, slot)| !trial || long_running(slot))
         .filter_map(|(idx, slot)| {
-            if !slot.claimed || !slot.proven_live.load(Ordering::Acquire) {
-                return None;
-            }
-            let cursor = slot
-                .accepted_cursor
-                .load(Ordering::SeqCst)
-                .max(slot.committed_offset.load(Ordering::SeqCst))
-                .max(slot.start);
-            let remaining = slot.end.saturating_add(1).saturating_sub(cursor);
-            if remaining < MIN_SPLIT_REMAINING {
-                return None;
-            }
-            Some((idx, cursor, remaining))
+            let (mid, cost) = split_candidate(slot, thief, setup)?;
+            Some(((idx, mid), cost))
         })
-        .max_by_key(|(_, _, remaining)| *remaining);
-
-    let (victim_idx, cursor, remaining) = victim?;
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(found, _)| found)?;
     let old_end = state.slots[victim_idx].end;
-    let raw_mid = cursor.saturating_add(remaining / 2);
-    let mid = ((raw_mid.saturating_add(SPLIT_ALIGN - 1)) / SPLIT_ALIGN).saturating_mul(SPLIT_ALIGN);
-    if mid <= cursor
-        || mid > old_end
-        || mid.saturating_sub(cursor) < MIN_SPLIT_HALF
-        || old_end.saturating_add(1).saturating_sub(mid) < MIN_SPLIT_HALF
-    {
-        return None;
-    }
 
     // Dekker SeqCst handshake with the victim's `PositionedSink`: shrink `dynamic_end`
     // first, then re-read `accepted_cursor`. If the victim already raced past `mid`,
@@ -898,28 +1103,73 @@ fn claim_or_steal_work(shared: &SharedMulti, preferred_id: Option<u64>) -> Optio
     state.next_id = state.next_id.saturating_add(1);
     state.splits_done = state.splits_done.saturating_add(1);
 
-    let new_slot = SegmentSlot {
-        id: new_id,
-        start: mid,
-        end: old_end,
-        dynamic_end: Arc::new(AtomicU64::new(old_end)),
-        accepted_cursor: Arc::new(AtomicU64::new(mid)),
-        committed_offset: Arc::new(AtomicU64::new(mid)),
-        synced_written: 0,
-        claimed: true,
-        proven_live: Arc::new(AtomicBool::new(false)),
-        state: SegmentState::Active,
-    };
-    let claimed = ClaimedSlot {
-        id: new_slot.id,
-        start: new_slot.start,
-        dynamic_end: new_slot.dynamic_end.clone(),
-        accepted_cursor: new_slot.accepted_cursor.clone(),
-        committed_offset: new_slot.committed_offset.clone(),
-        proven_live: new_slot.proven_live.clone(),
-    };
+    let mut new_slot = SegmentSlot::from_segment(
+        new_id,
+        &Segment {
+            index: 0,
+            start: mid,
+            end: old_end,
+            written: 0,
+            state: SegmentState::Active,
+        },
+    );
+    let claimed = new_slot.claim();
+    new_slot.expected = true;
     state.slots.insert(victim_idx + 1, new_slot);
     Some(claimed)
+}
+
+fn long_running(slot: &SegmentSlot) -> bool {
+    let rate = slot.monitor.rate();
+    slot.claimed
+        && slot.remaining() >= MIN_SPLIT_REMAINING
+        && (rate <= 0.0 || slot.remaining() as f64 / rate >= REVIVE_SPLIT_MIN_S)
+}
+
+fn steal_terms(shared: &SharedMulti, thief_rate: f64) -> (f64, f64) {
+    let thief = if thief_rate > 0.0 {
+        thief_rate
+    } else {
+        shared.supervisor.peer_rate()
+    };
+    (thief, shared.supervisor.ttfb_s())
+}
+
+/// Where to split `slot` and how costly leaving it alone would be.
+fn split_candidate(slot: &SegmentSlot, thief: f64, setup: f64) -> Option<(u64, f64)> {
+    // A response that has not delivered yet has no speed to judge.
+    if !slot.claimed || !slot.proven_live.load(Ordering::Acquire) || !slot.monitor.has_data() {
+        return None;
+    }
+    let cursor = slot.cursor();
+    let end = slot.end.saturating_add(1);
+    let remaining = end.saturating_sub(cursor);
+    let victim = slot.monitor.rate();
+    let keep = split_keep(remaining, victim, thief, setup, MIN_SPLIT_REMAINING)?;
+    let measured = victim > 0.0 && thief > 0.0;
+    let floor = if measured {
+        min_piece(remaining, MIN_SPLIT_REMAINING)
+    } else {
+        MIN_SPLIT_HALF
+    };
+    let raw_mid = cursor.saturating_add(keep);
+    let mut mid = raw_mid.div_ceil(SPLIT_ALIGN).saturating_mul(SPLIT_ALIGN);
+    if measured && end.saturating_sub(mid) < floor {
+        mid = raw_mid / SPLIT_ALIGN * SPLIT_ALIGN;
+    }
+    if mid <= cursor || mid - cursor < floor || end.saturating_sub(mid) < floor {
+        return None;
+    }
+    // Rank by expected seconds. An unmeasured victim is assumed to run at the
+    // thief's pace, so both kinds compare on one scale.
+    let pace = if victim > 0.0 {
+        victim
+    } else if thief > 0.0 {
+        thief
+    } else {
+        1.0
+    };
+    Some((mid, remaining as f64 / pace))
 }
 
 fn has_potential_future_work(shared: &SharedMulti) -> bool {
@@ -930,42 +1180,43 @@ fn has_potential_future_work(shared: &SharedMulti) -> bool {
     if state.all_completed() {
         return false;
     }
-    if state
-        .slots
-        .iter()
-        .any(|s| !s.claimed && s.committed_written() < s.length())
-    {
+    if state.slots.iter().any(SegmentSlot::queued) {
         return true;
     }
-    if state.splits_done >= state.max_splits {
+    if !state.may_split() {
         return false;
     }
+    let setup = shared.supervisor.ttfb_s();
     state.slots.iter().any(|s| {
-        if !s.claimed {
-            return false;
-        }
-        let cursor = s
-            .accepted_cursor
-            .load(Ordering::Acquire)
-            .max(s.committed_offset.load(Ordering::Acquire))
-            .max(s.start);
-        s.end.saturating_add(1).saturating_sub(cursor) >= MIN_SPLIT_REMAINING
+        s.claimed && worth_waiting(s.remaining(), s.monitor.rate(), setup, MIN_SPLIT_REMAINING)
     })
 }
 
 fn finish_slot(shared: &SharedMulti, slot_id: u64, state_val: SegmentState) {
-    let mut state = lock_state(&shared.state);
-    if let Some(slot) = state.slot_mut(slot_id) {
-        slot.claimed = false;
-        slot.state = state_val;
+    {
+        let mut state = lock_state(&shared.state);
+        state.drop_cover(slot_id);
+        if let Some(slot) = state.slot_mut(slot_id) {
+            slot.claimed = false;
+            slot.expected = false;
+            slot.state = state_val;
+        }
     }
+    shared.cover_notify.notify_waiters();
+}
+
+fn drop_cover(shared: &SharedMulti, slot_id: u64) {
+    lock_state(&shared.state).drop_cover(slot_id);
+    shared.cover_notify.notify_waiters();
 }
 
 fn release_slot_to_queue(shared: &SharedMulti, slot_id: u64) {
     {
         let mut state = lock_state(&shared.state);
+        state.drop_cover(slot_id);
         if let Some(slot) = state.slot_mut(slot_id) {
             slot.claimed = false;
+            slot.expected = false;
             slot.proven_live.store(false, Ordering::Release);
             let committed = slot.committed_offset.load(Ordering::Acquire);
             slot.accepted_cursor.store(committed, Ordering::Release);
@@ -984,8 +1235,8 @@ struct WorkerTask {
     initial_slot_id: Option<u64>,
     is_helper: bool,
     job_url: String,
-    pinned_url: String,
-    host: String,
+    /// Connection this worker holds while it works.
+    permit: Option<ConnectionPermit>,
     control: Arc<std::sync::atomic::AtomicU8>,
     on_progress: TransferEventCallback,
     handoff: Option<super::handoff::HandoffAuth>,
@@ -994,6 +1245,22 @@ struct WorkerTask {
     writer: Arc<SegmentFileWriter>,
     shared: Arc<SharedMulti>,
     validators: ContentValidators,
+    /// Response opened while planning, for `initial_slot_id`.
+    primed: Option<PrimedSegment>,
+    /// Rate of the last response this worker finished.
+    last_rate: f64,
+    /// Why this worker stepped back, if it did.
+    retired: Option<Retirement>,
+    /// Back from retirement and not served yet.
+    revived: bool,
+    /// This return may split a running segment.
+    trial_split: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retirement {
+    Dropped,
+    Refused,
 }
 
 async fn run_segment_workers(
@@ -1001,7 +1268,19 @@ async fn run_segment_workers(
     writer: Arc<SegmentFileWriter>,
     map: SegmentMap,
 ) -> Result<(DownloadOutcome, SegmentMap), (DownloadError, SegmentMap)> {
-    let host = host_key_for_budget(&ctx.resolved_url);
+    let resumed = map.written_sum() > 0;
+    // Bytes already on disk belong to the stored identity. On a fresh start
+    // the stored one may come from HEAD, so the first body decides.
+    let seed = |value: &Option<String>| {
+        present(value.as_deref())
+            .filter(|_| resumed)
+            .map(str::to_string)
+    };
+    let identity = ContentValidators {
+        etag: seed(&ctx.job.validators.etag),
+        last_modified: seed(&ctx.job.validators.last_modified),
+        expected_size: ctx.job.validators.expected_size,
+    };
     let shared = Arc::new(SharedMulti {
         state: Mutex::new(MultiState::from_map(&map, ctx.multi_max_segments)),
         active: AtomicU32::new(0),
@@ -1009,15 +1288,29 @@ async fn run_segment_workers(
         reconnects: AtomicU32::new(ctx.job.reconnect_count),
         window_bytes: AtomicU64::new(0),
         dirty_bytes: AtomicU64::new(0),
+        received: AtomicU64::new(0),
         finished: AtomicBool::new(false),
         window: Mutex::new(SpeedWindow {
             start: Instant::now(),
             eta: EtaSmoother::new(),
         }),
         work_notify: Notify::new(),
+        cover_notify: Notify::new(),
+        clock: Clock::default(),
+        supervisor: Supervisor::default(),
+        route: Mutex::new(Route {
+            url: ctx.resolved_url.clone(),
+            since: Some(Instant::now()),
+            unresolved: ctx.direct.wanted && ctx.resolved_url == ctx.job.url,
+            ..Default::default()
+        }),
+        route_lock: tokio::sync::Mutex::new(()),
+        identity: Mutex::new(identity),
+        refused: AtomicBool::new(false),
+        revival: Mutex::default(),
     });
 
-    let incomplete_ids: Vec<u64> = {
+    let mut incomplete_ids: Vec<u64> = {
         let state = lock_state(&shared.state);
         state
             .slots
@@ -1028,14 +1321,67 @@ async fn run_segment_workers(
     };
 
     if incomplete_ids.is_empty() {
+        ctx.direct.release();
         return Ok((DownloadOutcome::Completed, map));
+    }
+
+    // Slots with an open response go to the first workers.
+    let mut primed: Vec<Option<PrimedSegment>> = Vec::new();
+    for body in ctx.direct.take_segments() {
+        let id = lock_state(&shared.state)
+            .slots
+            .iter()
+            .find(|s| s.start == body.start && s.committed_written() == 0)
+            .map(|s| s.id);
+        let Some(pos) = id.and_then(|id| incomplete_ids.iter().position(|&i| i == id)) else {
+            continue;
+        };
+        let id = incomplete_ids.remove(pos);
+        incomplete_ids.insert(primed.len(), id);
+        check_identity(&shared, body.outcome.response.headers()).ok();
+        // Known before any worker runs, so an early refusal can rely on it.
+        if let Some(slot) = lock_state(&shared.state).slot_mut(id) {
+            slot.cover = Some(body.end);
+        }
+        primed.push(Some(body));
     }
 
     let total_remaining = map.total_bytes.saturating_sub(map.written_sum());
     let max_useful_workers = (total_remaining / MIN_SEGMENT_SIZE).max(1) as usize;
+    // A resumed map can hold more pieces than the configured connection count.
     let desired_workers = (ctx.multi_max_segments.max(1) as usize)
-        .min(max_useful_workers)
-        .max(incomplete_ids.len());
+        .min(max_useful_workers.max(incomplete_ids.len()))
+        .max(primed.len());
+    {
+        let mut state = lock_state(&shared.state);
+        for &id in incomplete_ids.iter().take(desired_workers) {
+            if let Some(slot) = state.slot_mut(id) {
+                slot.expected = true;
+            }
+        }
+    }
+
+    let make_task =
+        |ctx: &TransferContext, worker_slot: usize, initial_slot_id, primed| WorkerTask {
+            worker_slot,
+            initial_slot_id,
+            is_helper: initial_slot_id.is_none(),
+            job_url: ctx.job.url.clone(),
+            permit: None,
+            retired: None,
+            revived: false,
+            trial_split: false,
+            control: ctx.control.clone(),
+            on_progress: ctx.on_progress.clone(),
+            handoff: ctx.handoff_auth.clone(),
+            limiter: ctx.limiter.clone(),
+            budget: ctx.conn_budget.clone(),
+            writer: writer.clone(),
+            shared: shared.clone(),
+            validators: ctx.job.validators.clone(),
+            primed,
+            last_rate: 0.0,
+        };
 
     let mut set = tokio::task::JoinSet::new();
     for worker_slot in 0..desired_workers {
@@ -1050,24 +1396,12 @@ async fn run_segment_workers(
                 return Err((error, map));
             }
         };
-        let initial_slot_id = incomplete_ids.get(worker_slot).copied();
-        let is_helper = initial_slot_id.is_none();
-        let task = WorkerTask {
+        let task = make_task(
+            ctx,
             worker_slot,
-            initial_slot_id,
-            is_helper,
-            job_url: ctx.job.url.clone(),
-            pinned_url: ctx.resolved_url.clone(),
-            host: host.clone(),
-            control: ctx.control.clone(),
-            on_progress: ctx.on_progress.clone(),
-            handoff: ctx.handoff_auth.clone(),
-            limiter: ctx.limiter.clone(),
-            budget: ctx.conn_budget.clone(),
-            writer: writer.clone(),
-            shared: shared.clone(),
-            validators: ctx.job.validators.clone(),
-        };
+            incomplete_ids.get(worker_slot).copied(),
+            primed.get_mut(worker_slot).and_then(Option::take),
+        );
         set.spawn(async move { run_worker(client, task).await });
     }
 
@@ -1075,8 +1409,11 @@ async fn run_segment_workers(
     checkpoint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Skip the immediate t=0 tick.
     checkpoint_tick.tick().await;
+    let mut health_tick = tokio::time::interval(Duration::from_millis(TICK_MS));
+    health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut first_error = None;
+    let mut respawns = 0;
     loop {
         tokio::select! {
             next = set.join_next() => {
@@ -1089,6 +1426,18 @@ async fn run_segment_workers(
                         if all_done {
                             shared.finished.store(true, Ordering::Release);
                             shared.work_notify.notify_waiters();
+                        } else if set.is_empty()
+                            && first_error.is_none()
+                            && control_outcome(&ctx.control).is_none()
+                            && respawns < MAX_RESPAWNS
+                        {
+                            // The last serving worker left just as another
+                            // handed its segment back.
+                            respawns += 1;
+                            if let Ok(client) = download_client_for_slot(0) {
+                                let task = make_task(ctx, 0, None, None);
+                                set.spawn(async move { run_worker(client, task).await });
+                            }
                         }
                     }
                     Ok(Err(error)) => {
@@ -1114,9 +1463,17 @@ async fn run_segment_workers(
                     }
                 }
             }
+            _ = health_tick.tick(), if first_error.is_none() => {
+                // A user speed limit makes every connection look slow or idle.
+                // Replacing a connection is pointless once the host refuses.
+                if !ctx.limiter.is_limited() && !shared.refused.load(Ordering::Acquire) {
+                    supervise(&shared);
+                }
+            }
             _ = checkpoint_tick.tick(), if first_error.is_none() => {
                 if shared.dirty_bytes.load(Ordering::Relaxed) >= CHECKPOINT_MIN_DIRTY_BYTES {
                     if let Ok(durable_map) = sync_writer_or_clamp(&writer, &shared).await {
+                        remember_identity(ctx, &shared).await;
                         let _ = commit_multi_identity(ctx, &durable_map).await;
                     }
                 }
@@ -1141,6 +1498,9 @@ async fn run_segment_workers(
     ctx.job.reconnect_count = shared.reconnects.load(Ordering::Relaxed);
     ctx.job.segment_map = Some(map.clone());
     ctx.job.downloaded_bytes = map.written_sum();
+    if map.written_sum() > 0 && map.written_sum() < map.total_bytes {
+        remember_identity(ctx, &shared).await;
+    }
 
     if let Some(outcome) = control_outcome(&ctx.control) {
         // A failed `sync_data` on Pause/Cancel must not persist the exit as clean.
@@ -1154,7 +1514,7 @@ async fn run_segment_workers(
         return Ok((DownloadOutcome::Completed, map));
     }
 
-    if let Some(error) = first_error {
+    if let Some(error) = first_error.or_else(|| lock_state(&shared.state).refused.take()) {
         return Err((error, map));
     }
 
@@ -1168,77 +1528,263 @@ async fn run_segment_workers(
     ))
 }
 
+fn supervise(shared: &SharedMulti) {
+    let conns: Vec<(Arc<ConnMonitor>, u64)> = lock_state(&shared.state)
+        .slots
+        .iter()
+        .filter(|s| s.claimed)
+        .map(|s| (s.monitor.clone(), s.remaining()))
+        .collect();
+    let observed: Vec<Observed<'_>> = conns
+        .iter()
+        .map(|(monitor, remaining)| Observed {
+            monitor,
+            remaining: *remaining,
+        })
+        .collect();
+    shared.supervisor.tick(
+        shared.clock.now_ms(),
+        shared.received.load(Ordering::Relaxed),
+        &observed,
+    );
+}
+
+/// Store the identity the bodies carried, so a later resume compares like
+/// with like.
+async fn remember_identity(ctx: &mut TransferContext, shared: &SharedMulti) {
+    let seen = lock(&shared.identity).clone();
+    let stored = &ctx.job.validators;
+    if shared.received.load(Ordering::Relaxed) == 0
+        || (present(stored.etag.as_deref()) == seen.etag.as_deref()
+            && present(stored.last_modified.as_deref()) == seen.last_modified.as_deref())
+    {
+        return;
+    }
+    let expected_size = stored.expected_size;
+    let _ = ctx
+        .committer
+        .commit(
+            &mut ctx.job,
+            CommitIdentity {
+                validators: Some(ContentValidators {
+                    etag: seen.etag,
+                    last_modified: seen.last_modified,
+                    expected_size,
+                }),
+                replace_validators: true,
+                ..Default::default()
+            },
+        )
+        .await;
+}
+
+fn worker_should_stop(task: &WorkerTask) -> bool {
+    control_outcome(&task.control).is_some() || task.shared.finished.load(Ordering::Acquire)
+}
+
+/// Wait, holding no connection, until work may be available.
+async fn wait_for_work(task: &WorkerTask) -> bool {
+    loop {
+        if worker_should_stop(task) {
+            return false;
+        }
+        let mut notified = std::pin::pin!(task.shared.work_notify.notified());
+        notified.as_mut().enable();
+        if has_stealable_or_unclaimed(&task.shared, task.last_rate) {
+            return true;
+        }
+        if !has_potential_future_work(&task.shared) {
+            return false;
+        }
+        tokio::select! {
+            _ = notified.as_mut() => {}
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+}
+
+/// Queue for a connection, giving up once the transfer no longer needs one.
+async fn acquire_for_worker(task: &WorkerTask) -> Option<ConnectionPermit> {
+    // The host the bodies come from now, which a redirect may have changed.
+    let host = host_key_for_budget(&current_route(&task.shared).0);
+    let acquire = task.budget.acquire_interruptible(&host, &task.control);
+    tokio::pin!(acquire);
+    loop {
+        let mut notified = std::pin::pin!(task.shared.work_notify.notified());
+        notified.as_mut().enable();
+        if worker_should_stop(task) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            permit = &mut acquire => return permit.ok(),
+            _ = notified.as_mut() => {}
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+    }
+}
+
 async fn run_worker(client: reqwest::Client, mut task: WorkerTask) -> Result<(), DownloadError> {
     // Helper workers (spawned on resume when fewer segments than max_segments remain)
     // wait to acquire a connection permit until a primary segment has proven 206 works
     // and can actually be split.
-    if task.is_helper {
-        loop {
-            if control_outcome(&task.control).is_some()
-                || task.shared.finished.load(Ordering::Acquire)
-            {
-                return Ok(());
+    let mut must_wait = task.is_helper;
+    let result = loop {
+        if must_wait && !wait_for_work(&task).await {
+            break Ok(());
+        }
+        let permit = match task.primed.as_mut().and_then(|body| body.permit.take()) {
+            Some(permit) => permit,
+            None => {
+                let host = host_key_for_budget(&current_route(&task.shared).0);
+                match task.budget.try_acquire(&host).await {
+                    Some(permit) => permit,
+                    None => {
+                        // Nobody should hold a connection open for a worker
+                        // that is queued behind it.
+                        if let Some(id) = task.initial_slot_id {
+                            settle(&task.shared, id);
+                        }
+                        match acquire_for_worker(&task).await {
+                            Some(permit) => permit,
+                            None => break Ok(()),
+                        }
+                    }
+                }
             }
-            let mut notified = std::pin::pin!(task.shared.work_notify.notified());
-            notified.as_mut().enable();
-            if has_stealable_or_unclaimed(&task.shared) {
-                break;
-            }
-            if !has_potential_future_work(&task.shared) {
-                return Ok(());
-            }
-            tokio::select! {
-                _ = notified.as_mut() => {}
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        };
+
+        task.permit = Some(permit);
+        task.active_add();
+        emit_progress(&task, false);
+        let mut counted_healthy = false;
+        let result = run_worker_loop(&client, &mut task, &mut counted_healthy).await;
+        if counted_healthy {
+            task.shared.healthy_workers.fetch_sub(1, Ordering::Relaxed);
+        }
+        task.active_sub();
+        emit_progress(&task, false);
+        task.permit = None;
+        task.primed = None;
+
+        // Nothing to take right now. Give the connection back and come back
+        // if a sibling turns out slow or hands its segment back.
+        match result {
+            Ok(true) => must_wait = true,
+            Ok(false) => match task.retired.take() {
+                Some(why) if wait_for_revival(&mut task, why).await => must_wait = false,
+                _ => break Ok(()),
+            },
+            Err(error) => break Err(error),
+        }
+    };
+    if task.revived {
+        lock(&task.shared.revival).trying = false;
+    }
+    if let Some(id) = task.initial_slot_id.take() {
+        let mut state = lock_state(&task.shared.state);
+        if let Some(slot) = state.slot_mut(id) {
+            if !slot.claimed {
+                slot.expected = false;
+                state.drop_cover(id);
             }
         }
+        drop(state);
+        task.shared.cover_notify.notify_waiters();
     }
-
-    let permit = match task
-        .budget
-        .acquire_interruptible(&task.host, &task.control)
-        .await
-    {
-        Ok(permit) => permit,
-        Err(_) => return Ok(()),
-    };
-
-    task.active_add();
-    emit_progress(&task, false);
-    let mut counted_healthy = false;
-    let result = run_worker_loop(&client, &mut task, &mut counted_healthy).await;
-    if counted_healthy {
-        task.shared.healthy_workers.fetch_sub(1, Ordering::Relaxed);
-    }
-    task.active_sub();
-    emit_progress(&task, false);
-    drop(permit);
     result
 }
 
-fn has_stealable_or_unclaimed(shared: &SharedMulti) -> bool {
-    let state = lock_state(&shared.state);
-    if state
-        .slots
-        .iter()
-        .any(|s| !s.claimed && s.committed_written() < s.length())
+/// Sit out a cooldown without a connection. `true` when this worker may try
+/// the host again: what looked like a cap can be a brief outage.
+async fn wait_for_revival(task: &mut WorkerTask, why: Retirement) -> bool {
+    let shared = task.shared.clone();
     {
-        return true;
+        let mut revival = lock(&shared.revival);
+        revival.retired += 1;
+        if std::mem::take(&mut task.revived) {
+            revival.trying = false;
+            revival.failures += 1;
+        }
+        let base = match why {
+            Retirement::Dropped => REVIVE_AFTER_DROP,
+            Retirement::Refused => REVIVE_AFTER_REFUSAL,
+        };
+        let at = Instant::now() + base * (1 << (2 * revival.failures.min(3)));
+        if revival.not_before.is_none_or(|t| t < Instant::now()) || revival.failures > 0 {
+            revival.not_before = Some(at);
+        }
     }
-    if state.splits_done >= state.max_splits {
-        return false;
-    }
-    state.slots.iter().any(|s| {
-        if !s.claimed || !s.proven_live.load(Ordering::Acquire) {
+    loop {
+        if worker_should_stop(task) || shared.refused.load(Ordering::Acquire) {
             return false;
         }
-        let cursor = s
-            .accepted_cursor
-            .load(Ordering::Acquire)
-            .max(s.committed_offset.load(Ordering::Acquire))
-            .max(s.start);
-        s.end.saturating_add(1).saturating_sub(cursor) >= MIN_SPLIT_REMAINING
-    })
+        let (queued, shareable, done) = {
+            let state = lock_state(&shared.state);
+            (
+                state.slots.iter().any(SegmentSlot::queued),
+                why == Retirement::Dropped
+                    && state.may_try_split()
+                    && state.slots.iter().any(long_running),
+                state.all_completed(),
+            )
+        };
+        if done {
+            return false;
+        }
+        {
+            let mut revival = lock(&shared.revival);
+            if revival.failures >= MAX_FAILED_REVIVALS {
+                return false;
+            }
+            // A split that fails leaves one more piece behind, so try once.
+            let shareable = shareable && revival.failures == 0;
+            let due = revival.not_before.is_none_or(|t| Instant::now() >= t);
+            if due && (queued || shareable) && !revival.trying {
+                revival.trying = true;
+                task.revived = true;
+                task.trial_split = !queued;
+                task.initial_slot_id = None;
+                return true;
+            }
+            let pending = revival.trying && why == Retirement::Dropped;
+            if !(queued || shareable || pending) {
+                // Only claimed segments are left, and splitting is off.
+                return false;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The host served a worker that had stepped back.
+fn revival_succeeded(task: &mut WorkerTask) {
+    if !std::mem::take(&mut task.revived) {
+        return;
+    }
+    let mut revival = lock(&task.shared.revival);
+    revival.trying = false;
+    revival.failures = 0;
+    revival.not_before = None;
+    revival.retired = revival.retired.saturating_sub(1);
+    if revival.retired == 0 {
+        lock_state(&task.shared.state).capped = false;
+    }
+}
+
+fn has_stealable_or_unclaimed(shared: &SharedMulti, thief_rate: f64) -> bool {
+    let state = lock_state(&shared.state);
+    if state.slots.iter().any(SegmentSlot::queued) {
+        return true;
+    }
+    if !state.may_split() {
+        return false;
+    }
+    let (thief, setup) = steal_terms(shared, thief_rate);
+    state
+        .slots
+        .iter()
+        .any(|s| split_candidate(s, thief, setup).is_some())
 }
 
 impl WorkerTask {
@@ -1254,25 +1800,42 @@ impl WorkerTask {
 enum SlotOutcome {
     Completed,
     Control,
-    RetireWorker,
+    RetireWorker(Retirement),
+    /// Left to another worker's open body.
+    Orphaned,
 }
 
+/// `Ok(true)` when the worker ran out of work it could take.
 async fn run_worker_loop(
     client: &reqwest::Client,
     task: &mut WorkerTask,
     counted_healthy: &mut bool,
-) -> Result<(), DownloadError> {
+) -> Result<bool, DownloadError> {
     loop {
-        if control_outcome(&task.control).is_some() || task.shared.finished.load(Ordering::Acquire)
-        {
-            return Ok(());
+        if worker_should_stop(task) {
+            return Ok(false);
         }
 
-        let Some(claim) = claim_or_steal_work(&task.shared, task.initial_slot_id.take()) else {
-            return Ok(());
+        let preferred = task.initial_slot_id.take();
+        let trial = std::mem::take(&mut task.trial_split);
+        let Some(mut claim) = claim_or_steal_work(&task.shared, preferred, task.last_rate, trial)
+        else {
+            return Ok(true);
         };
+        if let Some(id) = preferred.filter(|&id| id != claim.id) {
+            let mut state = lock_state(&task.shared.state);
+            if let Some(slot) = state.slot_mut(id) {
+                slot.expected = false;
+            }
+        }
+        let primed = task
+            .primed
+            .take()
+            .filter(|body| Some(claim.id) == preferred && body.start == claim.start);
 
-        match run_claimed_slot(client, task, &claim, counted_healthy).await {
+        let outcome = run_claimed_slot(client, task, &mut claim, primed, counted_healthy).await;
+        claim.monitor.forget();
+        match outcome {
             Ok(SlotOutcome::Completed) => {
                 finish_slot(&task.shared, claim.id, SegmentState::Completed);
                 emit_progress(task, false);
@@ -1280,12 +1843,16 @@ async fn run_worker_loop(
             }
             Ok(SlotOutcome::Control) => {
                 release_slot_to_queue(&task.shared, claim.id);
-                return Ok(());
+                return Ok(false);
             }
-            Ok(SlotOutcome::RetireWorker) => {
+            Ok(SlotOutcome::RetireWorker(why)) => {
+                lock_state(&task.shared.state).capped = true;
+                task.shared.supervisor.disable_chunking();
+                task.retired = Some(why);
                 release_slot_to_queue(&task.shared, claim.id);
-                return Ok(());
+                return Ok(false);
             }
+            Ok(SlotOutcome::Orphaned) => return Ok(false),
             Err(error) => {
                 finish_slot(&task.shared, claim.id, SegmentState::Failed);
                 return Err(error);
@@ -1294,15 +1861,474 @@ async fn run_worker_loop(
     }
 }
 
-async fn run_claimed_slot(
+fn segment_request<'a>(
+    client: &'a reqwest::Client,
+    task: &'a WorkerTask,
+    url: &'a str,
+    range: RangeSpec,
+    validators: &'a ContentValidators,
+    follow_redirects: bool,
+) -> FetchRequest<'a> {
+    FetchRequest {
+        client,
+        job_url: &task.job_url,
+        url,
+        range,
+        validators,
+        handoff: task.handoff.as_ref(),
+        follow_redirects,
+        control: &task.control,
+        header_timeout: STALL_TIMEOUT,
+    }
+}
+
+/// Send one segment request with the identity learned so far, charging the
+/// connection to whichever host answers.
+async fn send_segment(
     client: &reqwest::Client,
+    task: &mut WorkerTask,
+    url: &str,
+    range: RangeSpec,
+    follow: Follow,
+) -> Result<FetchOutcome, DownloadError> {
+    let mut permit = task.permit.take();
+    let budget = task.budget.clone();
+    let validators = lock(&task.shared.identity).clone();
+    let charge = Some(Charge {
+        budget: &budget,
+        permit: &mut permit,
+    });
+    let result = match follow {
+        Follow::Yes => {
+            fetch_charged(
+                segment_request(client, task, url, range, &validators, true),
+                charge,
+            )
+            .await
+        }
+        Follow::From(redirect) => {
+            continue_redirect(
+                segment_request(client, task, url, range, &validators, true),
+                *redirect,
+                charge,
+            )
+            .await
+        }
+    };
+    task.permit = permit;
+    result
+}
+
+enum Follow {
+    Yes,
+    From(Box<reqwest::Response>),
+}
+
+fn current_route(shared: &SharedMulti) -> (String, u64) {
+    let route = lock(&shared.route);
+    (route.url.clone(), route.generation)
+}
+
+fn publish_route(route: &mut Route, url: String) {
+    route.url = url;
+    route.generation += 1;
+    route.since = Some(Instant::now());
+    route.served = true;
+    route.unresolved = false;
+}
+
+fn accepts(task: &WorkerTask, outcome: &FetchOutcome, start: u64, end: u64) -> bool {
+    classify_segment_status(&outcome.status, start, end, task.validators.expected_size).is_ok()
+}
+
+enum Fetched {
+    Got(Box<FetchOutcome>, u64),
+    /// The shared URL changed under this request; ask again.
+    Rerouted,
+    Evicted,
+}
+
+/// Request one segment range, following a redirect the way the single-stream
+/// path does and sharing the target with every worker.
+async fn fetch_segment(
+    client: &reqwest::Client,
+    task: &mut WorkerTask,
+    claim: &ClaimedSlot,
+    start: u64,
+    end: u64,
+) -> Result<Fetched, DownloadError> {
+    let range = RangeSpec::Closed { start, end };
+    let shared = task.shared.clone();
+
+    // A URL nobody has probed may redirect. One request finds out for all.
+    if lock(&shared.route).unresolved {
+        claim.monitor.idle();
+        let _resolving = shared.route_lock.lock().await;
+        if lock(&shared.route).unresolved {
+            let (url, _) = current_route(&shared);
+            claim.monitor.begin_request(shared.clock.now_ms());
+            let outcome = send_segment(client, task, &url, range, Follow::Yes).await?;
+            let mut route = lock(&shared.route);
+            if accepts(task, &outcome, start, end) {
+                if outcome.final_url != url {
+                    publish_route(&mut route, outcome.final_url.clone());
+                }
+                route.unresolved = false;
+            } else if !is_transient(&outcome.status) {
+                route.unresolved = false;
+            }
+            return Ok(Fetched::Got(Box::new(outcome), route.generation));
+        }
+        return Ok(Fetched::Rerouted);
+    }
+
+    let (url, generation) = current_route(&shared);
+    let outcome = {
+        let mut permit = task.permit.take();
+        let budget = task.budget.clone();
+        let validators = lock(&shared.identity).clone();
+        let result = tokio::select! {
+            biased;
+            result = fetch_charged(
+                segment_request(client, task, &url, range, &validators, false),
+                Some(Charge { budget: &budget, permit: &mut permit }),
+            ) => Some(result),
+            _ = claim.monitor.eviction() => None,
+        };
+        task.permit = match permit {
+            Some(permit) => Some(permit),
+            // Evicted while moving to another host.
+            None => acquire_for_worker(task).await,
+        };
+        match result {
+            Some(result) => result?,
+            None => return Ok(Fetched::Evicted),
+        }
+    };
+    if outcome.status != RangeStatus::RedirectWhenPinned {
+        return Ok(Fetched::Got(Box::new(outcome), generation));
+    }
+
+    claim.monitor.idle();
+    let _resolving = shared.route_lock.lock().await;
+    if lock(&shared.route).generation != generation {
+        return Ok(Fetched::Rerouted);
+    }
+    let follow = Follow::From(Box::new(outcome.response));
+    let resolved = send_segment(client, task, &url, range, follow).await?;
+    let mut route = lock(&shared.route);
+    if accepts(task, &resolved, start, end) && resolved.final_url != url {
+        publish_route(&mut route, resolved.final_url.clone());
+    }
+    Ok(Fetched::Got(Box::new(resolved), route.generation))
+}
+
+fn is_transient(status: &RangeStatus) -> bool {
+    matches!(
+        status,
+        RangeStatus::Other {
+            retryable: true,
+            ..
+        }
+    )
+}
+
+fn may_have_expired(status: &RangeStatus) -> bool {
+    matches!(
+        status,
+        RangeStatus::AuthDenied { .. }
+            | RangeStatus::Other {
+                status: StatusCode::GONE | StatusCode::NOT_FOUND,
+                ..
+            }
+    )
+}
+
+/// A redirect target that worked and now refuses has usually expired. Go back
+/// to the original URL once for all workers. `Ok(None)` leaves the refusal
+/// standing; `Err` is a failure that outlasted the retries or must stop.
+async fn refresh_route(
+    client: &reqwest::Client,
+    task: &mut WorkerTask,
+    claim: &ClaimedSlot,
+    generation: u64,
+    start: u64,
+    end: u64,
+) -> Result<Option<(FetchOutcome, u64)>, DownloadError> {
+    let shared = task.shared.clone();
+    let _resolving = shared.route_lock.lock().await;
+    let received = shared.received.load(Ordering::Relaxed);
+    {
+        let mut route = lock(&shared.route);
+        if route.generation != generation {
+            return Ok(None);
+        }
+        // A brand-new target refused while siblings download is a connection
+        // cap, not an expiry.
+        let young = route
+            .since
+            .is_some_and(|since| since.elapsed() < REFRESH_MIN_AGE);
+        if route.url == task.job_url
+            || !route.served
+            || route.refreshes >= MAX_ROUTE_REFRESHES
+            || route.refreshed_at == Some(received)
+            || (young && sibling_streaming(&shared, claim.id))
+        {
+            return Ok(None);
+        }
+        route.refreshes += 1;
+        route.refreshed_at = Some(received);
+    }
+    let range = RangeSpec::Closed { start, end };
+    let job_url = task.job_url.clone();
+    let mut attempt = 0;
+    let outcome = loop {
+        let (error, retry_after) =
+            match send_segment(client, task, &job_url, range, Follow::Yes).await {
+                Ok(outcome) => {
+                    match classify_segment_status(
+                        &outcome.status,
+                        start,
+                        end,
+                        task.validators.expected_size,
+                    ) {
+                        Ok(()) => break outcome,
+                        Err(error) if is_transient(&outcome.status) => (error, outcome.retry_after),
+                        Err(_) => return Ok(None),
+                    }
+                }
+                Err(error) if error.retryable && error.category == FailureCategory::Network => {
+                    (error, None)
+                }
+                Err(error) => return Err(error),
+            };
+        attempt += 1;
+        if attempt > REFRESH_RETRIES {
+            // Let the next refusal try the original URL again.
+            lock(&shared.route).refreshed_at = None;
+            return Err(error);
+        }
+        let delay = multi_reconnect_delay(attempt, task.worker_slot, retry_after);
+        if let Some(stop) = sleep_interruptible(&task.control, delay).await {
+            return Err(super::fetch::download_error_from_control(stop));
+        }
+    };
+    let mut route = lock(&shared.route);
+    publish_route(&mut route, outcome.final_url.clone());
+    Ok(Some((outcome, route.generation)))
+}
+
+fn sibling_streaming(shared: &SharedMulti, own: u64) -> bool {
+    lock_state(&shared.state)
+        .slots
+        .iter()
+        .any(|s| s.id != own && s.claimed && s.monitor.is_streaming())
+}
+
+/// Another connection delivered data after `since`, so the host is up and
+/// turning away only this one.
+fn sibling_delivered_after(shared: &SharedMulti, own: u64, since: u64) -> bool {
+    lock_state(&shared.state)
+        .slots
+        .iter()
+        .any(|s| s.id != own && s.claimed && s.monitor.delivered_after(since))
+}
+
+/// Whether another connection is being served, waiting briefly for siblings
+/// whose response has not arrived yet.
+async fn sibling_is_served(task: &WorkerTask, own: u64) -> bool {
+    let deadline = Instant::now() + SIBLING_GRACE;
+    loop {
+        if sibling_streaming(&task.shared, own) {
+            return true;
+        }
+        let pending = lock_state(&task.shared.state)
+            .slots
+            .iter()
+            .any(|s| s.id != own && s.claimed && s.monitor.is_connecting());
+        if !pending || Instant::now() >= deadline || worker_should_stop(task) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn check_identity(
+    shared: &SharedMulti,
+    headers: &reqwest::header::HeaderMap,
+) -> Result<(), DownloadError> {
+    let read = |name| present(headers.get(name).and_then(|v| v.to_str().ok()));
+    let etag = read(reqwest::header::ETAG);
+    let modified = read(reqwest::header::LAST_MODIFIED);
+    let mut known = lock(&shared.identity);
+    if etags_differ(known.etag.as_deref(), etag)
+        || last_modified_differs(known.last_modified.as_deref(), modified)
+    {
+        return Err(download_error(
+            FailureCategory::Resume,
+            "Remote content identity changed (ETag or Last-Modified). Use Restart.".into(),
+            false,
+        ));
+    }
+    if known.etag.is_none() {
+        known.etag = etag.map(str::to_string);
+    }
+    if known.last_modified.is_none() {
+        known.last_modified = modified.map(str::to_string);
+    }
+    Ok(())
+}
+
+/// Hand a refused slot to an open body that carries its bytes.
+fn orphan_slot(shared: &SharedMulti, claim: &ClaimedSlot, error: &DownloadError) -> bool {
+    let mut state = lock_state(&shared.state);
+    let Some(owner) = state.cover_for(claim.id) else {
+        return false;
+    };
+    state.refused.get_or_insert_with(|| error.clone());
+    if let Some(slot) = state.slot_mut(claim.id) {
+        slot.claimed = false;
+        slot.expected = false;
+        slot.orphan_of = Some(owner);
+        slot.state = SegmentState::Pending;
+        slot.proven_live.store(false, Ordering::Release);
+        let committed = slot.committed_offset.load(Ordering::Acquire);
+        slot.accepted_cursor.store(committed, Ordering::Release);
+    }
+    drop(state);
+    shared.refused.store(true, Ordering::Release);
+    shared.supervisor.disable_chunking();
+    shared.work_notify.notify_waiters();
+    true
+}
+
+/// Next slot an open body at `position`, carrying bytes through `body_end`,
+/// should fill. Waits a while for requests inside that range to settle.
+async fn next_covered(
+    task: &WorkerTask,
+    own: u64,
+    position: u64,
+    body_end: u64,
+) -> Option<ClaimedSlot> {
+    let shared = &task.shared;
+    let started = Instant::now();
+    loop {
+        let mut notified = std::pin::pin!(shared.work_notify.notified());
+        notified.as_mut().enable();
+        let mut settled = std::pin::pin!(shared.cover_notify.notified());
+        settled.as_mut().enable();
+        if worker_should_stop(task) {
+            return None;
+        }
+        {
+            let mut state = lock_state(&shared.state);
+            let refused = state.refused.is_some();
+            let inside = |s: &SegmentSlot| {
+                s.id != own && s.incomplete() && s.cursor() >= position && s.end <= body_end
+            };
+            let mut undecided = false;
+            let mut take = None;
+            for (idx, slot) in state.slots.iter().enumerate() {
+                if !inside(slot) {
+                    continue;
+                }
+                if slot.orphan_of.is_some() || (refused && slot.queued()) {
+                    take = Some(idx);
+                    break;
+                }
+                // Its answer decides whether these bytes are needed. A slot
+                // nobody has claimed may be waiting for this very connection.
+                if slot.expected && (slot.claimed || !refused) {
+                    undecided = true;
+                    if refused {
+                        break;
+                    }
+                }
+            }
+            if let Some(idx) = take {
+                let claimed = state.slots[idx].claim();
+                state.slots[idx].cover = Some(body_end);
+                state.slots[idx].expected = false;
+                for slot in &mut state.slots {
+                    if slot.orphan_of == Some(own) {
+                        slot.orphan_of = Some(claimed.id);
+                    }
+                }
+                if let Some(slot) = state.slot_mut(own) {
+                    slot.cover = None;
+                }
+                return Some(claimed);
+            }
+            let patience = if refused { STALL_TIMEOUT } else { COVER_WAIT };
+            if !undecided || started.elapsed() >= patience {
+                state.drop_cover(own);
+                return None;
+            }
+        }
+        tokio::select! {
+            _ = notified.as_mut() => {}
+            _ = settled.as_mut() => {}
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+}
+
+fn settle(shared: &SharedMulti, id: u64) {
+    let was = lock_state(&shared.state)
+        .slot_mut(id)
+        .is_some_and(|slot| std::mem::take(&mut slot.expected));
+    if was {
+        shared.cover_notify.notify_waiters();
+    }
+}
+
+/// Retry, hand the segment to a sibling that is still being served, or fail.
+async fn recover(
     task: &WorkerTask,
     claim: &ClaimedSlot,
+    error: DownloadError,
+    short_reconnects: &mut u32,
+    failing_since: &mut Option<u64>,
+) -> Result<Option<SlotOutcome>, DownloadError> {
+    claim.monitor.idle();
+    settle(&task.shared, claim.id);
+    if control_outcome(&task.control).is_some() {
+        return Ok(Some(SlotOutcome::Control));
+    }
+    let transient = error.retryable && error.category == FailureCategory::Network;
+    // Some hosts drop connections beyond their limit. In an outage the
+    // siblings go quiet too, and everyone keeps retrying.
+    if transient {
+        let since = *failing_since.get_or_insert_with(|| task.shared.clock.now_ms());
+        let excess = if task.revived {
+            sibling_streaming(&task.shared, claim.id)
+        } else {
+            *short_reconnects + 1 >= DROPS_BEFORE_RETIRE
+                && sibling_delivered_after(&task.shared, claim.id, since)
+        };
+        if excess {
+            return Ok(Some(SlotOutcome::RetireWorker(Retirement::Dropped)));
+        }
+    }
+    match fail_or_reconnect(task, error, None, short_reconnects).await {
+        Ok(true) => Ok(None),
+        Ok(false) => Ok(Some(SlotOutcome::Control)),
+        Err(error) => Err(error),
+    }
+}
+
+async fn run_claimed_slot(
+    client: &reqwest::Client,
+    task: &mut WorkerTask,
+    claim: &mut ClaimedSlot,
+    mut primed: Option<PrimedSegment>,
     counted_healthy: &mut bool,
 ) -> Result<SlotOutcome, DownloadError> {
     let mut short_reconnects = 0u32;
-    let mut rate_limit_hits = 0u32;
-    let mut soft_recycles = 0u32;
+    let mut failing_since = None;
+    let mut refusals = 0u32;
+    let mut denied_once = false;
+    let shared = task.shared.clone();
 
     loop {
         if control_outcome(&task.control).is_some() {
@@ -1318,132 +2344,306 @@ async fn run_claimed_slot(
             return Ok(SlotOutcome::Completed);
         }
 
-        let range_start = claim.start.saturating_add(written);
+        let mut range_start = claim.start.saturating_add(written);
         claim.accepted_cursor.store(range_start, Ordering::Release);
 
-        let fetch = fetch_range(FetchRequest {
-            client,
-            job_url: &task.job_url,
-            url: &task.pinned_url,
-            range: RangeSpec::Closed {
-                start: range_start,
-                end: current_end,
-            },
-            validators: &task.validators,
-            handoff: task.handoff.as_ref(),
-            follow_redirects: false,
-            control: &task.control,
-            header_timeout: STALL_TIMEOUT,
-        })
-        .await;
+        let (response, body_end, mut buffered) = if let Some(body) = primed.take() {
+            // Validated when it was opened. It may run past this segment.
+            lock(&shared.route).served = true;
+            (body.outcome.response, body.end, true)
+        } else {
+            drop_cover(&shared, claim.id);
+            let refusal = lock_state(&shared.state).refused.clone();
+            if let Some(error) = refusal {
+                if orphan_slot(&shared, claim, &error) {
+                    return Ok(SlotOutcome::Orphaned);
+                }
+            }
+            let request_end = match shared.supervisor.chunk_cap() {
+                Some(cap) if !task.limiter.is_limited() => {
+                    current_end.min(range_start.saturating_add(cap - 1))
+                }
+                _ => current_end,
+            };
+            let asked = Instant::now();
+            claim.monitor.begin_request(shared.clock.now_ms());
+            let fetched = fetch_segment(client, task, claim, range_start, request_end).await;
+            claim.monitor.idle();
 
-        let (response, range_status, retry_after) = match fetch {
-            Ok(outcome) => (outcome.response, outcome.status, outcome.retry_after),
-            Err(error) => match fail_or_reconnect(task, error, None, &mut short_reconnects).await {
-                Ok(true) => continue,
-                Ok(false) => return Ok(SlotOutcome::Control),
-                Err(error) => return Err(error),
-            },
-        };
+            let (mut outcome, mut generation) = match fetched {
+                Ok(Fetched::Got(outcome, generation)) => (*outcome, generation),
+                Ok(Fetched::Rerouted) => continue,
+                Ok(Fetched::Evicted) => {
+                    settle(&shared, claim.id);
+                    continue;
+                }
+                Err(error) => match recover(
+                    task,
+                    claim,
+                    error,
+                    &mut short_reconnects,
+                    &mut failing_since,
+                )
+                .await?
+                {
+                    Some(done) => return Ok(done),
+                    None => continue,
+                },
+            };
 
-        if control_outcome(&task.control).is_some() {
-            return Ok(SlotOutcome::Control);
-        }
+            if control_outcome(&task.control).is_some() {
+                return Ok(SlotOutcome::Control);
+            }
 
-        // A 206 is about to be written at this offset. Name a non-identity
-        // coding before the range-size check, and before `stream_segment`.
-        if matches!(range_status, RangeStatus::Partial { .. }) {
-            if let Err(error) = reject_encoded_body(response.headers()) {
+            if may_have_expired(&outcome.status) {
+                match refresh_route(client, task, claim, generation, range_start, request_end).await
+                {
+                    Ok(Some((fresh, next))) => {
+                        outcome = fresh;
+                        generation = next;
+                    }
+                    Ok(None) => {
+                        if lock(&shared.route).generation != generation {
+                            continue;
+                        }
+                    }
+                    Err(error) => {
+                        drop(outcome);
+                        match recover(
+                            task,
+                            claim,
+                            error,
+                            &mut short_reconnects,
+                            &mut failing_since,
+                        )
+                        .await?
+                        {
+                            Some(done) => return Ok(done),
+                            None => continue,
+                        }
+                    }
+                }
+            }
+
+            let FetchOutcome {
+                response,
+                status: range_status,
+                retry_after,
+                ..
+            } = outcome;
+
+            // A 206 is about to be written at this offset. Name a non-identity
+            // coding before the range-size check, and before `stream_segment`.
+            if matches!(range_status, RangeStatus::Partial { .. }) {
+                if let Err(error) = reject_encoded_body(response.headers()) {
+                    if control_outcome(&task.control).is_some() {
+                        return Ok(SlotOutcome::Control);
+                    }
+                    return Err(error);
+                }
+            }
+
+            let is_rate_limited = matches!(
+                range_status,
+                RangeStatus::Other {
+                    status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
+                    ..
+                }
+            );
+            if is_rate_limited {
+                shared.supervisor.disable_chunking();
+            }
+
+            if let Err(error) = classify_segment_status(
+                &range_status,
+                range_start,
+                request_end,
+                task.validators.expected_size,
+            ) {
+                // A spent quota or an expired link. A response that is still
+                // open and carries these bytes can finish them.
+                if may_have_expired(&range_status) && orphan_slot(&shared, claim, &error) {
+                    return Ok(SlotOutcome::Orphaned);
+                }
+                settle(&shared, claim.id);
+                // Adaptive concurrency backoff: if the server turns away excess
+                // connections (429, 503, or another 5xx) while sibling workers
+                // are downloading, retire this worker and return the segment to
+                // the queue instead of exhausting retries and aborting healthy
+                // siblings.
+                if is_transient(&range_status) {
+                    refusals = refusals.saturating_add(1);
+                    let served = sibling_streaming(&shared, claim.id)
+                        || (is_rate_limited
+                            && shared.active.load(Ordering::Relaxed) > 1
+                            && shared.healthy_workers.load(Ordering::Relaxed) >= 1);
+                    if served && (task.revived || refusals >= RATE_LIMIT_HITS_BEFORE_RETIRE) {
+                        return Ok(SlotOutcome::RetireWorker(Retirement::Refused));
+                    }
+                }
+                // Other hosts answer the connection over their limit with 403.
+                if matches!(
+                    range_status,
+                    RangeStatus::AuthDenied {
+                        status: StatusCode::FORBIDDEN
+                    }
+                ) {
+                    drop(response);
+                    if sibling_is_served(task, claim.id).await {
+                        return Ok(SlotOutcome::RetireWorker(Retirement::Refused));
+                    }
+                    // The host may still count the connection this worker
+                    // just finished. One short wait tells that apart.
+                    if !denied_once && shared.received.load(Ordering::Relaxed) > 0 {
+                        denied_once = true;
+                        if sleep_interruptible(&task.control, DENIED_RETRY_DELAY)
+                            .await
+                            .is_some()
+                        {
+                            return Ok(SlotOutcome::Control);
+                        }
+                        continue;
+                    }
+                    if control_outcome(&task.control).is_some() {
+                        return Ok(SlotOutcome::Control);
+                    }
+                    return Err(error);
+                }
+                if error.retryable
+                    && try_segment_reconnect(task, &error, retry_after, &mut short_reconnects)
+                        .await?
+                {
+                    continue;
+                }
                 if control_outcome(&task.control).is_some() {
                     return Ok(SlotOutcome::Control);
                 }
                 return Err(error);
             }
-        }
 
-        let is_rate_limited = matches!(
-            range_status,
-            RangeStatus::Other {
-                status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
-                ..
-            }
-        );
-
-        if let Err(error) = classify_segment_status(
-            &range_status,
-            range_start,
-            current_end,
-            task.validators.expected_size,
-        ) {
-            // Adaptive concurrency backoff: if the server is rate-limiting excess
-            // connections while sibling workers are actively downloading, gracefully
-            // retire this excess worker and return the segment to the queue instead
-            // of exhausting retries and aborting healthy siblings.
-            if is_rate_limited
-                && task.shared.active.load(Ordering::Relaxed) > 1
-                && task.shared.healthy_workers.load(Ordering::Relaxed) >= 1
+            refusals = 0;
+            denied_once = false;
+            revival_succeeded(task);
+            shared
+                .supervisor
+                .note_ttfb(asked.elapsed().as_millis() as u64);
             {
-                rate_limit_hits = rate_limit_hits.saturating_add(1);
-                if rate_limit_hits >= RATE_LIMIT_HITS_BEFORE_RETIRE {
-                    return Ok(SlotOutcome::RetireWorker);
+                let mut route = lock(&shared.route);
+                if route.generation == generation {
+                    route.served = true;
                 }
             }
-            if error.retryable
-                && try_segment_reconnect(task, &error, retry_after, &mut short_reconnects).await?
-            {
-                continue;
-            }
-            if control_outcome(&task.control).is_some() {
-                return Ok(SlotOutcome::Control);
-            }
-            return Err(error);
-        }
 
-        rate_limit_hits = 0;
-
-        // Honor a shorter 206. The next loop requests the remainder.
-        let response_end = match range_status {
-            RangeStatus::Partial { end: got, .. } => got,
-            _ => current_end,
+            // Honor a shorter 206. The next loop requests the remainder.
+            let response_end = match range_status {
+                RangeStatus::Partial { end: got, .. } => got,
+                _ => request_end,
+            };
+            (response, response_end, false)
         };
 
-        let can_soft_recycle = soft_recycles < MAX_SOFT_RECYCLES;
-        match stream_segment(
-            response,
-            task,
-            claim,
-            range_start,
-            response_end,
-            counted_healthy,
-            can_soft_recycle,
-        )
-        .await
-        {
-            Ok(StreamSegmentEnd::Done) => {
-                let latest_end = claim.dynamic_end.load(Ordering::Acquire);
-                let latest_committed = claim.committed_offset.load(Ordering::Acquire);
-                let latest_len = latest_end.saturating_sub(claim.start).saturating_add(1);
-                if latest_committed.saturating_sub(claim.start) >= latest_len {
-                    return Ok(SlotOutcome::Completed);
-                }
-                short_reconnects = 0;
-                continue;
-            }
-            Ok(StreamSegmentEnd::Recycled) => {
-                soft_recycles = soft_recycles.saturating_add(1);
-                short_reconnects = 0;
-                continue;
-            }
-            Ok(StreamSegmentEnd::Control) => return Ok(SlotOutcome::Control),
-            Err(error) => {
-                let latest_committed = claim.committed_offset.load(Ordering::Acquire);
-                if latest_committed > range_start {
+        check_identity(&shared, response.headers())?;
+        let mut stream = open_stream(response)?;
+        if let Some(slot) = lock_state(&shared.state).slot_mut(claim.id) {
+            slot.cover = Some(body_end);
+            slot.expected = false;
+        }
+        shared.cover_notify.notify_waiters();
+
+        // One body can feed several slots when the host refuses new requests.
+        loop {
+            let response_end = body_end.min(claim.dynamic_end.load(Ordering::Acquire));
+            let began = Instant::now();
+            let streamed = stream_segment(
+                &mut stream,
+                task,
+                claim,
+                range_start,
+                response_end,
+                body_end > response_end,
+                buffered,
+                counted_healthy,
+            )
+            .await;
+            match streamed {
+                Ok(StreamSegmentEnd::Done { gap }) => {
+                    let latest_committed = claim.committed_offset.load(Ordering::Acquire);
+                    let got = latest_committed.saturating_sub(range_start);
+                    if got >= 64 * 1024 {
+                        let flowing = began.elapsed().saturating_sub(gap);
+                        let rate = got as f64 / flowing.as_secs_f64().max(0.001);
+                        task.last_rate = rate;
+                        shared.supervisor.note_rate(rate);
+                    }
                     short_reconnects = 0;
+                    failing_since = None;
+                    if claim.remaining() > 0 {
+                        drop_cover(&shared, claim.id);
+                        break;
+                    }
+                    if latest_committed > body_end {
+                        drop_cover(&shared, claim.id);
+                        return Ok(SlotOutcome::Completed);
+                    }
+                    let Some(next) = next_covered(task, claim.id, latest_committed, body_end).await
+                    else {
+                        return Ok(SlotOutcome::Completed);
+                    };
+                    finish_slot(&shared, claim.id, SegmentState::Completed);
+                    claim.monitor.forget();
+                    *claim = next;
+                    range_start = claim.committed_offset.load(Ordering::Acquire);
+                    claim.accepted_cursor.store(range_start, Ordering::Release);
+                    buffered = true;
+                    match stream
+                        .skip(range_start - latest_committed, &task.control)
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(SlotOutcome::Control),
+                        Err(error) => {
+                            drop_cover(&shared, claim.id);
+                            match recover(
+                                task,
+                                claim,
+                                error,
+                                &mut short_reconnects,
+                                &mut failing_since,
+                            )
+                            .await?
+                            {
+                                Some(done) => return Ok(done),
+                                None => break,
+                            }
+                        }
+                    }
                 }
-                match fail_or_reconnect(task, error, None, &mut short_reconnects).await {
-                    Ok(true) => continue,
-                    Ok(false) => return Ok(SlotOutcome::Control),
-                    Err(error) => return Err(error),
+                Ok(StreamSegmentEnd::Recycled) => {
+                    drop_cover(&shared, claim.id);
+                    short_reconnects = 0;
+                    failing_since = None;
+                    break;
+                }
+                Ok(StreamSegmentEnd::Control) => return Ok(SlotOutcome::Control),
+                Err(error) => {
+                    drop_cover(&shared, claim.id);
+                    let latest_committed = claim.committed_offset.load(Ordering::Acquire);
+                    if latest_committed > range_start {
+                        short_reconnects = 0;
+                        failing_since = None;
+                    }
+                    match recover(
+                        task,
+                        claim,
+                        error,
+                        &mut short_reconnects,
+                        &mut failing_since,
+                    )
+                    .await?
+                    {
+                        Some(done) => return Ok(done),
+                        None => break,
+                    }
                 }
             }
         }
@@ -1469,92 +2669,91 @@ async fn fail_or_reconnect(
 }
 
 enum StreamSegmentEnd {
-    Done,
+    /// `gap` passed between the headers and the first byte.
+    Done {
+        gap: Duration,
+    },
     Recycled,
     Control,
 }
 
-async fn stream_segment(
-    response: reqwest::Response,
+#[allow(clippy::too_many_arguments)]
+async fn stream_segment<S, B>(
+    stream: &mut OpenStream<S>,
     task: &WorkerTask,
     claim: &ClaimedSlot,
     offset: u64,
     end: u64,
+    overruns: bool,
+    buffered: bool,
     counted_healthy: &mut bool,
-    can_soft_recycle: bool,
-) -> Result<StreamSegmentEnd, DownloadError> {
-    let mut sink = PositionedSink::new(task.writer.clone(), offset, end).with_coordination(
-        claim.dynamic_end.clone(),
-        claim.accepted_cursor.clone(),
-        claim.committed_offset.clone(),
-    );
-    let recycle_flag = AtomicBool::new(false);
+) -> Result<StreamSegmentEnd, DownloadError>
+where
+    S: futures_util::Stream<Item = Result<B, DownloadError>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    let mut sink = PositionedSink::new(task.writer.clone(), offset, end)
+        .with_coordination(
+            claim.dynamic_end.clone(),
+            claim.accepted_cursor.clone(),
+            claim.committed_offset.clone(),
+        )
+        .with_overrunning_body(overruns);
+    let shared = &task.shared;
+    let monitor = &claim.monitor;
+    let now = shared.clock.now_ms();
+    if buffered {
+        monitor.begin_buffered_body(now);
+    } else {
+        monitor.begin_body(now);
+    }
     let mut last_progress = Instant::now();
-    let mut since_progress_check = 0u64;
-    let mut seg_window_start = Instant::now();
-    let mut seg_window_bytes = 0u64;
-    let mut written_at = offset;
     let mut marked_live = claim.proven_live.load(Ordering::Relaxed);
+    let mut first = !buffered;
+    let evict = || monitor.should_evict() && !shared.refused.load(Ordering::Relaxed);
 
-    let result = stream_body_interruptible(
-        response,
-        &mut sink,
-        &task.control,
-        Some(&recycle_flag),
-        task.limiter.as_ref(),
-        |n| {
-            written_at = written_at.saturating_add(n);
-            seg_window_bytes = seg_window_bytes.saturating_add(n);
-            record_window_bytes(&task.shared, n);
-            if n > 0 && !marked_live {
-                marked_live = true;
-                claim.proven_live.store(true, Ordering::Release);
-                task.shared.work_notify.notify_waiters();
-            }
-            if n > 0 && !*counted_healthy {
-                *counted_healthy = true;
-                task.shared.healthy_workers.fetch_add(1, Ordering::Relaxed);
-            }
-
-            since_progress_check = since_progress_check.saturating_add(n);
-            if n == 0 || since_progress_check >= 256 * 1024 {
-                since_progress_check = 0;
+    let result = stream
+        .stream_into(
+            &mut sink,
+            &task.control,
+            &evict,
+            task.limiter.as_ref(),
+            |n| {
+                record_window_bytes(shared, n);
+                if n > 0 {
+                    monitor.on_bytes(n, shared.clock.now_ms());
+                    if first {
+                        first = false;
+                        shared.supervisor.note_gap(monitor.first_byte_gap());
+                    }
+                    shared.received.fetch_add(n, Ordering::Relaxed);
+                    if !marked_live {
+                        marked_live = true;
+                        claim.proven_live.store(true, Ordering::Release);
+                        shared.work_notify.notify_waiters();
+                    }
+                    if !*counted_healthy {
+                        *counted_healthy = true;
+                        shared.healthy_workers.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 if last_progress.elapsed() >= PROGRESS_INTERVAL {
                     emit_progress(task, true);
                     last_progress = Instant::now();
-
-                    // Slow-outlier connection detection: if this single TCP stream is
-                    // crawling >20x slower than healthy sibling streams on an unlimited
-                    // connection, recycle it cleanly to escape a degraded path/edge.
-                    if can_soft_recycle
-                        && !task.limiter.is_limited()
-                        && seg_window_start.elapsed() >= SLOW_OUTLIER_WINDOW
-                    {
-                        let elapsed = seg_window_start.elapsed().as_secs_f64().max(0.001);
-                        let seg_bps = (seg_window_bytes as f64 / elapsed) as u64;
-                        let active = task.shared.active.load(Ordering::Relaxed) as u64;
-                        let current_end = claim.dynamic_end.load(Ordering::Acquire);
-                        let remaining = current_end.saturating_add(1).saturating_sub(written_at);
-                        if active > 1
-                            && remaining >= SLOW_OUTLIER_MIN_REMAINING
-                            && seg_bps < SLOW_OUTLIER_MAX_BPS
-                        {
-                            let peer_avg =
-                                last_smoothed(&task.shared).0.unwrap_or(0) / active.max(1);
-                            if peer_avg >= SLOW_OUTLIER_PEER_FLOOR_BPS
-                                && seg_bps.saturating_mul(20) < peer_avg
-                            {
-                                recycle_flag.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        seg_window_start = Instant::now();
-                        seg_window_bytes = 0;
-                    }
                 }
-            }
-        },
-    )
-    .await;
+            },
+        )
+        .await;
+
+    let gap = Duration::from_millis(monitor.first_byte_gap());
+    let recycled = monitor.reason() != EVICT_NONE
+        && !(shared.refused.load(Ordering::Relaxed) && claim.remaining() == 0);
+    if recycled && monitor.reason() == EVICT_COLLAPSE {
+        // Keep the trial open for the next response.
+        monitor.idle();
+    } else {
+        monitor.end_body(&shared.supervisor, shared.clock.now_ms());
+    }
 
     match result {
         Ok(StreamEnd::Control(_outcome)) => {
@@ -1562,10 +2761,10 @@ async fn stream_segment(
             Ok(StreamSegmentEnd::Control)
         }
         Ok(StreamEnd::Exhausted { .. }) => {
-            if recycle_flag.load(Ordering::Relaxed) {
+            if recycled {
                 Ok(StreamSegmentEnd::Recycled)
             } else {
-                Ok(StreamSegmentEnd::Done)
+                Ok(StreamSegmentEnd::Done { gap })
             }
         }
         Err(error) => Err(error),
@@ -3171,14 +4370,30 @@ Content-Length: {}\r\n\
                 eta: EtaSmoother::new(),
             }),
             work_notify: Notify::new(),
+            cover_notify: Notify::new(),
+            received: AtomicU64::new(0),
+            clock: Clock::default(),
+            supervisor: Supervisor::default(),
+            route: Mutex::new(Route {
+                url: url.clone(),
+                ..Default::default()
+            }),
+            route_lock: tokio::sync::Mutex::new(()),
+            identity: Mutex::default(),
+            refused: AtomicBool::new(false),
+            revival: Mutex::default(),
         });
         let task = WorkerTask {
             worker_slot: 0,
             initial_slot_id: Some(0),
             is_helper: false,
-            job_url: url.clone(),
-            pinned_url: url,
-            host: host_key_for_budget("http://127.0.0.1/file.bin"),
+            job_url: url,
+            primed: None,
+            last_rate: 0.0,
+            permit: None,
+            retired: None,
+            revived: false,
+            trial_split: false,
             control: Arc::new(AtomicU8::new(0)),
             on_progress: Arc::new(|_: TransferEvent| {}),
             handoff: None,

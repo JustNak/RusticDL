@@ -1,3 +1,7 @@
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +22,57 @@ pub struct HandoffAuth {
     pub headers: Vec<HandoffAuthHeader>,
     #[serde(default, rename = "originAuth")]
     pub origin_auth: Vec<OriginHandoffAuth>,
+    #[serde(skip)]
+    pub chain: RedirectChain,
+}
+
+/// What the redirects of one download have crossed. Shared by every clone,
+/// so later requests straight to a redirect target remember it.
+#[derive(Debug, Clone, Default)]
+pub struct RedirectChain {
+    crossed_sites: Arc<AtomicBool>,
+}
+
+impl RedirectChain {
+    pub(crate) fn crossed_sites(&self) -> bool {
+        self.crossed_sites.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn visit(&self, job_url: &str, url: &str) {
+        if job_url != url && !same_site(job_url, url) {
+            self.crossed_sites.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl PartialEq for RedirectChain {
+    fn eq(&self, other: &Self) -> bool {
+        self.crossed_sites() == other.crossed_sites()
+    }
+}
+
+impl Eq for RedirectChain {}
+
+/// Names the `SameSite=Strict` cookies inside an entry's `Cookie` header,
+/// separated by `;`. Never sent on the wire.
+pub const STRICT_COOKIES_MARKER: &str = "X-RusticDL-Strict-Cookies";
+
+/// Same rule the extension applies: equal scheme, and equal hosts or a
+/// parent/child pair.
+fn same_site(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    if a.scheme() != b.scheme() {
+        return false;
+    }
+    match (a.host(), b.host()) {
+        (Some(url::Host::Domain(x)), Some(url::Host::Domain(y))) => {
+            x == y || x.ends_with(&format!(".{y}")) || y.ends_with(&format!(".{x}"))
+        }
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -88,10 +143,17 @@ pub fn handoff_headers_for_request<'a>(
     let req_origin = http_origin(request_url);
     let same_origin = job_origin.is_some() && job_origin == req_origin;
 
+    // Only the download's origin and one final origin may carry auth. The
+    // extension lists the final origin right after the download's.
     let origin_entry = req_origin.as_ref().and_then(|origin| {
-        auth.origin_auth
-            .iter()
-            .find(|entry| !entry.origin.is_empty() && &entry.origin == origin)
+        let mut entries = auth.origin_auth.iter().filter(|e| !e.origin.is_empty());
+        if same_origin {
+            entries.find(|entry| &entry.origin == origin)
+        } else {
+            entries
+                .find(|entry| Some(&entry.origin) != job_origin.as_ref())
+                .filter(|entry| &entry.origin == origin)
+        }
     });
 
     let mut out = Vec::new();
@@ -111,6 +173,58 @@ pub fn handoff_headers_for_request<'a>(
         }
     }
     out
+}
+
+/// Headers for one request of a redirect chain. Once the chain has crossed
+/// sites, `SameSite=Strict` cookies stay behind, as in a browser.
+pub(crate) fn chain_headers_for_request<'a>(
+    job_url: &str,
+    request_url: &str,
+    handoff_auth: Option<&'a HandoffAuth>,
+) -> Vec<Cow<'a, HandoffAuthHeader>> {
+    let Some(auth) = handoff_auth else {
+        return Vec::new();
+    };
+    auth.chain.visit(job_url, request_url);
+    let headers = handoff_headers_for_request(job_url, request_url, Some(auth));
+    let strict: Vec<&str> = if auth.chain.crossed_sites() {
+        let origin = http_origin(request_url);
+        auth.origin_auth
+            .iter()
+            .filter(|entry| Some(&entry.origin) == origin.as_ref())
+            .flat_map(|entry| &entry.headers)
+            .chain(&auth.headers)
+            .filter(|h| h.name.trim().eq_ignore_ascii_case(STRICT_COOKIES_MARKER))
+            .flat_map(|h| h.value.split(';'))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    headers
+        .into_iter()
+        .filter_map(|header| {
+            if strict.is_empty() || !header.name.trim().eq_ignore_ascii_case("cookie") {
+                return Some(Cow::Borrowed(header));
+            }
+            let kept: Vec<&str> = header
+                .value
+                .split(';')
+                .map(str::trim)
+                .filter(|pair| {
+                    let name = pair.split('=').next().unwrap_or("").trim();
+                    !pair.is_empty() && !strict.contains(&name)
+                })
+                .collect();
+            (!kept.is_empty()).then(|| {
+                Cow::Owned(HandoffAuthHeader {
+                    name: header.name.clone(),
+                    value: kept.join("; "),
+                })
+            })
+        })
+        .collect()
 }
 
 // Inst-FS / Drive tokens are one-use; the real GET then 401s with the "fresh token" message.
@@ -205,6 +319,7 @@ mod tests {
                     headers: vec![cookie("SID=drive")],
                 },
             ],
+            ..Default::default()
         };
         let canvas = handoff_headers_for_request(
             "https://school.instructure.com/files/1/download",

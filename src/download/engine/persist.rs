@@ -48,15 +48,28 @@ pub(super) async fn persist_actor(
     mut rx: mpsc::Receiver<PersistReq>,
 ) {
     while let Some(req) = rx.recv().await {
-        let result = persist_until_generation_stable(&inner).await;
-        let _ = req.ack.send(result);
+        let mut batch = vec![req];
+        let result = persist_until_generation_stable(&inner, &mut rx, &mut batch).await;
+        for req in batch {
+            let _ = req.ack.send(result.clone());
+        }
     }
 }
 
 /// Snapshot, write, and if a durable mutation landed during the write, snapshot
 /// again before ack. One actor is the only `state.json` writer.
-async fn persist_until_generation_stable(inner: &Arc<Mutex<EngineInner>>) -> Result<(), String> {
+///
+/// Callers mutate before they enqueue, so every request already queued when a
+/// snapshot is taken is covered by that write and shares its result.
+async fn persist_until_generation_stable(
+    inner: &Arc<Mutex<EngineInner>>,
+    rx: &mut mpsc::Receiver<PersistReq>,
+    batch: &mut Vec<PersistReq>,
+) -> Result<(), String> {
     loop {
+        while let Ok(req) = rx.try_recv() {
+            batch.push(req);
+        }
         let (jobs, store, generation) = {
             let guard = inner.lock().await;
             (
@@ -124,6 +137,47 @@ impl IdentityCommit for EngineIdentity {
         } else {
             Ok(())
         }
+    }
+
+    async fn reserve_paths(&self, job: &mut Job, c: CommitIdentity) -> Result<bool, String> {
+        {
+            let mut guard = self.inner.lock().await;
+            if guard.requeue_on_cancel.contains_key(&job.id)
+                || guard.pending_partial_deletes.contains_key(&job.id)
+            {
+                return Ok(false);
+            }
+            let wanted = [c.target_path.as_deref(), c.temp_path.as_deref()];
+            let taken = guard
+                .jobs
+                .iter()
+                .filter(|other| other.id != job.id)
+                .flat_map(|other| [&other.target_path, &other.temp_path])
+                .chain(
+                    guard
+                        .produced_files
+                        .iter()
+                        .filter(|(id, _)| **id != job.id)
+                        .map(|(_, path)| path),
+                )
+                .any(|held| {
+                    wanted
+                        .iter()
+                        .flatten()
+                        .any(|path| crate::download::filesystem::same_occupied_path(path, held))
+                });
+            if taken {
+                return Ok(false);
+            }
+            let Some(canonical) = find_job_mut(&mut guard.jobs, &job.id) else {
+                return Ok(false);
+            };
+            apply_commit_identity(canonical, &c);
+            apply_commit_identity(job, &c);
+            bump_jobs(&mut guard);
+            emit_jobs_locked(&guard);
+        }
+        persist_live_jobs(&self.inner).await.map(|()| true)
     }
 
     async fn output_discarded(&self, job_id: &str) -> bool {
@@ -369,6 +423,29 @@ mod tests {
             last.iter().any(|job| job.id == "added"),
             "rewrite must include the job inserted during the write"
         );
+    }
+
+    #[tokio::test]
+    async fn queued_persists_share_one_write() {
+        let store = Arc::new(MemoryJobStore::default());
+        let inner = inner_with_store(vec![sample_job("kept")], store.clone()).await;
+        let mut acks = Vec::new();
+        {
+            let mut guard = inner.lock().await;
+            for i in 0..16 {
+                guard.jobs.push(sample_job(&format!("job-{i}")));
+                bump_jobs(&mut guard);
+                let (ack, rx) = oneshot::channel();
+                guard.persist_tx.try_send(PersistReq { ack }).ok().unwrap();
+                acks.push(rx);
+            }
+        }
+        for ack in acks {
+            ack.await.unwrap().unwrap();
+        }
+        let snaps = store.snapshots.lock().unwrap().clone();
+        assert_eq!(snaps.len(), 1, "queued requests must share one write");
+        assert_eq!(snaps[0].len(), 17);
     }
 
     #[tokio::test]

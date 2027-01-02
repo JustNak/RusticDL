@@ -221,19 +221,48 @@ function mergeOriginHeaders(
 }
 
 /**
+ * Names the SameSite=Strict cookies in an entry's Cookie header so the
+ * desktop app can drop them if a later redirect crosses sites. Never sent.
+ */
+const STRICT_COOKIES_MARKER = 'X-RusticDL-Strict-Cookies';
+
+function dropCapturedCookies(
+  byOrigin: Map<string, HandoffAuthHeader[]>,
+  origin: string,
+  names: string[] | null,
+): void {
+  const existing = byOrigin.get(origin);
+  if (!existing) return;
+  const kept = existing
+    .map((header) => {
+      if (header.name.toLowerCase() !== 'cookie') return header;
+      const value = header.value
+        .split(';')
+        .map((pair) => pair.trim())
+        .filter((pair) => pair && names !== null && !names.includes(pair.split('=')[0].trim()))
+        .join('; ');
+      return { name: header.name, value };
+    })
+    .filter((header) => header.value);
+  if (kept.length > 0) byOrigin.set(origin, kept);
+  else byOrigin.delete(origin);
+}
+
+/**
  * Browser session headers so the desktop GET can replay the same file the
  * tab just requested. Without cookies/referer, file hosts return a 3 KB HTML
  * wait page that still has `filename="Game.rar"`.
  *
- * Collect cookies for every origin on the capture (Canvas file URL and the
- * Drive/Inst-FS hop). Do not log header values.
+ * Collect cookies only for the download URL and its final URL (Canvas file
+ * URL and the Drive/Inst-FS hop). Do not log header values.
  *
  * Security:
  * - Cookies come only from the download's own cookie store. An incognito or
  *   container download never falls back to the default store.
  * - SameSite is enforced against the initiating page, as the browser would:
  *   a cross-site page cannot make the desktop app send Strict (or, for
- *   non-navigation fetches, Lax) cookies for another site.
+ *   non-navigation fetches, Lax) cookies for another site. A redirect chain
+ *   that crosses sites counts as cross-site for every hop.
  * - Referer is trimmed to the origin cross-origin and dropped on downgrade.
  */
 export async function collectHandoffAuth(
@@ -245,6 +274,8 @@ export async function collectHandoffAuth(
     incognito?: boolean;
     cookieStoreId?: string;
     originAuth?: OriginHandoffAuth[];
+    /** An intermediate redirect of this download crossed sites. */
+    chainCrossedSites?: boolean;
     /** Page that started the request; defaults to referrer, then pageUrl. */
     initiatorUrl?: string;
     /**
@@ -256,15 +287,19 @@ export async function collectHandoffAuth(
 ): Promise<DownloadRequestMetadata['handoffAuth']> {
   const headers: HandoffAuthHeader[] = [];
   const byOrigin = new Map<string, HandoffAuthHeader[]>();
+  const chainUrls = cookieUrlsForHandoff([url, extra.finalUrl]);
+  const chainOrigins = new Set(chainUrls.map((chainUrl) => httpOrigin(chainUrl)));
 
   for (const entry of extra.originAuth ?? []) {
     const origin = httpOrigin(entry.origin) ?? httpOrigin(`${entry.origin}/`);
-    if (!origin || !entry.headers?.length) continue;
+    if (!origin || !chainOrigins.has(origin) || !entry.headers?.length) continue;
     mergeOriginHeaders(byOrigin, origin, entry.headers);
   }
 
   const initiatorUrl = extra.initiatorUrl ?? extra.referrer ?? extra.pageUrl;
   const topLevelNavigation = extra.topLevelNavigation ?? true;
+  const crossedSites = extra.chainCrossedSites === true
+    || (Boolean(extra.finalUrl) && !isSameSiteForCookies(url, extra.finalUrl));
   // Chromium treats SameSite-unspecified as Lax; Firefox (default prefs) as None.
   const unspecifiedIsLax = detectBrowser() !== 'firefox';
 
@@ -281,29 +316,45 @@ export async function collectHandoffAuth(
     // A private download with no resolvable private store must not read the
     // default store: that would replay normal-profile cookies.
     const skipCookies = extra.incognito === true && !storeId;
-    const cookieUrls = skipCookies
-      ? []
-      : cookieUrlsForHandoff([url, extra.finalUrl, extra.referrer, extra.pageUrl]);
+    const cookieUrls = skipCookies ? [] : chainUrls;
+    const jar = (jarUrl: string) =>
+      browser.cookies.getAll(storeId ? { url: jarUrl, storeId } : { url: jarUrl });
     for (const cookieUrl of cookieUrls) {
       // Never retry unbound when a store is pinned: that silently switches to
       // the default profile / container.
-      const cookies = await browser.cookies.getAll(
-        storeId ? { url: cookieUrl, storeId } : { url: cookieUrl },
-      );
-      const sameSite = isSameSiteForCookies(cookieUrl, initiatorUrl);
+      const cookies = await jar(cookieUrl);
+      const origin = httpOrigin(cookieUrl);
+      if (!origin) continue;
+      const sameSite = !crossedSites && isSameSiteForCookies(cookieUrl, initiatorUrl);
+      const scoped = extra.finalUrl && extra.finalUrl !== cookieUrl
+        && httpOrigin(extra.finalUrl) === origin
+        ? [...cookies, ...(await jar(extra.finalUrl))]
+        : cookies;
+      const strict = [...new Set(scoped
+        .filter((cookie) => (cookie.sameSite ?? '').toLowerCase() === 'strict')
+        .map((cookie) => cookie.name))];
+      if (crossedSites && strict.length > 0) dropCapturedCookies(byOrigin, origin, strict);
       const allowed = cookies.filter((cookie) =>
         cookieAllowedForHandoff(cookie, { sameSite, topLevelNavigation, unspecifiedIsLax }),
       );
       if (allowed.length === 0) continue;
-      const origin = httpOrigin(cookieUrl);
-      if (!origin) continue;
       mergeOriginHeaders(byOrigin, origin, [{
         name: 'Cookie',
         value: allowed.map((cookie) => `${cookie.name}=${cookie.value}`).join('; '),
       }]);
+      if (sameSite && strict.length > 0) {
+        mergeOriginHeaders(byOrigin, origin, [{
+          name: STRICT_COOKIES_MARKER,
+          value: strict.join('; '),
+        }]);
+      }
     }
   } catch {
     // Restricted cookie / missing permission — still send referer/UA.
+    // Without the jar, captured cookies can't be checked for SameSite.
+    if (crossedSites) {
+      for (const origin of [...byOrigin.keys()]) dropCapturedCookies(byOrigin, origin, null);
+    }
   }
 
   const primaryOrigin = httpOrigin(url);
@@ -324,10 +375,12 @@ export async function collectHandoffAuth(
     headers.push({ name: 'User-Agent', value: navigator.userAgent });
   }
 
-  const originAuth = [...byOrigin.entries()].map(([origin, originHeaders]) => ({
-    origin,
-    headers: originHeaders,
-  }));
+  // Download origin first, then the final origin; the engine relies on it.
+  const originAuth = chainUrls.flatMap((chainUrl) => {
+    const origin = httpOrigin(chainUrl);
+    const originHeaders = origin ? byOrigin.get(origin) : undefined;
+    return origin && originHeaders ? [{ origin, headers: originHeaders }] : [];
+  });
   if (headers.length === 0 && originAuth.length === 0) return undefined;
   return {
     headers,

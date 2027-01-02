@@ -162,6 +162,26 @@ fn write_all_at_locked(file: &mut File, offset: u64, data: &[u8]) -> io::Result<
     file.write_all(data)
 }
 
+/// Length of the allocated run at `start`, at most `len`. A hole inside a
+/// range the map calls written means those bytes were lost. Filesystems that
+/// cannot report holes are trusted.
+pub(crate) fn data_before_hole(file: &File, start: u64, len: u64) -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::fd::AsRawFd;
+        let Ok(offset) = libc::off_t::try_from(start) else {
+            return len;
+        };
+        // SAFETY: `file` owns a valid descriptor for the duration of the call.
+        let hole = unsafe { libc::lseek(file.as_raw_fd(), offset, libc::SEEK_HOLE) };
+        if hole >= offset {
+            return len.min((hole - offset) as u64);
+        }
+    }
+    let _ = (file, start);
+    len
+}
+
 pub fn preallocate_decision(
     free: Option<u64>,
     remaining: u64,

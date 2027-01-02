@@ -23,6 +23,7 @@ import {
   isWeakSuggestedFilename,
   knownDownloadBytes,
   lookupRedirectSessionUrl,
+  redirectChainCrossedSites,
   MIN_CAPTURE_BYTES,
   normalizeCaptureUrl,
   preferredSuggestedFilename,
@@ -532,10 +533,9 @@ async function handOffUrl(
     cookieStoreId: extra.cookieStoreId,
     initiatorUrl: extra.initiatorUrl,
     topLevelNavigation: extra.topLevelNavigation,
-    originAuth: lookupOriginAuth(
-      [url, extra.finalUrl, extra.pageUrl, extra.referrer],
-      { incognito: extra.incognito },
-    ),
+    chainCrossedSites: redirectChainCrossedSites(extra.finalUrl ?? url)
+      || redirectChainCrossedSites(url),
+    originAuth: lookupOriginAuth([url, extra.finalUrl], { incognito: extra.incognito }),
   });
   const response = await handoffDownload(url, source, settings.downloadHandoffMode, {
     ...metadata,

@@ -184,6 +184,98 @@ setUserAgent(CHROME_UA);
   );
 }
 
+console.log('\noriginAuth scope across redirects\n');
+
+{
+  const calls = [];
+  const jarFor = (tag) => [
+    { name: `${tag}_strict`, value: 'S', sameSite: 'strict' },
+    { name: `${tag}_lax`, value: 'L', sameSite: 'lax' },
+  ];
+  globalThis.__browser = cookieBrowser({
+    stores: [{ id: '0' }],
+    jar: {
+      default: {
+        'bank.com': jarFor('bank'),
+        'evil.com': jarFor('evil'),
+        'other.com': jarFor('other'),
+      },
+    },
+    calls,
+  });
+  const origins = (auth) => (auth?.originAuth ?? []).map((entry) => entry.origin).join(',');
+  const header = (auth, origin, name) => auth?.originAuth
+    ?.find((entry) => entry.origin === origin)?.headers
+    .find((h) => h.name === name)?.value ?? '';
+
+  const scoped = await native.collectHandoffAuth('https://evil.com/go', {
+    finalUrl: 'https://other.com/f.zip',
+    referrer: 'https://bank.com/',
+    pageUrl: 'https://bank.com/',
+    originAuth: [{ origin: 'https://bank.com', headers: [{ name: 'Cookie', value: 'seen=1' }] }],
+  });
+  assert(
+    'only the download and final origins carry auth',
+    origins(scoped) === 'https://evil.com,https://other.com',
+  );
+  assert(
+    'cookies of the linking page are never read',
+    calls.map((q) => q.url).join(',') === 'https://evil.com/go,https://other.com/f.zip',
+  );
+
+  const crossed = await native.collectHandoffAuth('https://evil.com/go', {
+    finalUrl: 'https://bank.com/export.zip',
+    referrer: 'https://bank.com/',
+  });
+  assert(
+    'chain that crossed sites drops Strict cookies',
+    header(crossed, 'https://bank.com', 'Cookie') === 'bank_lax=L',
+  );
+
+  const captured = await native.collectHandoffAuth('https://evil.com/go', {
+    finalUrl: 'https://bank.com/export.zip',
+    referrer: 'https://bank.com/',
+    originAuth: [{
+      origin: 'https://bank.com',
+      headers: [{ name: 'cookie', value: 'bank_strict=S; bank_lax=L' }],
+    }],
+  });
+  assert(
+    'captured Cookie header loses Strict cookies too',
+    header(captured, 'https://bank.com', 'cookie') === 'bank_lax=L',
+  );
+
+  const bounced = await native.collectHandoffAuth('https://bank.com/go', {
+    finalUrl: 'https://bank.com/export.zip',
+    referrer: 'https://bank.com/',
+    chainCrossedSites: true,
+  });
+  assert(
+    'chain that left and came back drops Strict cookies',
+    header(bounced, 'https://bank.com', 'Cookie') === 'bank_lax=L',
+  );
+
+  const direct = await native.collectHandoffAuth('https://bank.com/go', {
+    referrer: 'https://bank.com/',
+  });
+  assert(
+    'same-site chain keeps Strict and names it for the engine',
+    header(direct, 'https://bank.com', 'Cookie') === 'bank_strict=S; bank_lax=L'
+      && header(direct, 'https://bank.com', 'X-RusticDL-Strict-Cookies') === 'bank_strict',
+  );
+
+  filter.resetDownloadRedirectsForTests();
+  filter.rememberDownloadRedirect('https://bank.com/go', 'https://evil.com/hop');
+  filter.rememberDownloadRedirect('https://evil.com/hop', 'https://bank.com/export.zip');
+  filter.rememberDownloadRedirect('https://bank.com/a', 'https://bank.com/b');
+  assert(
+    'a remembered chain knows it crossed sites',
+    filter.redirectChainCrossedSites?.('https://bank.com/export.zip') === true
+      && filter.redirectChainCrossedSites?.('https://bank.com/b') === false,
+  );
+  filter.resetDownloadRedirectsForTests();
+}
+
 console.log('\nChromium captured request auth\n');
 
 chromium.resetRequestAuthForTests();

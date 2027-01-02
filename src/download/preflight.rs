@@ -2,14 +2,13 @@
 
 use reqwest::header::{
     ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED,
-    LOCATION,
 };
 use reqwest::Client;
 use std::sync::atomic::AtomicU8;
 
 use super::fetch::{
-    build_transfer_request, closed_slice_matches, control_outcome, resolve_redirect_location,
-    send_following_redirects, TransferRequestKind, PREFLIGHT_TIMEOUT,
+    closed_slice_matches, control_outcome, redirect_target, send_probe, ProbeError,
+    TransferRequestKind,
 };
 use super::filesystem::{parse_content_disposition_filename, parse_content_range};
 use super::handoff::HandoffAuth;
@@ -42,11 +41,60 @@ impl Default for PreflightPlan {
     }
 }
 
+/// How a probe sequence ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    Probed(PreflightInfo),
+    /// A probe was answered with a redirect. Probes never follow one, because
+    /// the target may be a one-time link that only the real GET may visit.
+    /// The redirector may be one-time too, so its target is handed on.
+    Redirected(Option<String>),
+    /// Nothing usable came back, or the probe was interrupted.
+    Unavailable,
+}
+
+/// True when `url` may be signed or tokenized. Such links are often single-use,
+/// so the first request the engine sends them is the GET that downloads.
+///
+/// Signing schemes share no marker. Any query string counts, as do embedded
+/// credentials and long opaque path segments.
+pub(crate) fn looks_signed(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if parsed.query().is_some_and(|query| !query.is_empty())
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return true;
+    }
+    parsed
+        .path_segments()
+        .is_some_and(|mut segments| segments.any(looks_like_token))
+}
+
+fn looks_like_token(segment: &str) -> bool {
+    // JWT and other dotted tokens: judge the whole segment when it is long.
+    let stem = match segment.rsplit_once('.') {
+        Some((stem, ext)) if ext.len() <= 5 => stem,
+        _ => segment,
+    };
+    if stem.len() < 32 {
+        return false;
+    }
+    let count = |pred: fn(&u8) -> bool| stem.bytes().filter(pred).count();
+    let digits = count(u8::is_ascii_digit);
+    let letters = count(u8::is_ascii_alphabetic);
+    let separators = count(|b| matches!(b, b'-' | b'_' | b'.' | b'%' | b'+'));
+    digits >= 4 && letters >= 4 && separators * 8 <= stem.len()
+}
+
 /// `Accept-Ranges: none` skips Range confirmation. Otherwise GET `bytes=0-0`
 /// must be 206 with `Content-Range` exactly that byte. When size is known, at
 /// or above `multi_min_bytes`, and greater than 1 byte, GET `bytes=1-1` must
 /// also be 206 with `Content-Range` exactly that byte. Anything else disables
 /// multi (single-stream can still start from zero).
+#[cfg(test)]
 pub async fn run_preflight(
     client: &Client,
     job_url: &str,
@@ -65,6 +113,7 @@ pub async fn run_preflight(
     .await
 }
 
+#[cfg(test)]
 pub async fn run_preflight_planned(
     client: &Client,
     job_url: &str,
@@ -73,18 +122,73 @@ pub async fn run_preflight_planned(
     control: &AtomicU8,
     plan: PreflightPlan,
 ) -> Option<PreflightInfo> {
-    let head_result = send_with_redirects(
+    match probe_without_redirects(client, job_url, start_url, handoff_auth, control, plan).await {
+        ProbeOutcome::Probed(info) => Some(info),
+        ProbeOutcome::Redirected(_) | ProbeOutcome::Unavailable => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn probe_without_redirects(
+    client: &Client,
+    job_url: &str,
+    start_url: &str,
+    handoff_auth: Option<&HandoffAuth>,
+    control: &AtomicU8,
+    plan: PreflightPlan,
+) -> ProbeOutcome {
+    probe_tracked(client, job_url, start_url, handoff_auth, control, plan)
+        .await
+        .0
+}
+
+/// Also reports whether the size rests on HEAD alone, with no successful
+/// answer to a Range probe.
+pub(crate) async fn probe_tracked(
+    client: &Client,
+    job_url: &str,
+    start_url: &str,
+    handoff_auth: Option<&HandoffAuth>,
+    control: &AtomicU8,
+    plan: PreflightPlan,
+) -> (ProbeOutcome, bool) {
+    let mut head_only = false;
+    let outcome = probe_inner(
         client,
-        TransferRequestKind::Head,
         job_url,
         start_url,
         handoff_auth,
         control,
+        plan,
+        &mut head_only,
     )
     .await;
+    (outcome, head_only)
+}
+
+async fn probe_inner(
+    client: &Client,
+    job_url: &str,
+    start_url: &str,
+    handoff_auth: Option<&HandoffAuth>,
+    control: &AtomicU8,
+    plan: PreflightPlan,
+    head_only: &mut bool,
+) -> ProbeOutcome {
+    let probe = |kind| send_probe(client, kind, job_url, start_url, handoff_auth, control);
+    let head_result = probe(TransferRequestKind::Head).await;
 
     if control_outcome(control).is_some() {
-        return None;
+        return ProbeOutcome::Unavailable;
+    }
+    match &head_result {
+        Ok(response) if response.status().is_redirection() => {
+            return redirected(start_url, response)
+        }
+        // The host is slow to answer. A second probe would likely wait as
+        // long again; the real GET has a longer budget and is authoritative.
+        Err(ProbeError::TimedOut) => return ProbeOutcome::Unavailable,
+        _ => {}
     }
 
     let mut total_bytes = None;
@@ -92,11 +196,10 @@ pub async fn run_preflight_planned(
     let mut etag = None;
     let mut last_modified = None;
     let mut filename = None;
-    let mut resolved = start_url.to_string();
     let mut head_ok = false;
+    let mut probe_ok = false;
 
-    if let Some((head_response, final_url)) = head_result {
-        resolved = final_url;
+    if let Ok(head_response) = head_result {
         let status = head_response.status();
         head_ok = status.is_success();
         if head_ok {
@@ -113,9 +216,10 @@ pub async fn run_preflight_planned(
         drop(head_response);
     }
 
+    *head_only = total_bytes.is_some();
     if plan.skip_range_probes {
         if !head_ok {
-            return None;
+            return ProbeOutcome::Unavailable;
         }
     } else {
         let below_min = total_bytes.is_some_and(|n| n < plan.multi_min_bytes);
@@ -123,18 +227,15 @@ pub async fn run_preflight_planned(
             || (plan.prove_ranges && !below_min && accept_ranges != Some(false));
 
         if need_zero_probe {
-            if let Some((mut probe_response, probe_url)) = send_with_redirects(
-                client,
-                TransferRequestKind::RangeProbe,
-                job_url,
-                &resolved,
-                handoff_auth,
-                control,
-            )
-            .await
-            {
-                resolved = probe_url;
+            if let Ok(mut probe_response) = probe(TransferRequestKind::RangeProbe).await {
+                if probe_response.status().is_redirection() {
+                    return redirected(start_url, &probe_response);
+                }
                 let one_byte_206 = closed_slice_matches(&probe_response, 0, 0);
+                if probe_response.status().is_success() {
+                    probe_ok = true;
+                    *head_only = false;
+                }
                 apply_zero_range_probe(
                     &probe_response,
                     &mut total_bytes,
@@ -144,16 +245,14 @@ pub async fn run_preflight_planned(
                     &mut filename,
                 );
                 if one_byte_206 {
-                    // Drain the 1-byte body so HTTP/1.1 keep-alive returns the warm
-                    // TCP/TLS socket to the pool instead of tearing it down.
-                    let _ = probe_response.chunk().await;
+                    drain_probe(&mut probe_response).await;
                 }
                 drop(probe_response);
             } else if !head_ok {
-                return None;
+                return ProbeOutcome::Unavailable;
             }
         } else if !head_ok {
-            return None;
+            return ProbeOutcome::Unavailable;
         }
 
         let below_min = total_bytes.is_some_and(|n| n < plan.multi_min_bytes);
@@ -163,19 +262,14 @@ pub async fn run_preflight_planned(
             && total_bytes.is_some_and(|n| n > 1)
             && control_outcome(control).is_none()
         {
-            if let Some((mut mid_response, mid_url)) = send_with_redirects(
-                client,
-                TransferRequestKind::GetClosed { start: 1, end: 1 },
-                job_url,
-                &resolved,
-                handoff_auth,
-                control,
-            )
-            .await
+            if let Ok(mut mid_response) =
+                probe(TransferRequestKind::GetClosed { start: 1, end: 1 }).await
             {
-                resolved = mid_url;
+                if mid_response.status().is_redirection() {
+                    return redirected(start_url, &mid_response);
+                }
                 if closed_slice_matches(&mid_response, 1, 1) {
-                    let _ = mid_response.chunk().await;
+                    drain_probe(&mut mid_response).await;
                 } else {
                     accept_ranges = Some(false);
                 }
@@ -186,14 +280,84 @@ pub async fn run_preflight_planned(
         }
     }
 
-    Some(PreflightInfo {
+    // Every probe was refused. The real GET may still be answered.
+    if !head_ok && !probe_ok {
+        return ProbeOutcome::Unavailable;
+    }
+
+    ProbeOutcome::Probed(PreflightInfo {
         total_bytes,
         filename,
         accept_ranges,
         etag,
         last_modified,
-        final_url: resolved,
+        final_url: start_url.to_string(),
     })
+}
+
+/// A missing or refused target is left for the real GET to report.
+fn redirected(url: &str, response: &reqwest::Response) -> ProbeOutcome {
+    ProbeOutcome::Redirected(redirect_target(url, response))
+}
+
+/// Drain the 1-byte body so HTTP/1.1 keep-alive returns the warm TCP/TLS
+/// socket to the pool instead of tearing it down.
+async fn drain_probe(response: &mut reqwest::Response) {
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, response.chunk()).await;
+}
+
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn content_range_total(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers.get(CONTENT_RANGE)?.to_str().ok()?;
+    let (_, end, total) = parse_content_range(value)?;
+    total.filter(|&total| total > end)
+}
+
+/// Ask a `Content-Range` total to settle a disagreement between a HEAD length
+/// and the length of the GET body. Only a 206 for the requested byte counts.
+pub(crate) async fn confirm_total_with_range(
+    client: &Client,
+    job_url: &str,
+    url: &str,
+    handoff_auth: Option<&HandoffAuth>,
+    control: &AtomicU8,
+) -> Option<u64> {
+    let response = send_probe(
+        client,
+        TransferRequestKind::RangeProbe,
+        job_url,
+        url,
+        handoff_auth,
+        control,
+    )
+    .await
+    .ok()?;
+    if !closed_slice_matches(&response, 0, 0)
+        || super::body::reject_encoded_body(response.headers()).is_err()
+    {
+        return None;
+    }
+    content_range_total(response.headers())
+}
+
+/// Metadata read from the headers of the GET that is downloading the file.
+pub(crate) fn info_from_response(
+    headers: &reqwest::header::HeaderMap,
+    total_bytes: Option<u64>,
+    final_url: &str,
+) -> PreflightInfo {
+    PreflightInfo {
+        total_bytes,
+        filename: headers
+            .get(CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_disposition_filename),
+        accept_ranges: parse_accept_ranges(headers),
+        etag: header_string(headers, ETAG),
+        last_modified: header_string(headers, LAST_MODIFIED),
+        final_url: final_url.to_string(),
+    }
 }
 
 fn apply_zero_range_probe(
@@ -205,7 +369,8 @@ fn apply_zero_range_probe(
     filename: &mut Option<String>,
 ) {
     let probe_status = probe_response.status();
-    if closed_slice_matches(probe_response, 0, 0) {
+    let one_byte_206 = closed_slice_matches(probe_response, 0, 0);
+    if one_byte_206 {
         *accept_ranges = Some(true);
     } else if probe_status.is_success() {
         *accept_ranges = Some(false);
@@ -215,29 +380,40 @@ fn apply_zero_range_probe(
         }
     }
 
-    if total_bytes.is_none() {
-        if let Some(content_range) = probe_response
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some((_start, _end, Some(total))) = parse_content_range(content_range) {
-                if total > 0 {
-                    *total_bytes = Some(total);
-                }
-            }
+    let is_partial = probe_status == reqwest::StatusCode::PARTIAL_CONTENT;
+    let range_total = probe_response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range)
+        .and_then(|(_start, _end, total)| total)
+        .filter(|&total| total > 0);
+    if let (true, Some(total)) = (is_partial, content_range_total(probe_response.headers())) {
+        // `Content-Range` describes the body a GET returns. A HEAD length that
+        // disagrees described something else, so its validators go with it.
+        if total_bytes.is_some_and(|head| head != total) {
+            let headers = probe_response.headers();
+            *etag = header_string(headers, ETAG);
+            *last_modified = header_string(headers, LAST_MODIFIED);
         }
-        if total_bytes.is_none() && probe_status.is_success() {
+        *total_bytes = Some(total);
+    } else if total_bytes.is_none() {
+        *total_bytes = range_total;
+        // A 206's Content-Length is the size of the slice, never of the file.
+        if total_bytes.is_none() && probe_status.is_success() && !is_partial {
             *total_bytes = content_length_header(probe_response.headers());
         }
     }
 
-    if etag.is_none() {
-        *etag = header_string(probe_response.headers(), ETAG);
-    }
-    if last_modified.is_none() {
-        *last_modified = header_string(probe_response.headers(), LAST_MODIFIED);
-    }
+    // Validators of a GET describe the bodies that follow better than HEAD's.
+    let from_body = |known: &mut Option<String>, name| {
+        let seen = header_string(probe_response.headers(), name);
+        if known.is_none() || (one_byte_206 && seen.is_some()) {
+            *known = seen;
+        }
+    };
+    from_body(etag, ETAG);
+    from_body(last_modified, LAST_MODIFIED);
     if filename.is_none() {
         *filename = probe_response
             .headers()
@@ -280,95 +456,6 @@ fn content_length_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse().ok())
         .filter(|&n| n > 0)
-}
-
-/// Canvas `/files/:id/download` 302s to a one-time Inst-FS / Drive URL. Following
-/// that hop here (HEAD or Range 0-0) consumes the token; the transfer GET then
-/// 401s. Callers pin the Location and let the first transfer request use it.
-pub async fn discover_handoff_location(
-    client: &Client,
-    job_url: &str,
-    start_url: &str,
-    handoff_auth: Option<&HandoffAuth>,
-    control: &AtomicU8,
-) -> Option<String> {
-    for kind in [TransferRequestKind::Head, TransferRequestKind::RangeProbe] {
-        if control_outcome(control).is_some() {
-            return None;
-        }
-        let Ok(response) = build_transfer_request(client, kind, job_url, start_url, handoff_auth)
-            .timeout(PREFLIGHT_TIMEOUT)
-            .send()
-            .await
-        else {
-            continue;
-        };
-        let status = response.status();
-        if status.is_redirection() {
-            let Some(location) = response
-                .headers()
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok())
-            else {
-                continue;
-            };
-            let Ok(next) = resolve_redirect_location(start_url, location) else {
-                continue;
-            };
-            if next != start_url {
-                return Some(next);
-            }
-            return None;
-        }
-        if status.is_success() {
-            return None;
-        }
-    }
-    None
-}
-
-async fn send_with_redirects(
-    client: &Client,
-    kind: TransferRequestKind,
-    job_url: &str,
-    url: &str,
-    handoff_auth: Option<&HandoffAuth>,
-    control: &AtomicU8,
-) -> Option<(reqwest::Response, String)> {
-    send_following_redirects(url, control, |current| {
-        let current_owned = current.to_string();
-        let request = build_transfer_request(client, kind, job_url, current, handoff_auth)
-            .timeout(PREFLIGHT_TIMEOUT);
-        async move {
-            match request.send().await {
-                Ok(resp) => Ok(resp),
-                Err(error)
-                    if super::fetch::should_try_http3(&error)
-                        && current_owned.starts_with("https://") =>
-                {
-                    build_transfer_request(client, kind, job_url, &current_owned, handoff_auth)
-                        .timeout(PREFLIGHT_TIMEOUT)
-                        .version(reqwest::Version::HTTP_3)
-                        .send()
-                        .await
-                        .map_err(|h3_err| {
-                            super::job::download_error(
-                                super::job::FailureCategory::Network,
-                                h3_err.to_string(),
-                                true,
-                            )
-                        })
-                }
-                Err(error) => Err(super::job::download_error(
-                    super::job::FailureCategory::Network,
-                    error.to_string(),
-                    true,
-                )),
-            }
-        }
-    })
-    .await
-    .ok()
 }
 
 #[cfg(test)]
@@ -460,51 +547,7 @@ Content-Length: 1\r\n\
     }
 
     #[tokio::test]
-    async fn discover_handoff_location_does_not_fetch_signed_hop() {
-        let redirect = "HTTP/1.1 302 Found\r\n\
-Connection: close\r\n\
-Location: /signed.bin?token=once\r\n\
-Content-Length: 0\r\n\
-\r\n"
-            .to_string();
-        let must_not_hit = "HTTP/1.1 401 Unauthorized\r\n\
-Connection: close\r\n\
-Content-Length: 0\r\n\
-\r\n"
-            .to_string();
-        let (base, mut reqs, _handle) = spawn_scripted_server(vec![redirect, must_not_hit]).await;
-        let start = format!("{base}/files/1/download");
-        let client = download_client().unwrap();
-        let control = AtomicU8::new(0);
-        let auth = HandoffAuth {
-            headers: vec![HandoffAuthHeader {
-                name: "Cookie".into(),
-                value: "canvas=1".into(),
-            }],
-            ..Default::default()
-        };
-
-        let location = discover_handoff_location(&client, &start, &start, Some(&auth), &control)
-            .await
-            .expect("Location");
-        assert_eq!(location, format!("{base}/signed.bin?token=once"));
-
-        let first = reqs.recv().await.expect("session request");
-        assert!(
-            first.starts_with("HEAD ") || first.starts_with("GET "),
-            "session hop: {first}"
-        );
-        assert!(
-            first.to_ascii_lowercase().contains("cookie: canvas=1"),
-            "session hop must send cookies:\n{first}"
-        );
-        tokio::time::timeout(std::time::Duration::from_millis(80), reqs.recv())
-            .await
-            .expect_err("signed hop must not be fetched during discover");
-    }
-
-    #[tokio::test]
-    async fn apply_preflight_handoff_pins_unfetched_location() {
+    async fn apply_preflight_handoff_sends_no_probe() {
         use crate::download::bandwidth::GlobalBandwidthLimiter;
         use crate::download::conn_budget::ConnectionBudget;
         use crate::download::context::TransferContext;
@@ -558,15 +601,10 @@ Content-Length: 0\r\n\
             info.is_none(),
             "handoff preflight must not consume the signed hop"
         );
-        assert_eq!(ctx.resolved_url, format!("{base}/signed.bin?token=once"));
-        let first = reqs.recv().await.expect("session request");
-        assert!(
-            first.starts_with("HEAD ") || first.starts_with("GET "),
-            "{first}"
-        );
+        assert_eq!(ctx.resolved_url, start);
         tokio::time::timeout(std::time::Duration::from_millis(80), reqs.recv())
             .await
-            .expect_err("signed hop must stay unused so the transfer GET can use the token");
+            .expect_err("neither hop may be probed; the transfer GET goes first");
     }
 
     #[tokio::test]
@@ -625,7 +663,7 @@ Content-Length: 50\r\n\
         let (base, mut reqs, _handle) =
             spawn_scripted_server(vec![head, range_206(50, 0), range_206(50, 1)]).await;
         let request_url = format!("{base}/file.bin");
-        let job_url = "https://cdn.example.com/file.bin";
+        let job_url = "http://cdn.example.com/file.bin";
         let client = download_client().unwrap();
         let control = AtomicU8::new(0);
         let auth = HandoffAuth {
@@ -649,8 +687,8 @@ Content-Length: 50\r\n\
     }
 
     #[tokio::test]
-    async fn preflight_pins_final_url_after_redirect() {
-        let (base, _reqs, _handle) = {
+    async fn preflight_never_follows_redirect() {
+        let (base, mut reqs, _handle) = {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let base = format!("http://{addr}");
@@ -700,18 +738,48 @@ ETag: \"final\"\r\n\
         };
 
         let start = format!("{base}/start.bin");
-        let expected_final = format!("{base}/final.bin");
         let client = download_client().unwrap();
         let control = AtomicU8::new(0);
 
-        let info = run_preflight(&client, &start, &start, None, &control)
-            .await
-            .expect("preflight after redirect");
+        let outcome = probe_without_redirects(
+            &client,
+            &start,
+            &start,
+            None,
+            &control,
+            PreflightPlan::default(),
+        )
+        .await;
 
-        assert_eq!(info.final_url, expected_final);
-        assert_eq!(info.total_bytes, Some(4096));
-        assert_eq!(info.accept_ranges, Some(true));
-        assert_eq!(info.etag.as_deref(), Some("\"final\""));
+        assert_eq!(
+            outcome,
+            ProbeOutcome::Redirected(Some(format!("{base}/final.bin")))
+        );
+        let first = reqs.recv().await.expect("HEAD");
+        assert!(first.starts_with("HEAD /start.bin"), "{first}");
+        tokio::time::timeout(std::time::Duration::from_millis(80), reqs.recv())
+            .await
+            .expect_err("a probe must not visit the redirect target");
+    }
+
+    #[test]
+    fn signed_url_heuristic() {
+        for url in [
+            "https://b.s3.amazonaws.com/f.zip?X-Amz-Signature=abc",
+            "https://example.com/dl?token=1",
+            "https://user:pw@example.com/f.zip",
+            "https://example.com/d/3f9a8c7b6e5d4c3b2a1908f7e6d5c4b3a2/f.zip",
+            "https://example.com/dld/22caaf6f-a71b-4382-9e3b-51cf7f7cd8b1",
+        ] {
+            assert!(looks_signed(url), "{url}");
+        }
+        for url in [
+            "https://example.com/files/ubuntu-24.04.1-desktop-amd64.iso",
+            "https://example.com/some-very-long-article-slug-from-2024-edition",
+            "http://127.0.0.1:8080/payload.bin",
+        ] {
+            assert!(!looks_signed(url), "{url}");
+        }
     }
 
     #[tokio::test]
