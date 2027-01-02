@@ -13,9 +13,9 @@ use super::context::TransferContext;
 use super::direct::PrimedSegment;
 use super::eta::EtaSmoother;
 use super::fetch::{
-    classify_segment_status, control_outcome, fetch_charged, fetch_hedged, fetch_traced,
-    sleep_interruptible, Charge, FetchOutcome, FetchRequest, HopTrace, RangeSpec, RangeStatus,
-    STALL_TIMEOUT,
+    classify_segment_status, control_outcome, etags_differ, fetch_charged, fetch_hedged,
+    fetch_traced, last_modified_differs, present, sleep_interruptible, Charge, FetchOutcome,
+    FetchRequest, HopTrace, RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{ensure_parent_directory, is_untracked_preallocate_hole, metadata_len};
 use super::http::{
@@ -49,7 +49,9 @@ const SLOW_OUTLIER_MAX_BPS: u64 = 32 * 1024;
 const SLOW_OUTLIER_PEER_FLOOR_BPS: u64 = 512 * 1024;
 const SLOW_OUTLIER_MIN_REMAINING: u64 = 512 * 1024;
 const MAX_SOFT_RECYCLES: u32 = 6;
+const MAX_ROUTE_REFRESHES: u32 = 16;
 const RATE_LIMIT_HITS_BEFORE_RETIRE: u32 = 2;
+const REFRESH_RETRIES: u32 = 4;
 
 pub(crate) const RESUME_RESTART_MESSAGE: &str = "Multi-part incomplete; Restart required.";
 
@@ -328,6 +330,10 @@ where
         PreparedMap::Reuse(map) | PreparedMap::Fresh(map) => map,
     };
 
+    if reused && !all_written_zero(&map) {
+        drop_unbacked_progress(&mut map, &ctx.job.temp_path).await?;
+    }
+
     apply_multi_identity(ctx, &map, total);
     if let Err(message) = persist
         .commit(&mut ctx.job, multi_identity_commit(&map))
@@ -394,6 +400,64 @@ where
     }
 
     Ok(map)
+}
+
+/// Forget progress the `.part` file cannot hold, for example after the user
+/// deleted, truncated, or replaced it. Trusting the map would fill that range
+/// with zeros.
+async fn drop_unbacked_progress(
+    map: &mut SegmentMap,
+    temp_path: &Path,
+) -> Result<(), DownloadError> {
+    let path = temp_path.to_path_buf();
+    let ranges: Vec<(u64, u64)> = map.segments.iter().map(|s| (s.start, s.written)).collect();
+    let backed = tokio::task::spawn_blocking(move || backed_progress(&path, &ranges))
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|result| result)
+        .map_err(|error| {
+            download_error(
+                FailureCategory::Disk,
+                format!("Could not inspect the partial download file: {error}"),
+                false,
+            )
+        })?;
+    for (segment, backed) in map.segments.iter_mut().zip(backed) {
+        if segment.written > backed {
+            segment.written = backed;
+            segment.state = if backed == 0 {
+                SegmentState::Pending
+            } else {
+                SegmentState::Active
+            };
+        }
+    }
+    Ok(())
+}
+
+/// How much of each `(start, written)` range the file really holds.
+fn backed_progress(path: &Path, ranges: &[(u64, u64)]) -> std::io::Result<Vec<u64>> {
+    let on_disk = match std::fs::symlink_metadata(super::filesystem::io_path(path)) {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(_) => {
+            return Err(std::io::Error::other("it is not a regular file"));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error),
+    };
+    let mut backed: Vec<u64> = ranges
+        .iter()
+        .map(|&(start, written)| written.min(on_disk.saturating_sub(start)))
+        .collect();
+    if backed.iter().any(|&n| n > 0) {
+        let file = super::filesystem::open_download_file(path, true, false, false, false)?;
+        for (&(start, _), len) in ranges.iter().zip(backed.iter_mut()) {
+            if *len > 0 {
+                *len = super::segment_io::data_before_hole(&file, start, *len);
+            }
+        }
+    }
+    Ok(backed)
 }
 
 fn apply_multi_identity(ctx: &mut TransferContext, map: &SegmentMap, total: u64) {
@@ -743,12 +807,15 @@ struct SharedMulti {
     reconnects: AtomicU32,
     window_bytes: AtomicU64,
     dirty_bytes: AtomicU64,
+    received: AtomicU64,
     finished: AtomicBool,
     window: Mutex<SpeedWindow>,
     work_notify: Notify,
     route: Mutex<Route>,
     /// Serializes redirect resolution and refresh across workers.
     route_lock: tokio::sync::Mutex<()>,
+    /// ETag and Last-Modified every segment body must agree with.
+    identity: Mutex<ContentValidators>,
 }
 
 /// The URL segment requests go to, shared by all workers.
@@ -756,6 +823,11 @@ struct SharedMulti {
 struct Route {
     url: String,
     generation: u64,
+    /// A response from this generation was accepted.
+    served: bool,
+    refreshes: u32,
+    /// Bytes received in this transfer when the last refresh happened.
+    refreshed_at: Option<u64>,
     /// This URL may redirect, so one worker asks before the others do.
     unresolved: bool,
     trace: HopTrace,
@@ -1030,6 +1102,19 @@ async fn run_segment_workers(
     writer: Arc<SegmentFileWriter>,
     map: SegmentMap,
 ) -> Result<(DownloadOutcome, SegmentMap), (DownloadError, SegmentMap)> {
+    let resumed = map.written_sum() > 0;
+    // Bytes already on disk belong to the stored identity. On a fresh start
+    // the stored one may come from HEAD, so the first body decides.
+    let seed = |value: &Option<String>| {
+        present(value.as_deref())
+            .filter(|_| resumed)
+            .map(str::to_string)
+    };
+    let identity = ContentValidators {
+        etag: seed(&ctx.job.validators.etag),
+        last_modified: seed(&ctx.job.validators.last_modified),
+        expected_size: ctx.job.validators.expected_size,
+    };
     let shared = Arc::new(SharedMulti {
         state: Mutex::new(MultiState::from_map(&map, ctx.multi_max_segments)),
         active: AtomicU32::new(0),
@@ -1037,6 +1122,7 @@ async fn run_segment_workers(
         reconnects: AtomicU32::new(ctx.job.reconnect_count),
         window_bytes: AtomicU64::new(0),
         dirty_bytes: AtomicU64::new(0),
+        received: AtomicU64::new(0),
         finished: AtomicBool::new(false),
         window: Mutex::new(SpeedWindow {
             start: Instant::now(),
@@ -1050,6 +1136,7 @@ async fn run_segment_workers(
             ..Default::default()
         }),
         route_lock: tokio::sync::Mutex::new(()),
+        identity: Mutex::new(identity),
     });
 
     let mut incomplete_ids: Vec<u64> = {
@@ -1080,6 +1167,7 @@ async fn run_segment_workers(
         };
         let id = incomplete_ids.remove(pos);
         incomplete_ids.insert(primed.len(), id);
+        check_identity(&shared, body.outcome.response.headers()).ok();
         if let Some(slot) = lock_state(&shared.state).slot_mut(id) {
             slot.expected = true;
         }
@@ -1088,9 +1176,10 @@ async fn run_segment_workers(
 
     let total_remaining = map.total_bytes.saturating_sub(map.written_sum());
     let max_useful_workers = (total_remaining / MIN_SEGMENT_SIZE).max(1) as usize;
+    // A resumed map can hold more pieces than the configured connection count.
     let desired_workers = (ctx.multi_max_segments.max(1) as usize)
-        .min(max_useful_workers)
-        .max(incomplete_ids.len());
+        .min(max_useful_workers.max(incomplete_ids.len()))
+        .max(primed.len());
 
     let mut set = tokio::task::JoinSet::new();
     for worker_slot in 0..desired_workers {
@@ -1177,6 +1266,7 @@ async fn run_segment_workers(
             _ = checkpoint_tick.tick(), if first_error.is_none() => {
                 if shared.dirty_bytes.load(Ordering::Relaxed) >= CHECKPOINT_MIN_DIRTY_BYTES {
                     if let Ok(durable_map) = sync_writer_or_clamp(&writer, &shared).await {
+                        remember_identity(ctx, &shared).await;
                         let _ = commit_multi_identity(ctx, &durable_map).await;
                     }
                 }
@@ -1201,6 +1291,9 @@ async fn run_segment_workers(
     ctx.job.reconnect_count = shared.reconnects.load(Ordering::Relaxed);
     ctx.job.segment_map = Some(map.clone());
     ctx.job.downloaded_bytes = map.written_sum();
+    if map.written_sum() > 0 && map.written_sum() < map.total_bytes {
+        remember_identity(ctx, &shared).await;
+    }
 
     if let Some(outcome) = control_outcome(&ctx.control) {
         // A failed `sync_data` on Pause/Cancel must not persist the exit as clean.
@@ -1226,6 +1319,35 @@ async fn run_segment_workers(
         ),
         map,
     ))
+}
+
+/// Store the identity the bodies carried, so a later resume compares like
+/// with like.
+async fn remember_identity(ctx: &mut TransferContext, shared: &SharedMulti) {
+    let seen = lock(&shared.identity).clone();
+    let stored = &ctx.job.validators;
+    if shared.received.load(Ordering::Relaxed) == 0
+        || (present(stored.etag.as_deref()) == seen.etag.as_deref()
+            && present(stored.last_modified.as_deref()) == seen.last_modified.as_deref())
+    {
+        return;
+    }
+    let expected_size = stored.expected_size;
+    let _ = ctx
+        .committer
+        .commit(
+            &mut ctx.job,
+            CommitIdentity {
+                validators: Some(ContentValidators {
+                    etag: seen.etag,
+                    last_modified: seen.last_modified,
+                    expected_size,
+                }),
+                replace_validators: true,
+                ..Default::default()
+            },
+        )
+        .await;
 }
 
 async fn run_worker(client: reqwest::Client, mut task: WorkerTask) -> Result<(), DownloadError> {
@@ -1387,8 +1509,8 @@ fn segment_request<'a>(
     }
 }
 
-/// Send one segment request, charging the connection to whichever host
-/// answers.
+/// Send one segment request with the identity learned so far, charging the
+/// connection to whichever host answers.
 async fn send_segment_traced(
     client: &reqwest::Client,
     task: &mut WorkerTask,
@@ -1399,13 +1521,14 @@ async fn send_segment_traced(
 ) -> Result<FetchOutcome, DownloadError> {
     let mut permit = task.permit.take();
     let budget = task.budget.clone();
-    let validators = task.validators.clone();
+    let validators = lock(&task.shared.identity).clone();
     let request = segment_request(client, task, url, range, &validators, true);
     let charge = Charge {
         budget: &budget,
         permit: &mut permit,
     };
     let result = match follow {
+        Follow::Yes => fetch_traced(request, None, Some(charge), trace).await,
         Follow::Hedged => fetch_hedged(request, charge, trace, RESOLVE_HEDGE_AFTER).await,
         Follow::From(redirect) => fetch_traced(request, Some(*redirect), Some(charge), trace).await,
     };
@@ -1418,6 +1541,7 @@ async fn send_segment_traced(
 const RESOLVE_HEDGE_AFTER: Duration = Duration::from_secs(2);
 
 enum Follow {
+    Yes,
     Hedged,
     From(Box<reqwest::Response>),
 }
@@ -1430,6 +1554,7 @@ fn current_route(shared: &SharedMulti) -> (String, u64) {
 fn publish_route(route: &mut Route, url: String) {
     route.url = url;
     route.generation += 1;
+    route.served = true;
     route.unresolved = false;
 }
 
@@ -1438,7 +1563,7 @@ fn accepts(task: &WorkerTask, outcome: &FetchOutcome, start: u64, end: u64) -> b
 }
 
 enum Fetched {
-    Got(Box<FetchOutcome>),
+    Got(Box<FetchOutcome>, u64),
     /// The shared URL changed under this request; ask again.
     Rerouted,
 }
@@ -1466,14 +1591,14 @@ async fn fetch_segment(
             let outcome = result?;
             let mut route = lock(&shared.route);
             if accepts(task, &outcome, start, end) {
-                if outcome.final_url != url {
+                if outcome.final_url != url || url != task.job_url {
                     publish_route(&mut route, outcome.final_url.clone());
                 }
                 route.unresolved = false;
             } else if !is_transient(&outcome.status) {
                 route.unresolved = false;
             }
-            return Ok(Fetched::Got(Box::new(outcome)));
+            return Ok(Fetched::Got(Box::new(outcome), route.generation));
         }
         return Ok(Fetched::Rerouted);
     }
@@ -1482,7 +1607,7 @@ async fn fetch_segment(
     let outcome = {
         let mut permit = task.permit.take();
         let budget = task.budget.clone();
-        let validators = task.validators.clone();
+        let validators = lock(&shared.identity).clone();
         let result = fetch_charged(
             segment_request(client, task, &url, range, &validators, false),
             Some(Charge {
@@ -1495,7 +1620,7 @@ async fn fetch_segment(
         result?
     };
     if outcome.status != RangeStatus::RedirectWhenPinned {
-        return Ok(Fetched::Got(Box::new(outcome)));
+        return Ok(Fetched::Got(Box::new(outcome), generation));
     }
 
     let _resolving = shared.route_lock.lock().await;
@@ -1511,7 +1636,7 @@ async fn fetch_segment(
     if accepts(task, &resolved, start, end) && resolved.final_url != url {
         publish_route(&mut route, resolved.final_url.clone());
     }
-    Ok(Fetched::Got(Box::new(resolved)))
+    Ok(Fetched::Got(Box::new(resolved), route.generation))
 }
 
 /// A redirect target failed for a moment. The redirector before it may work
@@ -1529,6 +1654,7 @@ fn keep_reached_hop(
         let mut route = lock(&shared.route);
         route.url = target;
         route.generation += 1;
+        route.served = false;
         route.unresolved = true;
     }
 }
@@ -1543,6 +1669,126 @@ fn is_transient(status: &RangeStatus) -> bool {
     )
 }
 
+fn may_have_expired(status: &RangeStatus) -> bool {
+    matches!(
+        status,
+        RangeStatus::AuthDenied { .. }
+            | RangeStatus::Other {
+                status: StatusCode::GONE | StatusCode::NOT_FOUND,
+                ..
+            }
+    )
+}
+
+/// A redirect target that worked and now refuses has usually expired. Go back
+/// to the original URL once for all workers. `Ok(None)` leaves the refusal
+/// standing; `Err` is a failure that outlasted the retries or must stop.
+async fn refresh_route(
+    client: &reqwest::Client,
+    task: &mut WorkerTask,
+    generation: u64,
+    start: u64,
+    end: u64,
+) -> Result<Option<(FetchOutcome, u64)>, DownloadError> {
+    let shared = task.shared.clone();
+    let _resolving = shared.route_lock.lock().await;
+    let received = shared.received.load(Ordering::Relaxed);
+    {
+        let mut route = lock(&shared.route);
+        if route.generation != generation {
+            return Ok(None);
+        }
+        // However young the target is: some links last for one request.
+        if route.url == task.job_url
+            || !route.served
+            || route.refreshes >= MAX_ROUTE_REFRESHES
+            || route.refreshed_at == Some(received)
+        {
+            return Ok(None);
+        }
+        route.refreshes += 1;
+        route.refreshed_at = Some(received);
+    }
+    let range = RangeSpec::Closed { start, end };
+    let mut url = task.job_url.clone();
+    let mut attempt = 0;
+    let trace = HopTrace::default();
+    let outcome = loop {
+        let result = send_segment_traced(client, task, &url, range, Follow::Yes, &trace).await;
+        // The original URL may mint a target only once. Retry that target.
+        if let Some(target) = trace.target() {
+            url = target;
+        }
+        let (error, retry_after) = match result {
+            Ok(outcome) => {
+                match classify_segment_status(
+                    &outcome.status,
+                    start,
+                    end,
+                    task.validators.expected_size,
+                ) {
+                    Ok(()) => break outcome,
+                    Err(error) if is_transient(&outcome.status) => (error, outcome.retry_after),
+                    Err(_) => return Ok(None),
+                }
+            }
+            Err(error) if error.retryable && error.category == FailureCategory::Network => {
+                (error, None)
+            }
+            Err(error) => return Err(error),
+        };
+        attempt += 1;
+        if attempt > REFRESH_RETRIES {
+            let mut route = lock(&shared.route);
+            // Let the next refusal try the original URL again.
+            route.refreshed_at = None;
+            if url != task.job_url {
+                // The minted target is still busy. Later attempts go on
+                // resolving it under the same retry rules.
+                route.url = url;
+                route.generation += 1;
+                route.served = false;
+                route.unresolved = true;
+                route.trace = trace;
+            }
+            return Err(error);
+        }
+        let delay = multi_reconnect_delay(attempt, task.worker_slot, retry_after);
+        if let Some(stop) = sleep_interruptible(&task.control, delay).await {
+            return Err(super::fetch::download_error_from_control(stop));
+        }
+    };
+    let mut route = lock(&shared.route);
+    publish_route(&mut route, outcome.final_url.clone());
+    Ok(Some((outcome, route.generation)))
+}
+
+fn check_identity(
+    shared: &SharedMulti,
+    headers: &reqwest::header::HeaderMap,
+) -> Result<(), DownloadError> {
+    let read = |name| present(headers.get(name).and_then(|v| v.to_str().ok()));
+    let etag = read(reqwest::header::ETAG);
+    let modified = read(reqwest::header::LAST_MODIFIED);
+    let mut known = lock(&shared.identity);
+    if etags_differ(known.etag.as_deref(), etag)
+        || last_modified_differs(known.last_modified.as_deref(), modified)
+    {
+        return Err(download_error(
+            FailureCategory::Resume,
+            "Remote content identity changed (ETag or Last-Modified). Use Restart.".into(),
+            false,
+        ));
+    }
+    if known.etag.is_none() {
+        known.etag = etag.map(str::to_string);
+    }
+    if known.last_modified.is_none() {
+        known.last_modified = modified.map(str::to_string);
+    }
+    Ok(())
+}
+
 async fn run_claimed_slot(
     client: &reqwest::Client,
     task: &mut WorkerTask,
@@ -1553,6 +1799,7 @@ async fn run_claimed_slot(
     let mut short_reconnects = 0u32;
     let mut rate_limit_hits = 0u32;
     let mut soft_recycles = 0u32;
+    let shared = task.shared.clone();
 
     loop {
         if control_outcome(&task.control).is_some() {
@@ -1573,22 +1820,46 @@ async fn run_claimed_slot(
 
         let (response, body_end) = if let Some(body) = primed.take() {
             // Validated when it was opened. It may run past this segment.
+            lock(&shared.route).served = true;
             (body.outcome.response, body.end)
         } else {
-            let outcome = match fetch_segment(client, task, range_start, current_end).await {
-                Ok(Fetched::Got(outcome)) => *outcome,
-                Ok(Fetched::Rerouted) => continue,
-                Err(error) => {
-                    match fail_or_reconnect(task, error, None, &mut short_reconnects).await {
-                        Ok(true) => continue,
-                        Ok(false) => return Ok(SlotOutcome::Control),
-                        Err(error) => return Err(error),
+            let (mut outcome, mut generation) =
+                match fetch_segment(client, task, range_start, current_end).await {
+                    Ok(Fetched::Got(outcome, generation)) => (*outcome, generation),
+                    Ok(Fetched::Rerouted) => continue,
+                    Err(error) => {
+                        match fail_or_reconnect(task, error, None, &mut short_reconnects).await {
+                            Ok(true) => continue,
+                            Ok(false) => return Ok(SlotOutcome::Control),
+                            Err(error) => return Err(error),
+                        }
                     }
-                }
-            };
+                };
 
             if control_outcome(&task.control).is_some() {
                 return Ok(SlotOutcome::Control);
+            }
+
+            if may_have_expired(&outcome.status) {
+                match refresh_route(client, task, generation, range_start, current_end).await {
+                    Ok(Some((fresh, next))) => {
+                        outcome = fresh;
+                        generation = next;
+                    }
+                    Ok(None) => {
+                        if lock(&shared.route).generation != generation {
+                            continue;
+                        }
+                    }
+                    Err(error) => {
+                        drop(outcome);
+                        match fail_or_reconnect(task, error, None, &mut short_reconnects).await {
+                            Ok(true) => continue,
+                            Ok(false) => return Ok(SlotOutcome::Control),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
             }
 
             let FetchOutcome {
@@ -1649,6 +1920,12 @@ async fn run_claimed_slot(
             }
 
             rate_limit_hits = 0;
+            {
+                let mut route = lock(&shared.route);
+                if route.generation == generation {
+                    route.served = true;
+                }
+            }
 
             // Honor a shorter 206. The next loop requests the remainder.
             let response_end = match range_status {
@@ -1657,6 +1934,7 @@ async fn run_claimed_slot(
             };
             (response, response_end)
         };
+        check_identity(&shared, response.headers())?;
         let response_end = body_end.min(current_end);
 
         let can_soft_recycle = soft_recycles < MAX_SOFT_RECYCLES;
@@ -1763,6 +2041,7 @@ async fn stream_segment(
             written_at = written_at.saturating_add(n);
             seg_window_bytes = seg_window_bytes.saturating_add(n);
             record_window_bytes(&task.shared, n);
+            task.shared.received.fetch_add(n, Ordering::Relaxed);
             if n > 0 && !marked_live {
                 marked_live = true;
                 claim.proven_live.store(true, Ordering::Release);
@@ -3422,6 +3701,7 @@ Content-Length: {}\r\n\
             reconnects: AtomicU32::new(0),
             window_bytes: AtomicU64::new(0),
             dirty_bytes: AtomicU64::new(0),
+            received: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             window: Mutex::new(SpeedWindow {
                 start: Instant::now(),
@@ -3433,6 +3713,7 @@ Content-Length: {}\r\n\
                 ..Default::default()
             }),
             route_lock: tokio::sync::Mutex::new(()),
+            identity: Mutex::default(),
         });
         let task = WorkerTask {
             worker_slot: 0,

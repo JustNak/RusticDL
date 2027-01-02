@@ -240,6 +240,7 @@ struct Hops {
     reasks: u32,
     /// The redirector answered a second visit without redirecting.
     single_use: bool,
+    reasked: bool,
     /// Since when the latest request waits for headers.
     asked_at: Option<tokio::time::Instant>,
 }
@@ -265,6 +266,11 @@ impl HopTrace {
 
     fn followed(&self) -> u32 {
         self.with(|hops| hops.followed)
+    }
+
+    /// The latest request already asked the redirector about this refusal.
+    pub(crate) fn reasked(&self) -> bool {
+        self.with(|hops| hops.reasked)
     }
 
     /// `None` while the latest request followed no redirect.
@@ -352,6 +358,7 @@ async fn choose_start(
         hops.target = None;
         hops.followed = 0;
         hops.asked_at = None;
+        hops.reasked = false;
         if hops.kept.as_deref() != Some(req.url) {
             hops.kept = None;
             hops.drops = 0;
@@ -381,6 +388,7 @@ async fn settle(
     let expired = may_have_expired(&result)
         && trace.with(|hops| hops.followed == 0 && hops.kept.as_deref() == Some(req.url));
     if expired && req.url != root {
+        trace.with(|hops| hops.reasked = true);
         if let Some(fresh) = ask_again(req, root, trace).await? {
             let again = FetchRequest { url: root, ..*req };
             result = follow_charged(again, Some(fresh), charge.take(), Some(trace)).await;
@@ -877,7 +885,7 @@ pub(crate) fn build_download_request(
             url,
             handoff_auth,
         ),
-        existing_bytes,
+        existing_bytes > 0,
         validators,
     )
 }
@@ -996,10 +1004,10 @@ the host or copy the browser's final download URL."
 
 fn apply_if_range(
     mut request: reqwest::RequestBuilder,
-    start: u64,
+    ranged: bool,
     validators: &ContentValidators,
 ) -> reqwest::RequestBuilder {
-    if start > 0 {
+    if ranged {
         if let Some(if_range) = if_range_header_value(validators) {
             if let Ok(value) = reqwest::header::HeaderValue::from_str(if_range) {
                 request = request.header(IF_RANGE, value);
@@ -1072,10 +1080,12 @@ async fn send_transfer_get(
     control: &AtomicU8,
     header_timeout: Duration,
 ) -> Result<reqwest::Response, DownloadError> {
+    // A closed range from byte 0 is a segment like any other.
+    let ranged = !matches!(range, RangeSpec::Open { start: 0 });
     let primary = send_with_header_stall(
         apply_if_range(
             build_transfer_request(client, range_kind(range), job_url, url, handoff),
-            range.start(),
+            ranged,
             validators,
         ),
         control,
@@ -1093,7 +1103,7 @@ async fn send_transfer_get(
             match send_with_header_stall(
                 apply_if_range(
                     build_transfer_request(client, range_kind(range), job_url, url, handoff),
-                    range.start(),
+                    ranged,
                     validators,
                 )
                 .version(Version::HTTP_3),

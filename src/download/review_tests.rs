@@ -6,8 +6,11 @@ use crate::download::engine::{spawn_engine, EngineCommand, EngineEvent};
 use crate::download::fetch::send_following_redirects;
 use crate::download::handoff::OriginHandoffAuth;
 use crate::download::job::JobState;
+use crate::download::segment::{Segment, SegmentMap};
 
 const SIGNED: &str = "/file.bin?sig=1";
+const LM1: &str = "Mon, 01 Jan 2024 00:00:00 GMT";
+const LM2: &str = "Tue, 02 Jan 2024 00:00:00 GMT";
 
 fn other_version(body: &[u8]) -> Arc<Vec<u8>> {
     Arc::new(body.iter().map(|b| b ^ 0x5a).collect())
@@ -48,6 +51,46 @@ fn assert_requests(srv: &Server, want: usize) {
 fn assert_bytes(path: &std::path::Path, want: &[u8]) {
     let got = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     assert_eq!(sha256_hex(&got), sha256_hex(want), "{}", path.display());
+}
+
+/// A resumed job over explicit segment lengths. `done[i]` bytes of segment
+/// `i` are on disk.
+fn resumed_with(fx: &Fixture, url: String, body: &[u8], lens: &[usize], done: &[usize]) -> Job {
+    let mut part = vec![0u8; body.len()];
+    let mut segments = Vec::new();
+    let mut start = 0;
+    for (i, &len) in lens.iter().enumerate() {
+        let written = done.get(i).copied().unwrap_or(0);
+        part[start..start + written].copy_from_slice(&body[start..start + written]);
+        segments.push(Segment {
+            index: i as u32,
+            start: start as u64,
+            end: (start + len - 1) as u64,
+            written: written as u64,
+            state: if written == len {
+                SegmentState::Completed
+            } else {
+                SegmentState::Pending
+            },
+        });
+        start += len;
+    }
+    assert_eq!(start, body.len());
+    std::fs::write(fx.temp(), part).unwrap();
+    let map = SegmentMap {
+        total_bytes: body.len() as u64,
+        segment_count: segments.len() as u32,
+        segments,
+        preallocated: true,
+    };
+    let mut job = fx.job(url);
+    job.total_bytes = body.len() as u64;
+    job.validators.expected_size = Some(body.len() as u64);
+    job.transfer_format_version = 1;
+    job.resume_supported = true;
+    job.downloaded_bytes = map.written_sum();
+    job.segment_map = Some(map);
+    job
 }
 
 // ---- H1 ----
@@ -208,6 +251,161 @@ async fn h1_independent_transfers_same_disposition_name() {
     assert_requests(&srv, 4);
 }
 
+// ---- H2 ----
+
+fn etag(tag: &str) -> String {
+    format!("ETag: {tag}\r\n")
+}
+
+fn modified(date: &str) -> String {
+    format!("Last-Modified: {date}\r\n")
+}
+
+fn store(job: &mut Job, header: &str) {
+    let (name, value) = header.trim().split_once(": ").unwrap();
+    if name == "ETag" {
+        job.validators.etag = Some(value.into());
+    } else {
+        job.validators.last_modified = Some(value.into());
+    }
+}
+
+fn versioned(headers: &str, body: &Arc<Vec<u8>>) -> Serve {
+    Serve {
+        headers: headers.into(),
+        body: Some(body.clone()),
+        ..Default::default()
+    }
+}
+
+async fn assert_rejected(fx: &Fixture, ctx: TransferContext, part: &[u8]) {
+    let err = run(ctx, 15).await.expect_err("mixed versions must fail");
+    assert_eq!(err.category, FailureCategory::Resume, "{err:?}");
+    assert!(!fx.target().exists());
+    assert_bytes(&fx.temp(), part);
+}
+
+async fn resume_changed(old: String, new: String) {
+    let v1 = payload(2 * MIB);
+    let v2 = other_version(&v1);
+    let srv = server(v2.clone(), move |_| Reply::Serve(versioned(&new, &v2))).await;
+    let fx = Fixture::new();
+    let mut job = fx.resumed(srv.url(SIGNED), &v1, 2, 1);
+    store(&mut job, &old);
+    let part = std::fs::read(fx.temp()).unwrap();
+    assert_rejected(&fx, fx.ctx(job, None, workers(1)), &part).await;
+    assert_requests(&srv, 1);
+}
+
+/// No stored identity: the first body sets it and the next one disagrees.
+async fn segment_changed(old: String, new: String) {
+    let v1 = payload(3 * MIB);
+    let v2 = other_version(&v1);
+    let a = v1.clone();
+    let srv = server(v1.clone(), move |r| {
+        Reply::Serve(if r.start() >= 2 * MIB {
+            versioned(&new, &v2)
+        } else {
+            versioned(&old, &a)
+        })
+    })
+    .await;
+    let fx = Fixture::new();
+    let job = fx.resumed(srv.url(SIGNED), &v1, 3, 1);
+    let mut part = v1.to_vec();
+    part[2 * MIB..].fill(0);
+    assert_rejected(&fx, fx.ctx(job, None, workers(1)), &part).await;
+    assert_requests(&srv, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_weak_etag_change_on_resume_is_rejected() {
+    resume_changed(etag("W/\"a\""), etag("W/\"b\"")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_weak_etag_change_mid_transfer_is_rejected() {
+    segment_changed(etag("W/\"a\""), etag("W/\"b\"")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_last_modified_change_on_resume_is_rejected() {
+    resume_changed(modified(LM1), modified(LM2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_last_modified_change_mid_transfer_is_rejected() {
+    segment_changed(modified(LM1), modified(LM2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_sibling_with_other_weak_etag_is_not_mixed() {
+    let v1 = payload(2 * MIB);
+    let v2 = other_version(&v1);
+    let a = v1.clone();
+    let srv = server(v1.clone(), move |r| {
+        Reply::Serve(if r.range.is_some() {
+            versioned(&etag("W/\"b\""), &v2)
+        } else {
+            versioned(&etag("W/\"a\""), &a)
+        })
+    })
+    .await;
+    let fx = Fixture::new();
+    complete(fx.ctx(fx.job(srv.url(SIGNED)), handoff(), workers(2)), 15).await;
+    fx.assert_file(&v1);
+    assert_requests(&srv, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_refresh_to_same_size_other_version_is_rejected() {
+    for (old, new) in [
+        (etag("W/\"a\""), etag("W/\"b\"")),
+        (modified(LM1), modified(LM2)),
+    ] {
+        let v1 = payload(2 * MIB);
+        let v2 = other_version(&v1);
+        let a = v1.clone();
+        let (minted, used) = (counter(), counter());
+        let srv = server(v1.clone(), move |r| match r.path.as_str() {
+            "/go?sig=1" => redirect(&format!("/cdn/{}", minted())),
+            "/cdn/0" if used() == 0 => Reply::Serve(Serve {
+                cut: Some(256 * KIB),
+                ..versioned(&old, &a)
+            }),
+            "/cdn/0" => status("403 Forbidden"),
+            _ => Reply::Serve(versioned(&new, &v2)),
+        })
+        .await;
+        let fx = Fixture::new();
+        let job = fx.resumed(srv.url("/go?sig=1"), &v1, 2, 1);
+        let mut part = v1.to_vec();
+        part[MIB + 256 * KIB..].fill(0);
+        assert_rejected(&fx, fx.ctx(job, None, workers(1)), &part).await;
+        assert_requests(&srv, 5);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_resumed_segment_at_offset_zero_sends_if_range() {
+    let v1 = payload(2 * MIB);
+    let v2 = other_version(&v1);
+    // This server honors If-Range and omits validators from its answers.
+    let srv = server(v2, |r| {
+        Reply::Serve(Serve {
+            ignore_range: r.header("if-range").is_some_and(|v| v != "\"b\""),
+            ..Default::default()
+        })
+    })
+    .await;
+    let fx = Fixture::new();
+    let mut job = resumed_with(&fx, srv.url(SIGNED), &v1, &[MIB, MIB], &[0, MIB]);
+    store(&mut job, &etag("\"a\""));
+    let part = std::fs::read(fx.temp()).unwrap();
+    assert_rejected(&fx, fx.ctx(job, None, workers(1)), &part).await;
+    assert_requests(&srv, 1);
+}
+
 // ---- M4 ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -284,6 +482,42 @@ async fn m9_transient_429_on_sibling_stays_parallel() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m9_transient_drop_on_sibling_stays_parallel() {
     transient_start(1, || Reply::Drop).await;
+}
+
+// ---- M10 ----
+
+async fn flaky_refresh(fault: fn() -> Reply) {
+    let body = payload(2 * MIB);
+    let (go, used) = (counter(), counter());
+    let srv = server(body.clone(), move |r| match r.path.as_str() {
+        "/go?sig=1" => match go() {
+            0 => redirect("/cdn/0"),
+            1 => fault(),
+            _ => redirect("/cdn/1"),
+        },
+        "/cdn/0" if used() == 0 => Reply::Serve(Serve {
+            cut: Some(256 * KIB),
+            ..Default::default()
+        }),
+        "/cdn/0" => status("403 Forbidden"),
+        _ => serve(),
+    })
+    .await;
+    let fx = Fixture::new();
+    let job = fx.resumed(srv.url("/go?sig=1"), &body, 2, 1);
+    complete(fx.ctx(job, None, workers(1)), 15).await;
+    fx.assert_file(&body);
+    assert_requests(&srv, 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m10_refresh_retries_transient_503() {
+    flaky_refresh(|| status("503 Service Unavailable")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m10_refresh_retries_dropped_connection() {
+    flaky_refresh(|| Reply::Drop).await;
 }
 
 // ---- M11 ----
@@ -609,4 +843,46 @@ async fn l1_multi_budget_follows_redirect_target() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l1_single_budget_follows_redirect_target() {
     shared_target_peak(true).await;
+}
+
+// ---- L2 ----
+
+// APFS may allocate the gap, so only Linux is sure to report the hole.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l2_mid_file_hole_is_downloaded_again() {
+    use std::os::unix::fs::FileExt;
+    let body = payload(4 * MIB);
+    let srv = server(body.clone(), |_| serve()).await;
+    let fx = Fixture::new();
+    let job = resumed_with(&fx, srv.url(SIGNED), &body, &[MIB; 4], &[MIB, MIB, MIB, 0]);
+    // Segment 1 is a hole between two written segments.
+    let file = std::fs::File::create(fx.temp()).unwrap();
+    file.set_len(body.len() as u64).unwrap();
+    file.write_all_at(&body[..MIB], 0).unwrap();
+    file.write_all_at(&body[2 * MIB..3 * MIB], 2 * MIB as u64)
+        .unwrap();
+    drop(file);
+    complete(fx.ctx(job, None, workers(1)), 15).await;
+    fx.assert_file(&body);
+    assert_requests(&srv, 2);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l2_stat_error_is_reported_before_any_request() {
+    let body = payload(2 * MIB);
+    let srv = server(body.clone(), |_| serve()).await;
+    let fx = Fixture::new();
+    let mut job = fx.resumed(srv.url(SIGNED), &body, 2, 1);
+    let part = std::fs::read(fx.temp()).unwrap();
+    // A path through a regular file fails with ENOTDIR.
+    job.temp_path = fx.temp().join("inner.part");
+    let err = run(fx.ctx(job, None, workers(1)), 15)
+        .await
+        .expect_err("stat error ignored");
+    assert_eq!(err.category, FailureCategory::Disk);
+    assert!(err.message.contains("inspect"), "{}", err.message);
+    assert_bytes(&fx.temp(), &part);
+    assert_requests(&srv, 0);
 }
