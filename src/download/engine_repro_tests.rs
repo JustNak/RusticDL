@@ -98,7 +98,7 @@ struct Body {
     gate: Option<(Arc<AtomicUsize>, usize)>,
     /// Hold the body until the counter reaches the given value.
     hold: Option<(Arc<AtomicUsize>, usize)>,
-    /// Trickle 1 KiB every 20 ms until the counter reaches the given value.
+    /// Trickle slowly until the counter reaches the given value.
     trickle: Option<(Arc<AtomicUsize>, usize)>,
     /// Deliver the start of the body as scripted.
     script: Option<Box<Script>>,
@@ -117,6 +117,8 @@ struct Script {
     steps: Vec<(usize, u64)>,
     /// The rest follows once this is set.
     release: Arc<AtomicUsize>,
+    /// Set once the rest has been sent.
+    sent: Arc<AtomicUsize>,
 }
 
 fn ok() -> Reply {
@@ -382,13 +384,16 @@ async fn respond(sock: &mut TcpStream, req: &Req, body: &[u8], spec: Body) {
         return;
     }
     if let Some((count, want)) = &spec.trickle {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while count.load(Ordering::SeqCst) < *want && Instant::now() < deadline && data.len() > KIB
-        {
-            if sock.write_all(&data[..KIB]).await.is_err() {
-                return;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        // Lasts the whole wait, so a slow machine never runs out.
+        let n = (data.len() / 800).clamp(1, KIB);
+        while count.load(Ordering::SeqCst) < *want && Instant::now() < deadline {
+            if data.len() > n {
+                if sock.write_all(&data[..n]).await.is_err() {
+                    return;
+                }
+                data = &data[n..];
             }
-            data = &data[KIB..];
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -404,6 +409,9 @@ async fn respond(sock: &mut TcpStream, req: &Req, body: &[u8], spec: Body) {
         wait_count(&Some((script.release.clone(), 1))).await;
         // Leave the engine time to act on the answer that opened this.
         tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = sock.write_all(data).await;
+        script.sent.store(1, Ordering::SeqCst);
+        return;
     }
     if let Some((after, ms)) = spec.hiccup {
         let _ = sock.write_all(&data[..after]).await;

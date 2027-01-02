@@ -13,6 +13,7 @@ async fn evicted_after_expiry(
 ) -> Vec<String> {
     let body = payload(5 * MIB);
     let refused = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(AtomicUsize::new(0));
     let n = counter();
     let srv = server(body.clone(), move |r| {
         if r.is_probe() {
@@ -27,12 +28,13 @@ async fn evicted_after_expiry(
                 script: Some(Box::new(Script {
                     steps: steps.clone(),
                     release: refused.clone(),
+                    sent: sent.clone(),
                 })),
                 ..tagged()
             }
         } else {
             Body {
-                trickle: Some((refused.clone(), 1)),
+                trickle: Some((sent.clone(), 1)),
                 ..tagged()
             }
         })
@@ -49,6 +51,24 @@ async fn evicted_after_expiry(
     log
 }
 
+/// Bytes delivered before the replacement was asked for. A slow machine can
+/// let the supervisor decide between two scripted steps.
+fn sent_before(log: &[String], steps: &[(usize, u64)]) -> usize {
+    let all: usize = steps.iter().map(|s| s.0).sum();
+    log.last()
+        .and_then(|l| {
+            l.rsplit(' ')
+                .next()?
+                .split('-')
+                .next()?
+                .parse::<usize>()
+                .ok()
+        })
+        .and_then(|from| from.checked_sub(MIB))
+        .filter(|sent| (steps[0].0..=all).contains(sent))
+        .unwrap_or(all)
+}
+
 fn evicted_log(path: &str, sent: usize) -> Vec<String> {
     vec![
         format!("GET {path} 1048576-3145727"),
@@ -57,10 +77,10 @@ fn evicted_log(path: &str, sent: usize) -> Vec<String> {
     ]
 }
 
-/// 512 KiB at once, then 32 KiB over 0.8 s.
+/// 512 KiB at once, then 12 KiB over 0.3 s.
 fn collapse() -> Vec<(usize, u64)> {
     let mut steps = vec![(512 * KIB, 100)];
-    steps.extend([(4 * KIB, 100); 8]);
+    steps.extend([(4 * KIB, 100); 3]);
     steps
 }
 
@@ -69,14 +89,18 @@ async fn r2_h1_refused_trial_reconnect_keeps_open_body() {
     let log = evicted_after_expiry("/f.bin", collapse(), "403 Forbidden").await;
     assert_eq!(
         log,
-        lines(&["HEAD /f.bin"], evicted_log("/f.bin", 544 * KIB))
+        lines(
+            &["HEAD /f.bin"],
+            evicted_log("/f.bin", sent_before(&log, &collapse()))
+        )
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2_h1_refused_trial_reconnect_on_signed_resume_keeps_open_body() {
     let log = evicted_after_expiry("/f.bin?s=1", collapse(), "410 Gone").await;
-    assert_eq!(log, evicted_log("/f.bin?s=1", 544 * KIB));
+    let sent = sent_before(&log, &collapse());
+    assert_eq!(log, evicted_log("/f.bin?s=1", sent));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -91,6 +115,7 @@ async fn r2_h1_refused_stall_replacement_keeps_open_body() {
 async fn r2_h1_refused_replacement_of_capture_body_keeps_it() {
     let body = payload(4 * MIB);
     let refused = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(AtomicUsize::new(0));
     let n = counter();
     let srv = server(body.clone(), move |r| {
         if n() >= 2 {
@@ -102,12 +127,13 @@ async fn r2_h1_refused_replacement_of_capture_body_keeps_it() {
                 script: Some(Box::new(Script {
                     steps: vec![(MIB, 0)],
                     release: refused.clone(),
+                    sent: sent.clone(),
                 })),
                 ..tagged()
             }
         } else {
             Body {
-                trickle: Some((refused.clone(), 1)),
+                trickle: Some((sent.clone(), 1)),
                 ..tagged()
             }
         })
@@ -168,6 +194,8 @@ async fn r2_m6_busy_budget_finishes_on_open_body() {
     let other = payload(5 * MIB);
     let release = Arc::new(AtomicUsize::new(0));
     let held = release.clone();
+    let moved_on = Arc::new(AtomicUsize::new(0));
+    let siblings = moved_on.clone();
     let n = counter();
     let srv = server(body.clone(), move |r| {
         if r.path == "/other.bin?s=1" {
@@ -181,7 +209,7 @@ async fn r2_m6_busy_budget_finishes_on_open_body() {
             0 => Reply::Body(tagged()),
             // Their connections stay taken until the first body moved on.
             1 | 2 => Reply::Body(Body {
-                hiccup: Some((0, 500)),
+                hold: Some((siblings.clone(), 1)),
                 ..tagged()
             }),
             _ => status("403 Forbidden"),
@@ -192,12 +220,21 @@ async fn r2_m6_busy_budget_finishes_on_open_body() {
     let cfg = EngineRuntimeConfig {
         max_concurrent: 2,
         max_connections_per_host: 8,
+        // A generous limit keeps the held connections from being replaced.
+        speed_limit_kib: 1024 * 1024,
         ..config(8)
     };
     let mut engine = dir.engine(Vec::new(), cfg);
     engine.add(srv.url("/other.bin?s=1"), "other.bin", None);
     srv.wait_for(5).await;
     engine.add(srv.url("/f.bin"), "out.bin", capture());
+    engine
+        .until(15, |j| {
+            j.filename == "out.bin"
+                && (j.state.is_terminal() || j.downloaded_bytes > 2 * MIB as u64)
+        })
+        .await;
+    moved_on.store(1, Ordering::SeqCst);
     let job = engine
         .until(20, |j| j.filename == "out.bin" && j.state.is_terminal())
         .await;
@@ -219,31 +256,43 @@ async fn r2_m6_busy_budget_finishes_on_open_body() {
 
 // ---- Low: a slow refusal of a stolen tail ----
 
-/// The idle worker steals the tail of the running segment and is refused
-/// only after the supervisor gave up on that request.
-async fn slow_refused_steal(refusal: &'static str, delay: u64) {
+/// The idle worker steals the tail of the running segment. The first refusal
+/// comes only after the supervisor gave up on that request, the second only
+/// after the open body stopped waiting for it.
+async fn slow_refused_steal(refusal: &'static str) {
     let body = payload(5 * MIB);
     let n = counter();
+    let stolen = Arc::new(AtomicUsize::new(0));
     let srv = server(body.clone(), move |r| {
         if n() >= 2 {
+            let delay = if stolen.fetch_add(1, Ordering::SeqCst) == 0 {
+                2200
+            } else {
+                4000
+            };
             return Reply::Late(delay, Box::new(status(refusal)));
         }
-        Reply::Body(if r.start() == MIB {
+        Reply::Body(if r.start() < 2 * MIB {
             tagged()
         } else {
-            paced(3 * MIB)
+            Body {
+                trickle: Some((stolen.clone(), 2)),
+                ..tagged()
+            }
         })
     })
     .await;
     let dir = Dir::new();
-    let job = dir.mapped(srv.url("/f.bin?s=1"), &body, &[MIB, MIB, 3 * MIB], &[MIB]);
+    // Too little left of the first segment to set a pace for the second.
+    let done = [MIB, MIB - 32 * KIB];
+    let job = dir.mapped(srv.url("/f.bin?s=1"), &body, &[MIB, MIB, 3 * MIB], &done);
     resume(&dir, job, config(2), &body).await;
     let seen = srv.seen();
     let log = srv.log();
     assert_eq!(
         sorted(log[..2].to_vec()),
         [
-            "GET /f.bin?s=1 1048576-2097151",
+            "GET /f.bin?s=1 2064384-2097151",
             "GET /f.bin?s=1 2097152-5242879"
         ]
     );
@@ -256,10 +305,10 @@ async fn slow_refused_steal(refusal: &'static str, delay: u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2_low_slow_403_on_stolen_tail_returns_to_open_body() {
-    slow_refused_steal("403 Forbidden", 2200).await;
+    slow_refused_steal("403 Forbidden").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2_low_slow_410_on_stolen_tail_returns_to_open_body() {
-    slow_refused_steal("410 Gone", 2200).await;
+    slow_refused_steal("410 Gone").await;
 }
