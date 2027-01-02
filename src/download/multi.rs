@@ -13,9 +13,9 @@ use super::context::TransferContext;
 use super::direct::PrimedSegment;
 use super::eta::EtaSmoother;
 use super::fetch::{
-    classify_segment_status, continue_redirect, control_outcome, etags_differ, fetch_charged,
-    last_modified_differs, present, sleep_interruptible, Charge, FetchOutcome, FetchRequest,
-    RangeSpec, RangeStatus, STALL_TIMEOUT,
+    classify_segment_status, control_outcome, etags_differ, fetch_charged, fetch_hedged,
+    fetch_traced, last_modified_differs, present, sleep_interruptible, Charge, FetchOutcome,
+    FetchRequest, HopTrace, RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{ensure_parent_directory, is_untracked_preallocate_hole, metadata_len};
 use super::http::{
@@ -1133,7 +1133,8 @@ async fn run_segment_workers(
         route: Mutex::new(Route {
             url: ctx.resolved_url.clone(),
             since: Some(Instant::now()),
-            unresolved: ctx.direct.wanted && ctx.resolved_url == ctx.job.url,
+            // Also when a probe was redirected: its target may redirect again.
+            unresolved: ctx.direct.wanted,
             ..Default::default()
         }),
         route_lock: tokio::sync::Mutex::new(()),
@@ -1210,7 +1211,12 @@ async fn run_segment_workers(
             budget: ctx.conn_budget.clone(),
             writer: writer.clone(),
             shared: shared.clone(),
-            validators: ctx.job.validators.clone(),
+            // An ETag stored before any size leaves `expected_size` empty.
+            // Every segment must still come from a file of the map's size.
+            validators: ContentValidators {
+                expected_size: Some(map.total_bytes),
+                ..ctx.job.validators.clone()
+            },
             primed: primed.get_mut(worker_slot).and_then(Option::take),
         };
         set.spawn(async move { run_worker(client, task).await });
@@ -1514,36 +1520,41 @@ async fn send_segment(
     range: RangeSpec,
     follow: Follow,
 ) -> Result<FetchOutcome, DownloadError> {
+    send_segment_traced(client, task, url, range, follow, &HopTrace::default()).await
+}
+
+async fn send_segment_traced(
+    client: &reqwest::Client,
+    task: &mut WorkerTask,
+    url: &str,
+    range: RangeSpec,
+    follow: Follow,
+    trace: &HopTrace,
+) -> Result<FetchOutcome, DownloadError> {
     let mut permit = task.permit.take();
     let budget = task.budget.clone();
     let validators = lock(&task.shared.identity).clone();
-    let charge = Some(Charge {
+    let request = segment_request(client, task, url, range, &validators, true);
+    let charge = Charge {
         budget: &budget,
         permit: &mut permit,
-    });
+    };
     let result = match follow {
-        Follow::Yes => {
-            fetch_charged(
-                segment_request(client, task, url, range, &validators, true),
-                charge,
-            )
-            .await
-        }
-        Follow::From(redirect) => {
-            continue_redirect(
-                segment_request(client, task, url, range, &validators, true),
-                *redirect,
-                charge,
-            )
-            .await
-        }
+        Follow::Yes => fetch_traced(request, None, Some(charge), trace).await,
+        Follow::Hedged => fetch_hedged(request, charge, trace, RESOLVE_HEDGE_AFTER).await,
+        Follow::From(redirect) => fetch_traced(request, Some(*redirect), Some(charge), trace).await,
     };
     task.permit = permit;
     result
 }
 
+/// How long the request that resolves the route for every worker may go
+/// unanswered before a second one is sent alongside it.
+const RESOLVE_HEDGE_AFTER: Duration = Duration::from_secs(2);
+
 enum Follow {
     Yes,
+    Hedged,
     From(Box<reqwest::Response>),
 }
 
@@ -1586,10 +1597,14 @@ async fn fetch_segment(
         let _resolving = shared.route_lock.lock().await;
         if lock(&shared.route).unresolved {
             let (url, _) = current_route(&shared);
-            let outcome = send_segment(client, task, &url, range, Follow::Yes).await?;
+            let trace = HopTrace::default();
+            let result =
+                send_segment_traced(client, task, &url, range, Follow::Hedged, &trace).await;
+            keep_reached_hop(&shared, &trace, &result);
+            let outcome = result?;
             let mut route = lock(&shared.route);
             if accepts(task, &outcome, start, end) {
-                if outcome.final_url != url {
+                if outcome.final_url != url || url != task.job_url {
                     publish_route(&mut route, outcome.final_url.clone());
                 }
                 route.unresolved = false;
@@ -1626,12 +1641,35 @@ async fn fetch_segment(
         return Ok(Fetched::Rerouted);
     }
     let follow = Follow::From(Box::new(outcome.response));
-    let resolved = send_segment(client, task, &url, range, follow).await?;
+    let trace = HopTrace::default();
+    let result = send_segment_traced(client, task, &url, range, follow, &trace).await;
+    keep_reached_hop(&shared, &trace, &result);
+    let resolved = result?;
     let mut route = lock(&shared.route);
     if accepts(task, &resolved, start, end) && resolved.final_url != url {
         publish_route(&mut route, resolved.final_url.clone());
     }
     Ok(Fetched::Got(Box::new(resolved), route.generation))
+}
+
+/// A redirect target failed for a moment. The redirector before it may work
+/// only once, so the next attempt starts at that target.
+fn keep_reached_hop(
+    shared: &SharedMulti,
+    trace: &HopTrace,
+    result: &Result<FetchOutcome, DownloadError>,
+) {
+    let transient = match result {
+        Ok(outcome) => is_transient(&outcome.status),
+        Err(error) => error.retryable,
+    };
+    if let (true, Some(target)) = (transient, trace.target()) {
+        let mut route = lock(&shared.route);
+        route.url = target;
+        route.generation += 1;
+        route.served = false;
+        route.unresolved = true;
+    }
 }
 
 fn is_transient(status: &RangeStatus) -> bool {
