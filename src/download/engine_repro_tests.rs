@@ -100,6 +100,8 @@ struct Body {
     hold: Option<(Arc<AtomicUsize>, usize)>,
     /// Trickle slowly until the counter reaches the given value.
     trickle: Option<(Arc<AtomicUsize>, usize)>,
+    /// Stop trickling, without closing, once this counter is set.
+    hush: Option<Arc<AtomicUsize>>,
     /// Deliver the start of the body as scripted.
     script: Option<Box<Script>>,
     /// Answer with a 206 whose total is `*`.
@@ -388,7 +390,11 @@ async fn respond(sock: &mut TcpStream, req: &Req, body: &[u8], spec: Body) {
         // Lasts the whole wait, so a slow machine never runs out.
         let n = (data.len() / 800).clamp(1, KIB);
         while count.load(Ordering::SeqCst) < *want && Instant::now() < deadline {
-            if data.len() > n {
+            let hushed = spec
+                .hush
+                .as_ref()
+                .is_some_and(|h| h.load(Ordering::SeqCst) > 0);
+            if data.len() > n && !hushed {
                 if sock.write_all(&data[..n]).await.is_err() {
                     return;
                 }

@@ -20,7 +20,7 @@ use super::engine::EngineRuntimeConfig;
 use super::eta::EtaSmoother;
 use super::fetch::{
     content_range_size_mismatch, fetch_traced, missing_content_range_error, sleep_interruptible,
-    Charge, FetchRequest, HopTrace, RangeSpec, RangeStatus, STALL_TIMEOUT,
+    Charge, FetchRequest, RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{
     clear_rejected_partial, ensure_parent_directory, metadata_len, move_to_final_path,
@@ -217,7 +217,7 @@ pub async fn run_http_download_with_ctx(
             return Ok(outcome);
         }
 
-        let trace = HopTrace::default();
+        let trace = ctx.direct.trace.clone();
         let fetch_result = match opened.take() {
             Some(result) => result,
             None => {
@@ -295,6 +295,7 @@ pub async fn run_http_download_with_ctx(
         // A redirect target that served bytes and now refuses has usually
         // expired. Ask the original URL for a fresh one.
         let expired_target = current_url != job_url
+            && !trace.reasked()
             && existing_bytes > 0
             && redirect_refreshes < MAX_REDIRECT_REFRESHES
             && matches!(
@@ -768,15 +769,21 @@ pub async fn run_http_download_with_ctx(
                 content_length_size_mismatch(http_status, announced_length, expected_size)
             });
             if let Some((actual, expected)) = mismatch {
-                if existing_bytes == 0
-                    && expected == head_size
-                    && actual > 0
-                    && current_url == job_url
-                {
-                    let confirmed = if range_total.is_some() {
+                use super::preflight::SizeCheck;
+                // With no bytes on disk, a size an earlier attempt stored
+                // under the same identity is no better than this HEAD's.
+                let same_identity = expected == head_size
+                    || !resume_identity_mismatch(
+                        &validators,
+                        &content_validators_from_headers(response.headers(), 0),
+                    );
+                if existing_bytes == 0 && same_identity && actual > 0 && current_url == job_url {
+                    let checked = if range_total.is_some() {
                         match range_status {
-                            RangeStatus::Partial { end, .. } if end < actual => range_total,
-                            _ => None,
+                            RangeStatus::Partial { end, .. } if end < actual => {
+                                SizeCheck::Total(actual)
+                            }
+                            _ => SizeCheck::NoTotal,
                         }
                     } else {
                         super::preflight::confirm_total_with_range(
@@ -791,7 +798,16 @@ pub async fn run_http_download_with_ctx(
                     if let Some(outcome) = control_outcome(&control) {
                         return Ok(outcome);
                     }
-                    if confirmed == Some(actual) {
+                    if checked == SizeCheck::Unanswered {
+                        return Err(download_error(
+                            FailureCategory::Network,
+                            format!(
+                                "Could not confirm the file size ({actual} bytes vs {expected} from HEAD). Try again."
+                            ),
+                            true,
+                        ));
+                    }
+                    if checked == SizeCheck::Total(actual) {
                         expected_size = Some(actual);
                         validators = content_validators_from_headers(response.headers(), actual);
                         ctx.job.total_bytes = actual;
@@ -1950,8 +1966,11 @@ pub(crate) async fn apply_preflight(
                     &ctx.control,
                 )
                 .await;
-                if confirmed == Some(stored) {
-                    info.total_bytes = Some(stored);
+                // Only a definite answer lets HEAD replace the stored size.
+                match confirmed {
+                    super::preflight::SizeCheck::Total(total) if total != stored => {}
+                    super::preflight::SizeCheck::NoTotal => {}
+                    _ => info.total_bytes = Some(stored),
                 }
             }
         }
