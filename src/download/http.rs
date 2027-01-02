@@ -20,7 +20,7 @@ use super::engine::EngineRuntimeConfig;
 use super::eta::EtaSmoother;
 use super::fetch::{
     content_range_size_mismatch, fetch_traced, missing_content_range_error, sleep_interruptible,
-    Charge, FetchRequest, HopTrace, RangeSpec, RangeStatus, STALL_TIMEOUT,
+    Charge, FetchRequest, RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{
     clear_rejected_partial, ensure_parent_directory, metadata_len, move_to_final_path,
@@ -214,7 +214,7 @@ pub async fn run_http_download_with_ctx(
             return Ok(outcome);
         }
 
-        let trace = HopTrace::default();
+        let trace = ctx.direct.trace.clone();
         let fetch_result = match opened.take() {
             Some(result) => result,
             None => {

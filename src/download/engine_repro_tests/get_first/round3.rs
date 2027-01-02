@@ -1,0 +1,426 @@
+//! Fixes for the retry target policy, the second request on resume, and
+//! interrupted size checks.
+
+use super::*;
+
+const BUSY: &str = "503 Service Unavailable";
+const RESUMED: &str = "1310720-2097151";
+
+fn busy() -> Reply {
+    status(BUSY)
+}
+
+fn paths(srv: &Server) -> Vec<String> {
+    srv.seen().into_iter().map(|r| r.path).collect()
+}
+
+fn get(path: &str, range: &str) -> String {
+    format!("GET {path} {range}")
+}
+
+/// A multi-segment job with one open segment, `1310720-2097151`.
+fn one_open_segment(dir: &Dir, url: String, body: &[u8]) -> Job {
+    dir.mapped(url, body, &[MIB, MIB], &[MIB, 256 * KIB])
+}
+
+// ---- Retry target: a dead mirror behind a reusable redirector ----
+
+/// `/go` sends its first visitor to a mirror that drops every connection and
+/// every later one to a working mirror.
+async fn dead_mirror(body: Arc<Vec<u8>>) -> Server {
+    let go = counter();
+    server(body, move |r| {
+        if r.path.starts_with("/go") {
+            return redirect(if go() == 0 { "/bad/f.bin" } else { "/ok/f.bin" });
+        }
+        if r.path == "/bad/f.bin" {
+            Reply::Drop
+        } else {
+            ok()
+        }
+    })
+    .await
+}
+
+async fn left_dead_mirror(
+    path: &str,
+    auth: Option<HandoffAuth>,
+    cfg: EngineRuntimeConfig,
+    size: usize,
+) -> Vec<String> {
+    let body = payload(size);
+    let srv = dead_mirror(body.clone()).await;
+    let dir = Dir::new();
+    let mut engine = dir.engine(Vec::new(), cfg);
+    engine.add(srv.url(path), "out.bin", auth);
+    engine.completed(10, &body).await;
+    srv.log()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n1_first_get_leaves_dead_mirror() {
+    let log = left_dead_mirror("/go?s=1", None, config(2), 2 * MIB).await;
+    assert_eq!(
+        log,
+        [
+            "GET /go?s=1",
+            "GET /bad/f.bin",
+            "GET /bad/f.bin",
+            "GET /go?s=1",
+            "GET /ok/f.bin",
+            "GET /ok/f.bin 1048576-2097151",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n1_capture_leaves_dead_mirror() {
+    let log = left_dead_mirror("/go", capture(), config(2), 256 * KIB).await;
+    assert_eq!(
+        log,
+        [
+            "GET /go",
+            "GET /bad/f.bin",
+            "GET /bad/f.bin",
+            "GET /go",
+            "GET /ok/f.bin",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n1_single_stream_leaves_dead_mirror() {
+    let log = left_dead_mirror("/go?s=1", None, single(), 256 * KIB).await;
+    assert_eq!(
+        log,
+        [
+            "GET /go?s=1",
+            "GET /bad/f.bin",
+            "GET /bad/f.bin",
+            "GET /go?s=1",
+            "GET /ok/f.bin",
+        ]
+    );
+}
+
+/// HEAD spent the first redirect, so the GET starts at the dead mirror.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n1_probed_redirect_leaves_dead_mirror() {
+    let log = left_dead_mirror("/go", None, single(), 256 * KIB).await;
+    assert_eq!(
+        log,
+        [
+            "HEAD /go",
+            "GET /bad/f.bin",
+            "GET /bad/f.bin",
+            "GET /go",
+            "GET /ok/f.bin",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n1_single_resume_leaves_dead_mirror() {
+    let body = payload(512 * KIB);
+    let srv = dead_mirror(body.clone()).await;
+    let dir = Dir::new();
+    let job = dir.partial(srv.url("/go?s=1"), &body, 128 * KIB);
+    let mut engine = dir.engine(vec![job], single());
+    engine.completed(10, &body).await;
+    let want = [
+        "/go?s=1",
+        "/bad/f.bin",
+        "/bad/f.bin",
+        "/go?s=1",
+        "/ok/f.bin",
+    ];
+    assert_eq!(srv.log(), want.map(|p| get(p, "131072-")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n1_multi_resume_leaves_dead_mirror() {
+    let body = payload(2 * MIB);
+    let srv = dead_mirror(body.clone()).await;
+    let dir = Dir::new();
+    let job = one_open_segment(&dir, srv.url("/go?s=1"), &body);
+    let mut engine = dir.engine(vec![job], config(1));
+    engine.completed(10, &body).await;
+    let want = [
+        "/go?s=1",
+        "/bad/f.bin",
+        "/bad/f.bin",
+        "/go?s=1",
+        "/ok/f.bin",
+    ];
+    assert_eq!(srv.log(), want.map(|p| get(p, RESUMED)));
+}
+
+/// A mirror on a closed port refuses the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n1_refused_connection_leaves_dead_mirror() {
+    let body = payload(256 * KIB);
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("http://{}/f.bin", closed.local_addr().unwrap());
+    drop(closed);
+    let go = counter();
+    let srv = server(body.clone(), move |r| {
+        if r.path == "/go?s=1" {
+            return redirect(if go() == 0 { &dead } else { "/ok/f.bin" });
+        }
+        ok()
+    })
+    .await;
+    let dir = Dir::new();
+    let mut engine = dir.engine(Vec::new(), single());
+    engine.add(srv.url("/go?s=1"), "out.bin", None);
+    engine.completed(15, &body).await;
+    assert_eq!(srv.log(), ["GET /go?s=1", "GET /go?s=1", "GET /ok/f.bin"]);
+}
+
+/// `/go` redirects once and its target drops the first four connections.
+async fn one_time_four_drops(body: Arc<Vec<u8>>) -> Server {
+    let (go, target) = (counter(), counter());
+    server(body, move |r| match r.path.as_str() {
+        "/go?s=1" if go() == 0 => redirect("/cdn/f.bin"),
+        "/go?s=1" => status("410 Gone"),
+        _ if target() < 4 => Reply::Drop,
+        _ => ok(),
+    })
+    .await
+}
+
+const ASKED_ONCE_MORE: [&str; 7] = [
+    "/go?s=1",
+    "/cdn/f.bin",
+    "/cdn/f.bin",
+    "/go?s=1",
+    "/cdn/f.bin",
+    "/cdn/f.bin",
+    "/cdn/f.bin",
+];
+
+/// The one-time redirector is asked once more, proves single-use, and the
+/// target it gave is kept across the hand-over to the single-stream path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n1_one_time_redirector_is_asked_once_more_at_most() {
+    let body = payload(256 * KIB);
+    let srv = one_time_four_drops(body.clone()).await;
+    download(srv.url("/go?s=1"), None, config(2), &body).await;
+    assert_eq!(paths(&srv), ASKED_ONCE_MORE);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n1_one_time_redirector_on_resume_is_asked_once_more_at_most() {
+    let body = payload(2 * MIB);
+    let srv = one_time_four_drops(body.clone()).await;
+    let dir = Dir::new();
+    let job = one_open_segment(&dir, srv.url("/go?s=1"), &body);
+    resume(&dir, job, config(1), &body).await;
+    assert_eq!(srv.log(), ASKED_ONCE_MORE.map(|p| get(p, RESUMED)));
+}
+
+// ---- Retry target: a kept target that expired ----
+
+/// `/cdn/0` fails once and then refuses. `/go` mints a fresh target.
+async fn expired_while_kept(body: Arc<Vec<u8>>, reusable: bool) -> Server {
+    let (go, first) = (counter(), counter());
+    server(body, move |r| match r.path.as_str() {
+        "/go?s=1" => match go() {
+            0 => redirect("/cdn/0"),
+            n if reusable => redirect(&format!("/cdn/{n}")),
+            _ => status("410 Gone"),
+        },
+        "/cdn/0" if first() == 0 => busy(),
+        "/cdn/0" => status("403 Forbidden"),
+        _ => ok(),
+    })
+    .await
+}
+
+const REMINTED: [&str; 5] = ["/go?s=1", "/cdn/0", "/cdn/0", "/go?s=1", "/cdn/1"];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_kept_target_expired_asks_redirector() {
+    let body = payload(2 * MIB);
+    let srv = expired_while_kept(body.clone(), true).await;
+    download(srv.url("/go?s=1"), None, config(2), &body).await;
+    let mut want: Vec<String> = REMINTED.map(|p| format!("GET {p}")).into();
+    want.push("GET /cdn/1 1048576-2097151".into());
+    assert_eq!(srv.log(), want);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_kept_target_expired_on_single_stream_asks_redirector() {
+    let body = payload(256 * KIB);
+    let srv = expired_while_kept(body.clone(), true).await;
+    download(srv.url("/go?s=1"), None, single(), &body).await;
+    assert_eq!(paths(&srv), REMINTED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_kept_target_expired_on_resume_asks_redirector() {
+    let body = payload(2 * MIB);
+    let srv = expired_while_kept(body.clone(), true).await;
+    let dir = Dir::new();
+    let job = one_open_segment(&dir, srv.url("/go?s=1"), &body);
+    resume(&dir, job, config(1), &body).await;
+    assert_eq!(srv.log(), REMINTED.map(|p| get(p, RESUMED)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_kept_target_refusal_stands_behind_one_time_redirector() {
+    let body = payload(2 * MIB);
+    let srv = expired_while_kept(body.clone(), false).await;
+    let dir = Dir::new();
+    let job = one_open_segment(&dir, srv.url("/go?s=1"), &body);
+    let mut engine = dir.engine(vec![job], config(1));
+    let job = engine.finished(10).await;
+    assert_eq!(
+        (job.state, job.error.as_deref()),
+        (
+            JobState::Failed,
+            Some("Download failed with HTTP 403 Forbidden. Access denied — the link may require a browser session, cookies, or a fresh token.")
+        )
+    );
+    assert_eq!(paths(&srv), REMINTED[..4]);
+}
+
+// ---- Retry target: the sibling request and the retry without Range ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_sibling_503_retries_redirect_target() {
+    let body = payload(2 * MIB);
+    let (go, target) = (counter(), counter());
+    let srv = server(body.clone(), move |r| match r.path.as_str() {
+        "/go?s=1" if r.range.is_none() => ok(),
+        "/go?s=1" if go() == 0 => redirect("/cdn/f.bin"),
+        "/go?s=1" => status("410 Gone"),
+        _ if target() == 0 => busy(),
+        _ => ok(),
+    })
+    .await;
+    download(srv.url("/go?s=1"), None, config(2), &body).await;
+    let range = "1048576-2097151";
+    assert_eq!(
+        srv.log(),
+        [
+            "GET /go?s=1".to_string(),
+            get("/go?s=1", range),
+            get("/cdn/f.bin", range),
+            get("/cdn/f.bin", range),
+        ]
+    );
+}
+
+/// `/go?s=1` rejects `Range`, and its first answer without one is `fault`.
+async fn range_rejected_then(fault: &'static str, multi: bool) -> Vec<String> {
+    let body = payload(2 * MIB);
+    let plain = counter();
+    let srv = server(body.clone(), move |r| match r.path.as_str() {
+        "/go?s=1" if r.range.is_some() => status("400 Bad Request"),
+        "/go?s=1" if plain() == 0 => status(fault),
+        "/go?s=1" => redirect("/cdn/f.bin"),
+        _ => ok(),
+    })
+    .await;
+    let dir = Dir::new();
+    if multi {
+        let job = one_open_segment(&dir, srv.url("/go?s=1"), &body);
+        resume(&dir, job, config(1), &body).await;
+    } else {
+        let job = dir.partial(srv.url("/go?s=1"), &body, MIB);
+        resume(&dir, job, single(), &body).await;
+    }
+    srv.log()
+}
+
+fn rejected_then_log(range: &str) -> [String; 5] {
+    [
+        get("/go?s=1", range),
+        "GET /go?s=1".into(),
+        get("/go?s=1", range),
+        "GET /go?s=1".into(),
+        get("/cdn/f.bin", range),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_503_after_400_on_range_is_retried() {
+    let log = range_rejected_then(BUSY, true).await;
+    assert_eq!(log, rejected_then_log(RESUMED));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_429_after_400_on_range_is_retried_single() {
+    let log = range_rejected_then("429 Too Many Requests", false).await;
+    assert_eq!(log, rejected_then_log("1048576-"));
+}
+
+// ---- Retry target: what the second request on resume learned ----
+
+async fn overtaken(srv: &Server, path: &str, body: &[u8]) -> Vec<String> {
+    let dir = Dir::new();
+    let job = one_open_segment(&dir, srv.url(path), body);
+    let mut engine = dir.engine(vec![job], config(1));
+    engine.completed(12, body).await;
+    srv.log()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_second_request_keeps_its_target_after_503() {
+    let body = payload(2 * MIB);
+    let (go, target) = (counter(), counter());
+    let srv = server(body.clone(), move |r| match r.path.as_str() {
+        "/go?s=1" => match go() {
+            0 => Reply::Hang,
+            1 => redirect("/cdn/f.bin"),
+            _ => status("410 Gone"),
+        },
+        _ if target() == 0 => busy(),
+        _ => ok(),
+    })
+    .await;
+    let want = ["/go?s=1", "/go?s=1", "/cdn/f.bin", "/cdn/f.bin"];
+    assert_eq!(
+        overtaken(&srv, "/go?s=1", &body).await,
+        want.map(|p| get(p, RESUMED))
+    );
+}
+
+/// The first request is refused after the second one spent the redirect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_refused_first_request_yields_to_second_target() {
+    let body = payload(2 * MIB);
+    let (go, target) = (counter(), counter());
+    let srv = server(body.clone(), move |r| match r.path.as_str() {
+        "/go?s=1" => match go() {
+            0 => Reply::Late(3500, Box::new(status("410 Gone"))),
+            1 => redirect("/cdn/f.bin"),
+            _ => status("410 Gone"),
+        },
+        _ if target() == 0 => busy(),
+        _ => ok(),
+    })
+    .await;
+    let want = ["/go?s=1", "/go?s=1", "/cdn/f.bin", "/cdn/f.bin"];
+    assert_eq!(
+        overtaken(&srv, "/go?s=1", &body).await,
+        want.map(|p| get(p, RESUMED))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_503_on_second_request_is_retried() {
+    let body = payload(2 * MIB);
+    let n = counter();
+    let srv = server(body.clone(), move |_| match n() {
+        0 => Reply::Hang,
+        1 => busy(),
+        _ => ok(),
+    })
+    .await;
+    assert_eq!(
+        overtaken(&srv, "/f.bin?s=1", &body).await,
+        vec![get("/f.bin?s=1", RESUMED); 3]
+    );
+}
