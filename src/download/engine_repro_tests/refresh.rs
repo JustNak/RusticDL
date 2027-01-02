@@ -9,7 +9,7 @@ fn expiring(
     serve: impl Fn(usize, &Req) -> Reply + Send + Sync + 'static,
 ) -> impl Fn(&Req) -> Reply + Send + Sync + 'static {
     let minted = counter();
-    let used: Vec<_> = (0..8).map(|_| counter()).collect();
+    let used: Vec<_> = (0..32).map(|_| counter()).collect();
     move |r| {
         if r.path == "/go?s=1" {
             return redirect(&format!("/cdn/{}", minted()));
@@ -125,12 +125,13 @@ async fn quick_expiry(expired: &'static str, lives: usize) -> (Vec<String>, usiz
                     ..Default::default()
                 });
             }
-            if id == lives {
+            if id >= lives {
                 done.fetch_add(1, Ordering::SeqCst);
                 return ok();
             }
+            // A short slice, so the next request follows without a backoff.
             Reply::Body(Body {
-                cut: Some(16 * KIB),
+                cap: Some(16 * KIB),
                 delay_ms: 50,
                 ..Default::default()
             })
@@ -139,7 +140,12 @@ async fn quick_expiry(expired: &'static str, lives: usize) -> (Vec<String>, usiz
     .await;
     let dir = Dir::new();
     let job = dir.mapped(srv.url("/go?s=1"), &body, &[piece; 3], &[piece]);
-    resume(&dir, job, config(2), &body).await;
+    // A generous limit keeps slow connections from being replaced.
+    let cfg = EngineRuntimeConfig {
+        speed_limit_kib: 1024 * 1024,
+        ..config(2)
+    };
+    resume(&dir, job, cfg, &body).await;
     (srv.log(), leader.load(Ordering::SeqCst))
 }
 
