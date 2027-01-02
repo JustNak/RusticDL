@@ -65,6 +65,7 @@ impl Req {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Reply {
     Body(Body),
     Raw(Vec<u8>),
@@ -99,6 +100,8 @@ struct Body {
     hold: Option<(Arc<AtomicUsize>, usize)>,
     /// Trickle 1 KiB every 20 ms until the counter reaches the given value.
     trickle: Option<(Arc<AtomicUsize>, usize)>,
+    /// Deliver the start of the body as scripted.
+    script: Option<Box<Script>>,
     /// Answer with a 206 whose total is `*`.
     star: bool,
     /// Frame the body as chunked.
@@ -106,6 +109,14 @@ struct Body {
     /// Answer a plain GET with a 206 of the whole file.
     always_partial: bool,
     body: Option<Arc<Vec<u8>>>,
+}
+
+#[derive(Clone)]
+struct Script {
+    /// Bytes to send, each followed by a pause in milliseconds.
+    steps: Vec<(usize, u64)>,
+    /// The rest follows once this is set.
+    release: Arc<AtomicUsize>,
 }
 
 fn ok() -> Reply {
@@ -380,6 +391,19 @@ async fn respond(sock: &mut TcpStream, req: &Req, body: &[u8], spec: Body) {
             data = &data[KIB..];
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    if let Some(script) = &spec.script {
+        for &(n, ms) in &script.steps {
+            if sock.write_all(&data[..n]).await.is_err() {
+                return;
+            }
+            data = &data[n..];
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        wait_count(&Some((script.release.clone(), 1))).await;
+        // Leave the engine time to act on the answer that opened this.
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
     if let Some((after, ms)) = spec.hiccup {
         let _ = sock.write_all(&data[..after]).await;
@@ -653,3 +677,4 @@ fn lines(head: &[&str], tail: Vec<String>) -> Vec<String> {
 
 mod get_first;
 mod refresh;
+mod supervise;
