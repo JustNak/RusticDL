@@ -292,13 +292,9 @@ async fn follow_charged(
                     }
                 }
                 let response = send_for(&req, &chain.current, req.range).await?;
-                // Some redirectors reject Range. Ask once more without it,
-                // only to learn where they point.
-                if response.status() == StatusCode::BAD_REQUEST
-                    && sends_range
-                    && chain.redirects == 0
-                    && req.url == req.job_url
-                {
+                // Some redirectors reject Range, on any hop of the chain. Ask
+                // once more without it, only to learn where they point.
+                if response.status() == StatusCode::BAD_REQUEST && sends_range {
                     let plain =
                         send_for(&req, &chain.current, RangeSpec::Open { start: 0 }).await?;
                     if plain.status().is_redirection() {

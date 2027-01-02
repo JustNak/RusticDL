@@ -220,3 +220,76 @@ async fn r2_m3_later_redirect_503_retries_redirect_target() {
         ]
     );
 }
+
+// ---- M4: a 400 on Range is retried without it on every hop ----
+
+fn range_rejecting_middle(r: &Req) -> Reply {
+    match r.path.as_str() {
+        "/go" | "/go?s=1" => redirect("/mid"),
+        "/mid" if r.range.is_some() => status("400 Bad Request"),
+        "/mid" => redirect("/cdn/f.bin"),
+        _ => ok(),
+    }
+}
+
+async fn second_hop_400(path: &str, multi: bool) -> Vec<String> {
+    let body = payload(2 * MIB);
+    let srv = server(body.clone(), range_rejecting_middle).await;
+    let dir = Dir::new();
+    if multi {
+        let job = dir.mapped(srv.url(path), &body, &[MIB, MIB], &[MIB]);
+        resume(&dir, job, config(1), &body).await;
+    } else {
+        let job = dir.partial(srv.url(path), &body, MIB);
+        resume(&dir, job, single(), &body).await;
+    }
+    srv.log()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m4_multi_resume_behind_second_hop_rejecting_range() {
+    assert_eq!(
+        second_hop_400("/go", true).await,
+        [
+            "HEAD /go",
+            "GET /mid 1048576-2097151",
+            "GET /mid",
+            "GET /cdn/f.bin 1048576-2097151",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m4_signed_multi_resume_behind_second_hop_rejecting_range() {
+    assert_eq!(
+        second_hop_400("/go?s=1", true).await,
+        [
+            "GET /go?s=1 1048576-2097151",
+            "GET /mid 1048576-2097151",
+            "GET /mid",
+            "GET /cdn/f.bin 1048576-2097151",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m4_single_resume_behind_second_hop_rejecting_range() {
+    assert_eq!(
+        second_hop_400("/go", false).await,
+        [
+            "HEAD /go",
+            "GET /mid 1048576-",
+            "GET /mid",
+            "GET /cdn/f.bin 1048576-",
+        ]
+    );
+    assert_eq!(
+        second_hop_400("/go?s=1", false).await,
+        [
+            "GET /go?s=1 1048576-",
+            "GET /mid 1048576-",
+            "GET /mid",
+            "GET /cdn/f.bin 1048576-",
+        ]
+    );
+}
