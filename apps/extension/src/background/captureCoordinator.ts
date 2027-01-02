@@ -59,10 +59,12 @@ import {
   lookupDeterminedFilename,
   lookupDownloadAttrHint,
   lookupFilenameHint,
-  lookupOriginAuth,
+  lookupObservedRequest,
   lookupResponseMeta,
   rememberDownloadAttrHint,
   rememberRequestAuth,
+  rememberRequestRedirect,
+  type ChromiumBeforeRedirectDetails,
   rememberResponseFilenameHint,
   rememberResponseMeta,
   resolveSuggestedFilename,
@@ -525,6 +527,7 @@ async function handOffUrl(
     incognito: extra.incognito,
   };
 
+  const observed = await lookupObservedRequest(url, extra.finalUrl, { incognito: extra.incognito });
   const handoffAuth = await collectHandoffAuth(url, {
     referrer: extra.referrer,
     pageUrl: extra.pageUrl,
@@ -535,7 +538,7 @@ async function handOffUrl(
     topLevelNavigation: extra.topLevelNavigation,
     chainCrossedSites: redirectChainCrossedSites(extra.finalUrl ?? url)
       || redirectChainCrossedSites(url),
-    originAuth: lookupOriginAuth([url, extra.finalUrl], { incognito: extra.incognito }),
+    observed,
   });
   const response = await handoffDownload(url, source, settings.downloadHandoffMode, {
     ...metadata,
@@ -607,7 +610,7 @@ async function handoffBrowserDownload(
     filename: suggestedFilename,
     sessionId,
     initiatorUrl: item.referrer,
-    // A shelf download is a navigation (link, <a download>, form GET).
+    // A shelf download is a navigation unless its request says otherwise.
     topLevelNavigation: true,
   });
 
@@ -958,6 +961,17 @@ export function onDownloadAttrHint(
 
 export function onChromiumBeforeSendHeaders(details: ChromiumBeforeSendHeadersDetails): void {
   rememberRequestAuth(details);
+}
+
+/** For a listener registered without `extraHeaders`, which hides Cookie. */
+export function onChromiumBeforeSendHeadersWithoutCookies(
+  details: ChromiumBeforeSendHeadersDetails,
+): void {
+  rememberRequestAuth(details, { cookiesHidden: true });
+}
+
+export function onChromiumBeforeRedirect(details: ChromiumBeforeRedirectDetails): void {
+  rememberRequestRedirect(details);
 }
 
 export function onChromiumDeterminingFilename(

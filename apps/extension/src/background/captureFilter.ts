@@ -744,8 +744,9 @@ function isIpLiteralHost(host: string): boolean {
 /**
  * Conservative same-site test for cookie scoping (no public-suffix list).
  * Schemeful; hosts must match or be a parent/child domain. Sibling subdomains
- * (`www.a.com` vs `dl.a.com`) count as cross-site, which only drops
- * SameSite=Strict cookies on a navigation — never sends extra ones.
+ * (`www.a.com` vs `dl.a.com`) count as cross-site. This only decides which
+ * cookies come out of the jar when the browser's own request headers are
+ * unknown; observed headers are replayed as the browser sent them.
  */
 export function isSameSiteForCookies(
   targetUrl: string | undefined,
@@ -773,7 +774,8 @@ export function isSameSiteForCookies(
  */
 export function cookieSearchDomains(host: string): string[] {
   const name = host.toLowerCase();
-  if (isIpLiteralHost(name)) return [name.replace(/^\[|\]$/g, '')];
+  // Chromium finds IPv6 cookies only with the brackets kept.
+  if (isIpLiteralHost(name)) return [name];
   const labels = name.split('.');
   const domains = [name];
   for (let i = 1; i < labels.length - 1; i += 1) domains.push(labels.slice(i).join('.'));

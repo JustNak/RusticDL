@@ -726,3 +726,109 @@ async fn r3_low_drifting_head_size_with_same_etag_is_corrected() {
         ]
     );
 }
+
+// ---- Cookies the browser was observed sending ----
+
+#[derive(serde::Deserialize)]
+struct ObservedCase {
+    name: String,
+    url: String,
+    handoff: HandoffAuth,
+    /// Redirects the servers answer with, as `[from, to]`.
+    route: Vec<(String, String)>,
+    engine: Vec<String>,
+}
+
+/// `scripts/observed-cookies.mjs` checks that the capture coordinator
+/// produces exactly these payloads. Here the engine replays one of them.
+async fn replay_observed(name: &str) {
+    let fixture = include_str!("../../../../apps/extension/scripts/fixtures/observed-cookies.json");
+    let body = payload(64 * KIB);
+    let routes = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let handler = |prefix: &'static str| {
+        let (routes, log) = (routes.clone(), log.clone());
+        move |r: &Req| {
+            let cookie = r.header("cookie").unwrap_or_else(|| "(none)".into());
+            log.lock()
+                .unwrap()
+                .push(format!("{} cookie={cookie}", r.line()));
+            let here = format!("{prefix}{}", r.path);
+            let routes = routes.lock().unwrap();
+            match routes.iter().find(|(from, _)| *from == here) {
+                Some((_, to)) => redirect(to),
+                None => ok(),
+            }
+        }
+    };
+    let site = server(body.clone(), handler("site")).await;
+    let away = server(body.clone(), handler("away")).await;
+    let away_base = away.base.replace("127.0.0.1", "localhost");
+    let v4 = away.base.trim_start_matches("http://").to_string();
+    let relay = TcpListener::bind(v4.replace("127.0.0.1", "[::1]"))
+        .await
+        .ok()
+        .map(|listener| {
+            tokio::spawn(async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    let v4 = v4.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut outbound) = TcpStream::connect(v4).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                }
+            })
+        });
+    let text = fixture
+        .replace("{site}", &site.base)
+        .replace("{away}", &away_base);
+    let cases: Vec<ObservedCase> = serde_json::from_str(&text).unwrap();
+    let case = cases.into_iter().find(|c| c.name == name).unwrap();
+    *routes.lock().unwrap() = case
+        .route
+        .into_iter()
+        .map(|(from, to)| {
+            let from = from.replace(&site.base, "site").replace(&away_base, "away");
+            (from, to)
+        })
+        .collect();
+    download(case.url, Some(case.handoff), config(2), &body).await;
+    assert_eq!(*log.lock().unwrap(), case.engine, "{name}");
+    if let Some(relay) = relay {
+        relay.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n5_crossing_the_browser_followed_keeps_strict_cookie() {
+    replay_observed("r3_n5_seen_bounce_engine").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n5_entry_hop_the_browser_followed_keeps_strict_cookie() {
+    replay_observed("r3_n5_seen_entry_engine").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n5_crossing_only_the_engine_follows_drops_strict_cookie() {
+    replay_observed("r3_n5_unseen_crossing_engine").await;
+    replay_observed("r3_n5_typed_url_engine").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_sec_l2_nameless_strict_cookie_dropped_after_crossing() {
+    replay_observed("r3_sec_l2_nameless_engine").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_ext_observed_fixtures_send_exact_cookies() {
+    for name in [
+        "r3_sec_m1_incognito_engine",
+        "r3_sec_l2_deleted_engine",
+        "r3_sec_l3_iframe_engine",
+    ] {
+        replay_observed(name).await;
+    }
+}
