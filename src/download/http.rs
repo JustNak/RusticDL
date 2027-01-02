@@ -1865,7 +1865,7 @@ pub(crate) async fn apply_preflight(
         plan,
     )
     .await;
-    let info = match probed {
+    let mut info = match probed {
         super::preflight::ProbeOutcome::Probed(info) => info,
         super::preflight::ProbeOutcome::Redirected(target) => {
             // The probe may have spent a one-time redirect. Go on from its target.
@@ -1881,14 +1881,33 @@ pub(crate) async fn apply_preflight(
         }
     };
     // No Range probe confirmed this size. If the GET disagrees, a
-    // `Content-Range` total gets to settle it.
-    if head_only
-        && plan.prove_ranges
-        && ctx.job.total_bytes == 0
-        && ctx.job.validators.is_empty()
-        && !ctx.job.rejected_partial
-    {
+    // `Content-Range` total gets to settle it. An earlier attempt that stored
+    // HEAD's size and saved no bytes leaves that open too.
+    if head_only && plan.prove_ranges && !ctx.job.rejected_partial {
         ctx.direct.head_only_size = info.total_bytes;
+    }
+    // A resumed transfer already has a size from a GET body. HEAD alone must
+    // not replace it when a `Content-Range` total confirms the stored one.
+    if head_only && !plan.prove_ranges && !plan.skip_range_probes && !ctx.job.rejected_partial {
+        let stored = match &oracle {
+            ResumeOracle::Multi { map } => Some(map.total_bytes).filter(|&n| n > 0),
+            _ => known_expected_size(ctx.job.total_bytes, &ctx.job.validators),
+        };
+        if let (Some(stored), Some(claimed)) = (stored, info.total_bytes) {
+            if stored != claimed {
+                let confirmed = super::preflight::confirm_total_with_range(
+                    &client,
+                    &ctx.job.url,
+                    &ctx.resolved_url,
+                    ctx.handoff_auth.as_ref(),
+                    &ctx.control,
+                )
+                .await;
+                if confirmed == Some(stored) {
+                    info.total_bytes = Some(stored);
+                }
+            }
+        }
     }
     ctx.resolved_url = info.final_url.clone();
     let identity = preflight_commit_identity(&ctx.job, &info);

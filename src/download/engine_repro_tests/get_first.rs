@@ -323,3 +323,147 @@ async fn r2_m5_resume_asks_second_hop_once() {
         sorted(segments("/cdn/f.bin", MIB, 4).split_off(1))
     );
 }
+
+// ---- M7: a wrong HEAD size stays corrected across attempts ----
+
+fn lying(claimed: usize) -> Body {
+    Body {
+        head_len: Some(claimed),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m7_lying_head_multi_resume_keeps_corrected_size() {
+    let body = payload(2 * MIB);
+    let srv = server(body.clone(), |_| Reply::Body(lying(3 * MIB))).await;
+    let dir = Dir::new();
+    let mut job = dir.mapped(srv.url("/f.bin"), &body, &[MIB, MIB], &[MIB]);
+    job.state = JobState::Paused;
+    let id = job.id.clone();
+    let mut engine = dir.engine(vec![job], config(1));
+    engine.send(EngineCommand::Resume(id));
+    let job = engine.completed(20, &body).await;
+    assert_eq!(job.validators.expected_size, Some(2097152));
+    assert_eq!(
+        srv.log(),
+        [
+            "HEAD /f.bin",
+            "GET /f.bin 0-0",
+            "GET /f.bin 1048576-2097151"
+        ]
+    );
+}
+
+/// An earlier build already stored HEAD's wrong size over the map's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m7_lying_head_multi_retry_repairs_stored_size() {
+    let body = payload(2 * MIB);
+    let srv = server(body.clone(), |_| Reply::Body(lying(3 * MIB))).await;
+    let dir = Dir::new();
+    let mut job = dir.mapped(srv.url("/f.bin"), &body, &[MIB, MIB], &[MIB]);
+    job.state = JobState::Failed;
+    job.total_bytes = (3 * MIB) as u64;
+    job.validators.expected_size = Some((3 * MIB) as u64);
+    let id = job.id.clone();
+    let mut engine = dir.engine(vec![job], config(1));
+    engine.send(EngineCommand::Retry(id));
+    engine.completed(20, &body).await;
+    assert_eq!(
+        srv.log(),
+        [
+            "HEAD /f.bin",
+            "GET /f.bin 0-0",
+            "GET /f.bin 1048576-2097151"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m7_lying_head_single_resume_keeps_corrected_size() {
+    let body = payload(512 * KIB);
+    let srv = server(body.clone(), |_| Reply::Body(lying(600 * KIB))).await;
+    let dir = Dir::new();
+    let job = dir.partial(srv.url("/f.bin"), &body, 128 * KIB);
+    resume(&dir, job, config(2), &body).await;
+    assert_eq!(
+        srv.log(),
+        ["HEAD /f.bin", "GET /f.bin 0-0", "GET /f.bin 131072-"]
+    );
+}
+
+fn small_files() -> EngineRuntimeConfig {
+    EngineRuntimeConfig {
+        multi_min_bytes: (4 * MIB) as u64,
+        ..config(2)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m7_lying_head_corrected_after_pause_before_get() {
+    let body = payload(MIB);
+    let gets = counter();
+    let srv = server(body.clone(), move |r| {
+        if !r.is_probe() && gets() == 0 {
+            return Reply::Hang;
+        }
+        Reply::Body(lying(2 * MIB))
+    })
+    .await;
+    let dir = Dir::new();
+    let mut engine = dir.engine(Vec::new(), small_files());
+    engine.add(srv.url("/f.bin"), "out.bin", None);
+    srv.wait_for(2).await;
+    let job = engine.until(10, |j| j.total_bytes == 2097152).await;
+    engine.send(EngineCommand::Pause(job.id.clone()));
+    engine.until(10, |j| j.state == JobState::Paused).await;
+    engine.forget();
+    engine.send(EngineCommand::Resume(job.id));
+    engine.completed(20, &body).await;
+    assert_eq!(
+        srv.log(),
+        [
+            "HEAD /f.bin",
+            "GET /f.bin",
+            "HEAD /f.bin",
+            "GET /f.bin",
+            "GET /f.bin 0-0",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m7_lying_head_corrected_on_retry_after_404() {
+    let body = payload(MIB);
+    let gets = counter();
+    let srv = server(body.clone(), move |r| {
+        if !r.is_probe() && gets() == 0 {
+            return status("404 Not Found");
+        }
+        Reply::Body(lying(2 * MIB))
+    })
+    .await;
+    let dir = Dir::new();
+    let mut engine = dir.engine(Vec::new(), small_files());
+    engine.add(srv.url("/f.bin"), "out.bin", None);
+    let job = engine.finished(10).await;
+    assert_eq!(
+        job.error.as_deref(),
+        Some(
+            "Download failed with HTTP 404 Not Found. File not found — the link may have expired."
+        )
+    );
+    engine.forget();
+    engine.send(EngineCommand::Retry(job.id));
+    engine.completed(20, &body).await;
+    assert_eq!(
+        srv.log(),
+        [
+            "HEAD /f.bin",
+            "GET /f.bin",
+            "HEAD /f.bin",
+            "GET /f.bin",
+            "GET /f.bin 0-0",
+        ]
+    );
+}
