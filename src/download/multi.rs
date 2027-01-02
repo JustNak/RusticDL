@@ -50,7 +50,6 @@ const SLOW_OUTLIER_PEER_FLOOR_BPS: u64 = 512 * 1024;
 const SLOW_OUTLIER_MIN_REMAINING: u64 = 512 * 1024;
 const MAX_SOFT_RECYCLES: u32 = 6;
 const MAX_ROUTE_REFRESHES: u32 = 16;
-const REFRESH_MIN_AGE: Duration = Duration::from_secs(1);
 const RATE_LIMIT_HITS_BEFORE_RETIRE: u32 = 2;
 const REFRESH_RETRIES: u32 = 4;
 
@@ -824,7 +823,6 @@ struct SharedMulti {
 struct Route {
     url: String,
     generation: u64,
-    since: Option<Instant>,
     /// A response from this generation was accepted.
     served: bool,
     refreshes: u32,
@@ -1132,7 +1130,6 @@ async fn run_segment_workers(
         work_notify: Notify::new(),
         route: Mutex::new(Route {
             url: ctx.resolved_url.clone(),
-            since: Some(Instant::now()),
             // Also when a probe was redirected: its target may redirect again.
             unresolved: ctx.direct.wanted,
             ..Default::default()
@@ -1556,7 +1553,6 @@ fn current_route(shared: &SharedMulti) -> (String, u64) {
 fn publish_route(route: &mut Route, url: String) {
     route.url = url;
     route.generation += 1;
-    route.since = Some(Instant::now());
     route.served = true;
     route.unresolved = false;
 }
@@ -1689,7 +1685,6 @@ fn may_have_expired(status: &RangeStatus) -> bool {
 async fn refresh_route(
     client: &reqwest::Client,
     task: &mut WorkerTask,
-    claim: &ClaimedSlot,
     generation: u64,
     start: u64,
     end: u64,
@@ -1702,16 +1697,11 @@ async fn refresh_route(
         if route.generation != generation {
             return Ok(None);
         }
-        // A brand-new target refused while siblings download is a connection
-        // cap, not an expiry.
-        let young = route
-            .since
-            .is_some_and(|since| since.elapsed() < REFRESH_MIN_AGE);
+        // However young the target is: some links last for one request.
         if route.url == task.job_url
             || !route.served
             || route.refreshes >= MAX_ROUTE_REFRESHES
             || route.refreshed_at == Some(received)
-            || (young && sibling_streaming(&shared, claim.id))
         {
             return Ok(None);
         }
@@ -1760,13 +1750,6 @@ async fn refresh_route(
     let mut route = lock(&shared.route);
     publish_route(&mut route, outcome.final_url.clone());
     Ok(Some((outcome, route.generation)))
-}
-
-fn sibling_streaming(shared: &SharedMulti, own: u64) -> bool {
-    lock_state(&shared.state)
-        .slots
-        .iter()
-        .any(|s| s.id != own && s.claimed && s.proven_live.load(Ordering::Acquire))
 }
 
 fn check_identity(
@@ -1847,8 +1830,7 @@ async fn run_claimed_slot(
             }
 
             if may_have_expired(&outcome.status) {
-                match refresh_route(client, task, claim, generation, range_start, current_end).await
-                {
+                match refresh_route(client, task, generation, range_start, current_end).await {
                     Ok(Some((fresh, next))) => {
                         outcome = fresh;
                         generation = next;

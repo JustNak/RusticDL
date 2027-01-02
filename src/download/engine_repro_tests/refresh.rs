@@ -103,3 +103,73 @@ async fn r2_m3_target_kept_after_503_can_still_be_refreshed() {
         ]
     );
 }
+
+// ---- M10: a target that expires within a second is refreshed ----
+
+/// Two segments of 120 KiB, too small to split. Whichever is asked first
+/// keeps streaming until the other one has been refreshed.
+async fn quick_expiry(expired: &'static str, lives: usize) -> (Vec<String>, usize) {
+    let piece = 120 * KIB;
+    let body = payload(3 * piece);
+    let done = Arc::new(AtomicUsize::new(0));
+    let leader = Arc::new(AtomicUsize::new(0));
+    let lead = leader.clone();
+    let srv = server(
+        body.clone(),
+        expiring(expired, move |n, r| {
+            let id: usize = r.path.trim_start_matches("/cdn/").parse().unwrap();
+            if id == 0 && n == 0 {
+                lead.store(r.start(), Ordering::SeqCst);
+                return Reply::Body(Body {
+                    trickle: Some((done.clone(), 1)),
+                    ..Default::default()
+                });
+            }
+            if id == lives {
+                done.fetch_add(1, Ordering::SeqCst);
+                return ok();
+            }
+            Reply::Body(Body {
+                cut: Some(16 * KIB),
+                delay_ms: 50,
+                ..Default::default()
+            })
+        }),
+    )
+    .await;
+    let dir = Dir::new();
+    let job = dir.mapped(srv.url("/go?s=1"), &body, &[piece; 3], &[piece]);
+    resume(&dir, job, config(2), &body).await;
+    (srv.log(), leader.load(Ordering::SeqCst))
+}
+
+fn quick_expiry_log(leader: usize, lives: usize) -> Vec<String> {
+    let piece = 120 * KIB;
+    let other = if leader == piece { 2 * piece } else { piece };
+    let ask =
+        |path: &str, from: usize, seg: usize| format!("GET {path} {from}-{}", seg + piece - 1);
+    let mut want = vec![
+        ask("/go?s=1", leader, leader),
+        ask("/cdn/0", leader, leader),
+        ask("/cdn/0", other, other),
+    ];
+    for id in 0..lives {
+        let from = other + (id + 1) * 16 * KIB;
+        want.push(ask(&format!("/cdn/{id}"), from, other));
+        want.push(ask("/go?s=1", from, other));
+        want.push(ask(&format!("/cdn/{}", id + 1), from, other));
+    }
+    want
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m10_target_expiring_within_a_second_is_refreshed() {
+    let (log, leader) = quick_expiry("403 Forbidden", 1).await;
+    assert_eq!(log, quick_expiry_log(leader, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m10_second_quick_expiry_with_410_is_refreshed() {
+    let (log, leader) = quick_expiry("410 Gone", 2).await;
+    assert_eq!(log, quick_expiry_log(leader, 2));
+}
