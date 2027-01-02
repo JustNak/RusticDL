@@ -355,5 +355,7 @@ async fn adopt_for_multi(ctx: &mut TransferContext, info: &PreflightInfo, total:
     };
     super::http::adopt_paths_for_fresh(ctx, info.filename.clone(), &info.final_url).await;
     ctx.resolved_url = info.final_url.clone();
+    // The GET that just answered settled where this URL leads.
+    ctx.direct.wanted = false;
     let _ = ctx.committer.commit(&mut ctx.job, identity).await;
 }

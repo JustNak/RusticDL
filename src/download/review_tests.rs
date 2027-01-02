@@ -790,6 +790,27 @@ async fn m11_single_resume_behind_redirector_rejecting_range() {
     assert_requests(&srv, 3);
 }
 
+/// A fresh download already knows its URL does not redirect, so its segment
+/// requests go out together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_direct_download_requests_segments_together() {
+    let body = payload(4 * MIB);
+    let n = counter();
+    let gate = Arc::new(AtomicUsize::new(0));
+    let srv = server(body.clone(), move |_| {
+        Reply::Serve(Serve {
+            gate: (n() >= 2).then(|| (gate.clone(), 2)),
+            ..Default::default()
+        })
+    })
+    .await;
+    let fx = Fixture::new();
+    // The gate gives up after 5 s when the requests come one at a time.
+    complete(fx.ctx(fx.job(srv.url(SIGNED)), None, config()), 4).await;
+    fx.assert_file(&body);
+    assert_requests(&srv, 4);
+}
+
 // ---- M12 ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

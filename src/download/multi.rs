@@ -935,6 +935,8 @@ struct SharedMulti {
     finished: AtomicBool,
     window: Mutex<SpeedWindow>,
     work_notify: Notify,
+    /// Wakes open bodies waiting to learn whether they are needed.
+    cover_notify: Notify,
     clock: Clock,
     supervisor: Supervisor,
     route: Mutex<Route>,
@@ -1200,12 +1202,12 @@ fn finish_slot(shared: &SharedMulti, slot_id: u64, state_val: SegmentState) {
             slot.state = state_val;
         }
     }
-    shared.work_notify.notify_waiters();
+    shared.cover_notify.notify_waiters();
 }
 
 fn drop_cover(shared: &SharedMulti, slot_id: u64) {
     lock_state(&shared.state).drop_cover(slot_id);
-    shared.work_notify.notify_waiters();
+    shared.cover_notify.notify_waiters();
 }
 
 fn release_slot_to_queue(shared: &SharedMulti, slot_id: u64) {
@@ -1293,6 +1295,7 @@ async fn run_segment_workers(
             eta: EtaSmoother::new(),
         }),
         work_notify: Notify::new(),
+        cover_notify: Notify::new(),
         clock: Clock::default(),
         supervisor: Supervisor::default(),
         route: Mutex::new(Route {
@@ -1687,7 +1690,7 @@ async fn run_worker(client: reqwest::Client, mut task: WorkerTask) -> Result<(),
             }
         }
         drop(state);
-        task.shared.work_notify.notify_waiters();
+        task.shared.cover_notify.notify_waiters();
     }
     result
 }
@@ -2220,6 +2223,8 @@ async fn next_covered(
     loop {
         let mut notified = std::pin::pin!(shared.work_notify.notified());
         notified.as_mut().enable();
+        let mut settled = std::pin::pin!(shared.cover_notify.notified());
+        settled.as_mut().enable();
         if worker_should_stop(task) {
             return None;
         }
@@ -2270,6 +2275,7 @@ async fn next_covered(
         }
         tokio::select! {
             _ = notified.as_mut() => {}
+            _ = settled.as_mut() => {}
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
@@ -2280,7 +2286,7 @@ fn settle(shared: &SharedMulti, id: u64) {
         .slot_mut(id)
         .is_some_and(|slot| std::mem::take(&mut slot.expected));
     if was {
-        shared.work_notify.notify_waiters();
+        shared.cover_notify.notify_waiters();
     }
 }
 
@@ -2550,7 +2556,7 @@ async fn run_claimed_slot(
             slot.cover = Some(body_end);
             slot.expected = false;
         }
-        shared.work_notify.notify_waiters();
+        shared.cover_notify.notify_waiters();
 
         // One body can feed several slots when the host refuses new requests.
         loop {
@@ -4372,6 +4378,7 @@ Content-Length: {}\r\n\
                 eta: EtaSmoother::new(),
             }),
             work_notify: Notify::new(),
+            cover_notify: Notify::new(),
             received: AtomicU64::new(0),
             clock: Clock::default(),
             supervisor: Supervisor::default(),
