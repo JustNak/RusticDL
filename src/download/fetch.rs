@@ -240,6 +240,8 @@ struct Hops {
     reasks: u32,
     /// The redirector answered a second visit without redirecting.
     single_use: bool,
+    /// Since when the latest request waits for headers.
+    asked_at: Option<tokio::time::Instant>,
 }
 
 impl HopTrace {
@@ -349,6 +351,7 @@ async fn choose_start(
     let (root, reask) = trace.with(|hops| {
         hops.target = None;
         hops.followed = 0;
+        hops.asked_at = None;
         if hops.kept.as_deref() != Some(req.url) {
             hops.kept = None;
             hops.drops = 0;
@@ -423,8 +426,8 @@ pub(crate) async fn fetch_traced(
 }
 
 /// [`fetch_traced`] for a request other connections wait on. When no answer
-/// comes within `after` and a connection is spare, the hop being waited on is
-/// asked a second time. The first 206 wins. If neither brings one, the request
+/// comes within `after`, the hop being waited on is asked a second time, on
+/// the host's reserve outside the budget when no connection is spare. The first 206 wins. If neither brings one, the request
 /// that got further along the chain decides, and on the same hop the first
 /// one does, so a slow one-time link loses nothing. A transient failure of the
 /// second request is reported once the first had `after` more to answer.
@@ -457,6 +460,7 @@ async fn race(
     let mut permit = charge.permit.take();
     let again = FetchRequest { ..req };
     let start = req.url.to_string();
+    let origin = start.clone();
     let control = req.control;
     let usable = |result: &Result<FetchOutcome, DownloadError>| {
         matches!(
@@ -482,10 +486,23 @@ async fn race(
             Some(trace),
         );
         tokio::pin!(first);
+        // Only time spent waiting for headers counts, not time queued for a
+        // connection to the next host.
+        let overdue = async {
+            let mut wait = after;
+            loop {
+                sleep(wait).await;
+                wait = match trace.with(|hops| hops.asked_at) {
+                    Some(at) if at.elapsed() >= after => break,
+                    Some(at) => after.saturating_sub(at.elapsed()),
+                    None => after,
+                };
+            }
+        };
         tokio::select! {
             biased;
             result = &mut first => (result, false),
-            _ = sleep(after) => {
+            _ = overdue => {
                 let hop = trace.target().unwrap_or(start);
                 spare_trace.with(|hops| {
                     *hops = Hops {
@@ -494,7 +511,7 @@ async fn race(
                         ..Default::default()
                     }
                 });
-                spare = budget.try_acquire(&host_key_for_budget(&hop)).await;
+                spare = budget.acquire_overtaking(&host_key_for_budget(&hop)).await;
                 if spare.is_none() {
                     (first.await, false)
                 } else {
@@ -551,6 +568,21 @@ async fn race(
             hops.target = target;
             hops.followed = followed;
         });
+    }
+    if won && spare.as_ref().is_some_and(ConnectionPermit::is_reserve) {
+        // The winner inherits the budgeted permit and frees the reserve.
+        drop(spare);
+        let at = trace.target().unwrap_or(origin);
+        let host = host_key_for_budget(match &result {
+            Ok(outcome) => &outcome.final_url,
+            Err(_) => &at,
+        });
+        let kept = match permit {
+            Some(permit) => budget.rebind(permit, &host, control).await,
+            None => budget.acquire_interruptible(&host, control).await,
+        };
+        *charge.permit = Some(kept.map_err(download_error_from_control)?);
+        return result;
     }
     *charge.permit = if won { spare } else { permit };
     result
@@ -622,7 +654,14 @@ async fn follow_charged(
                         charge.move_to(&chain.current, req.control).await?;
                     }
                 }
-                send_hop(&req, &chain.current).await?
+                if let Some(trace) = trace {
+                    trace.with(|hops| hops.asked_at = Some(tokio::time::Instant::now()));
+                }
+                let response = send_hop(&req, &chain.current).await;
+                if let Some(trace) = trace {
+                    trace.with(|hops| hops.asked_at = None);
+                }
+                response?
             }
         };
         if !chain.advance(&response)? {

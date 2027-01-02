@@ -424,3 +424,107 @@ async fn r3_low_503_on_second_request_is_retried() {
         vec![get("/f.bin?s=1", RESUMED); 3]
     );
 }
+
+// ---- M9: the second request goes out when the budget is full ----
+
+fn defaults() -> EngineRuntimeConfig {
+    let cfg = EngineRuntimeConfig::default();
+    assert_eq!(
+        (
+            cfg.multi_max_segments,
+            cfg.max_connections_per_host,
+            cfg.multi_connection_enabled
+        ),
+        (8, 8, true)
+    );
+    cfg
+}
+
+/// Eight segments of 2 MiB, each with 768 KiB left, too little to split.
+const DONE: usize = 2 * MIB - 768 * KIB;
+
+fn default_map(dir: &Dir, url: String, body: &[u8]) -> Job {
+    dir.mapped(url, body, &[2 * MIB; 8], &[DONE; 8])
+}
+
+fn default_segments(path: &str) -> Vec<String> {
+    (0..8)
+        .map(|i| {
+            let start = i * 2 * MIB;
+            format!("GET {path} {}-{}", start + DONE, start + 2 * MIB - 1)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_m9_unanswered_first_request_at_defaults_is_overtaken() {
+    let body = payload(16 * MIB);
+    let n = counter();
+    let srv = server(
+        body.clone(),
+        move |_| {
+            if n() == 0 {
+                Reply::Hang
+            } else {
+                ok()
+            }
+        },
+    )
+    .await;
+    let dir = Dir::new();
+    let job = default_map(&dir, srv.url("/f.bin?s=1"), &body);
+    let mut engine = dir.engine(vec![job], defaults());
+    engine.completed(15, &body).await;
+    let log = srv.log();
+    assert_eq!(log[0], log[1]);
+    let mut want = default_segments("/f.bin?s=1");
+    want.push(log[0].clone());
+    assert_eq!(sorted(log), sorted(want));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_m9_unanswered_redirect_target_at_defaults_is_overtaken() {
+    let body = payload(16 * MIB);
+    let srv = one_time_then_fault(body.clone(), || Reply::Hang).await;
+    let dir = Dir::new();
+    let job = default_map(&dir, srv.url("/go?s=1"), &body);
+    let mut engine = dir.engine(vec![job], defaults());
+    engine.completed(15, &body).await;
+    let log = srv.log();
+    assert_eq!(log[0].replace("/go?s=1", "/cdn/f.bin"), log[1]);
+    assert_eq!(log[1], log[2]);
+    let mut want = default_segments("/cdn/f.bin");
+    want.push(log[1].clone());
+    assert_eq!(sorted(log[1..].to_vec()), sorted(want));
+}
+
+/// The total budget is full as well as the host's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_m9_unanswered_first_request_with_full_total_budget_is_overtaken() {
+    let body = payload(16 * MIB);
+    let n = counter();
+    let srv = server(
+        body.clone(),
+        move |_| {
+            if n() == 0 {
+                Reply::Hang
+            } else {
+                ok()
+            }
+        },
+    )
+    .await;
+    let dir = Dir::new();
+    let job = default_map(&dir, srv.url("/f.bin?s=1"), &body);
+    let cfg = EngineRuntimeConfig {
+        max_total_connections: 8,
+        ..defaults()
+    };
+    let mut engine = dir.engine(vec![job], cfg);
+    engine.completed(15, &body).await;
+    let log = srv.log();
+    assert_eq!(log[0], log[1]);
+    let mut want = default_segments("/f.bin?s=1");
+    want.push(log[0].clone());
+    assert_eq!(sorted(log), sorted(want));
+}
