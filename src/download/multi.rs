@@ -648,8 +648,11 @@ struct SegmentSlot {
     /// The host refused a request for this slot. The open body of the slot
     /// with this id will fill it.
     orphan_of: Option<u64>,
-    /// Its first request has not been answered yet.
+    /// Its first request has no definite answer yet. Retries after a
+    /// transient failure keep it so.
     expected: bool,
+    /// The worker meant for this slot is queued for a connection.
+    parked: bool,
 }
 
 impl SegmentSlot {
@@ -670,6 +673,7 @@ impl SegmentSlot {
             cover: None,
             orphan_of: None,
             expected: false,
+            parked: false,
         }
     }
 
@@ -683,6 +687,9 @@ impl SegmentSlot {
 
     fn claim(&mut self) -> ClaimedSlot {
         self.claimed = true;
+        if std::mem::take(&mut self.parked) {
+            self.expected = true;
+        }
         self.orphan_of = None;
         self.state = SegmentState::Active;
         ClaimedSlot {
@@ -1646,10 +1653,10 @@ async fn run_worker(client: reqwest::Client, mut task: WorkerTask) -> Result<(),
                 match task.budget.try_acquire(&host).await {
                     Some(permit) => permit,
                     None => {
-                        // Nobody should hold a connection open for a worker
-                        // that is queued behind it.
+                        // Nobody should wait for a worker that is queued
+                        // behind it. An open body fills its slot instead.
                         if let Some(id) = task.initial_slot_id {
-                            settle(&task.shared, id);
+                            park(&task.shared, id);
                         }
                         match acquire_for_worker(&task).await {
                             Some(permit) => permit,
@@ -1692,6 +1699,7 @@ async fn run_worker(client: reqwest::Client, mut task: WorkerTask) -> Result<(),
         if let Some(slot) = state.slot_mut(id) {
             if !slot.claimed {
                 slot.expected = false;
+                slot.parked = false;
                 state.drop_cover(id);
             }
         }
@@ -2283,6 +2291,7 @@ async fn next_covered(
             };
             let mut undecided = false;
             let mut take = None;
+            let mut parked = None;
             for (idx, slot) in state.slots.iter().enumerate() {
                 if !inside(slot) {
                     continue;
@@ -2290,6 +2299,15 @@ async fn next_covered(
                 if slot.orphan_of.is_some() || (refused && slot.queued()) {
                     take = Some(idx);
                     break;
+                }
+                // Its worker has no connection to ask with. Reading past an
+                // earlier slot still undecided would give that one up.
+                if slot.parked && slot.queued() {
+                    if !undecided {
+                        take = Some(idx);
+                        break;
+                    }
+                    parked.get_or_insert(idx);
                 }
                 // Its answer decides whether these bytes are needed. A slot
                 // nobody has claimed may be waiting for this very connection.
@@ -2299,6 +2317,10 @@ async fn next_covered(
                         break;
                     }
                 }
+            }
+            let patience = if refused { STALL_TIMEOUT } else { COVER_WAIT };
+            if take.is_none() && started.elapsed() >= patience {
+                take = parked;
             }
             if let Some(idx) = take {
                 let claimed = state.slots[idx].claim();
@@ -2314,7 +2336,6 @@ async fn next_covered(
                 }
                 return Some(claimed);
             }
-            let patience = if refused { STALL_TIMEOUT } else { COVER_WAIT };
             if !undecided || started.elapsed() >= patience {
                 state.drop_cover(own);
                 return None;
@@ -2328,13 +2349,13 @@ async fn next_covered(
     }
 }
 
-fn settle(shared: &SharedMulti, id: u64) {
-    let was = lock_state(&shared.state)
-        .slot_mut(id)
-        .is_some_and(|slot| std::mem::take(&mut slot.expected));
-    if was {
-        shared.cover_notify.notify_waiters();
+fn park(shared: &SharedMulti, id: u64) {
+    if let Some(slot) = lock_state(&shared.state).slot_mut(id) {
+        if slot.queued() && std::mem::take(&mut slot.expected) {
+            slot.parked = true;
+        }
     }
+    shared.cover_notify.notify_waiters();
 }
 
 /// Retry, hand the segment to a sibling that is still being served, or fail.
@@ -2346,7 +2367,6 @@ async fn recover(
     failing_since: &mut Option<u64>,
 ) -> Result<Option<SlotOutcome>, DownloadError> {
     claim.monitor.idle();
-    settle(&task.shared, claim.id);
     if control_outcome(&task.control).is_some() {
         return Ok(Some(SlotOutcome::Control));
     }
@@ -2466,7 +2486,6 @@ async fn run_claimed_slot(
                     Ok(Fetched::Rerouted) => continue,
                     Ok(Fetched::Evicted) => {
                         give_up_spare();
-                        settle(&shared, claim.id);
                         continue;
                     }
                     Err(error) => {
@@ -2569,7 +2588,6 @@ async fn run_claimed_slot(
                     if may_have_expired(&range_status) && orphan_slot(&shared, claim, &error) {
                         return Ok(SlotOutcome::Orphaned);
                     }
-                    settle(&shared, claim.id);
                     // Adaptive concurrency backoff: if the server turns away excess
                     // connections (429, 503, or another 5xx) while sibling workers
                     // are downloading, retire this worker and return the segment to

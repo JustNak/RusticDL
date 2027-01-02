@@ -123,3 +123,96 @@ async fn r2_h1_refused_replacement_of_capture_body_keeps_it() {
         ]
     );
 }
+
+// ---- M6: an open body waits for a definite answer ----
+
+/// A capture of 3 MiB in three segments. The first two requests are served,
+/// the third gets `fault`, and every later one 403.
+async fn fault_then_refusal(fault: fn() -> Reply) -> Vec<String> {
+    let body = payload(3 * MIB);
+    let n = counter();
+    let srv = server(body.clone(), move |_| match n() {
+        0 | 1 => Reply::Body(tagged()),
+        2 => fault(),
+        _ => status("403 Forbidden"),
+    })
+    .await;
+    download(srv.url("/f.bin"), capture(), config(3), &body).await;
+    srv.log()
+}
+
+const ASKED_AGAIN: [&str; 4] = [
+    "GET /f.bin",
+    "GET /f.bin 1048576-2097151",
+    "GET /f.bin 2097152-3145727",
+    "GET /f.bin 2097152-3145727",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m6_503_before_refusal_finishes_on_open_body() {
+    let log = fault_then_refusal(|| status("503 Service Unavailable")).await;
+    assert_eq!(log, ASKED_AGAIN);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m6_drop_before_refusal_finishes_on_open_body() {
+    assert_eq!(fault_then_refusal(|| Reply::Drop).await, ASKED_AGAIN);
+}
+
+/// Another job holds five of the eight connections to the host, so five
+/// workers of the capture queue for one. The link grants three requests, and
+/// the capture finishes before the other job lets go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_m6_busy_budget_finishes_on_open_body() {
+    let body = payload(8 * MIB);
+    let other = payload(5 * MIB);
+    let release = Arc::new(AtomicUsize::new(0));
+    let held = release.clone();
+    let n = counter();
+    let srv = server(body.clone(), move |r| {
+        if r.path == "/other.bin?s=1" {
+            return Reply::Body(Body {
+                hold: Some((held.clone(), 1)),
+                body: Some(other.clone()),
+                ..tagged()
+            });
+        }
+        match n() {
+            0 => Reply::Body(tagged()),
+            // Their connections stay taken until the first body moved on.
+            1 | 2 => Reply::Body(Body {
+                hiccup: Some((0, 500)),
+                ..tagged()
+            }),
+            _ => status("403 Forbidden"),
+        }
+    })
+    .await;
+    let dir = Dir::new();
+    let cfg = EngineRuntimeConfig {
+        max_concurrent: 2,
+        max_connections_per_host: 8,
+        ..config(8)
+    };
+    let mut engine = dir.engine(Vec::new(), cfg);
+    engine.add(srv.url("/other.bin?s=1"), "other.bin", None);
+    srv.wait_for(5).await;
+    engine.add(srv.url("/f.bin"), "out.bin", capture());
+    let job = engine
+        .until(20, |j| j.filename == "out.bin" && j.state.is_terminal())
+        .await;
+    assert_eq!(
+        (job.state, job.error.as_deref()),
+        (JobState::Completed, None)
+    );
+    assert_sha(&job.target_path, &body);
+    release.store(1, Ordering::SeqCst);
+    let log: Vec<String> = srv
+        .log()
+        .into_iter()
+        .filter(|l| l.starts_with("GET /f.bin"))
+        .collect();
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert_eq!(log[..2], ["GET /f.bin", "GET /f.bin 1048576-2097151"]);
+    assert!(segments("/f.bin", MIB, 8)[2..].contains(&log[2]), "{log:?}");
+}
