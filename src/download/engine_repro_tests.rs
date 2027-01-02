@@ -117,6 +117,8 @@ struct Script {
     steps: Vec<(usize, u64)>,
     /// The rest follows once this is set.
     release: Arc<AtomicUsize>,
+    /// Set once the rest has been sent.
+    sent: Arc<AtomicUsize>,
 }
 
 fn ok() -> Reply {
@@ -407,6 +409,9 @@ async fn respond(sock: &mut TcpStream, req: &Req, body: &[u8], spec: Body) {
         wait_count(&Some((script.release.clone(), 1))).await;
         // Leave the engine time to act on the answer that opened this.
         tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = sock.write_all(data).await;
+        script.sent.store(1, Ordering::SeqCst);
+        return;
     }
     if let Some((after, ms)) = spec.hiccup {
         let _ = sock.write_all(&data[..after]).await;
