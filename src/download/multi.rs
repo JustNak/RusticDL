@@ -1513,16 +1513,6 @@ fn segment_request<'a>(
 
 /// Send one segment request with the identity learned so far, charging the
 /// connection to whichever host answers.
-async fn send_segment(
-    client: &reqwest::Client,
-    task: &mut WorkerTask,
-    url: &str,
-    range: RangeSpec,
-    follow: Follow,
-) -> Result<FetchOutcome, DownloadError> {
-    send_segment_traced(client, task, url, range, follow, &HopTrace::default()).await
-}
-
 async fn send_segment_traced(
     client: &reqwest::Client,
     task: &mut WorkerTask,
@@ -1729,28 +1719,33 @@ async fn refresh_route(
         route.refreshed_at = Some(received);
     }
     let range = RangeSpec::Closed { start, end };
-    let job_url = task.job_url.clone();
+    let mut url = task.job_url.clone();
     let mut attempt = 0;
     let outcome = loop {
-        let (error, retry_after) =
-            match send_segment(client, task, &job_url, range, Follow::Yes).await {
-                Ok(outcome) => {
-                    match classify_segment_status(
-                        &outcome.status,
-                        start,
-                        end,
-                        task.validators.expected_size,
-                    ) {
-                        Ok(()) => break outcome,
-                        Err(error) if is_transient(&outcome.status) => (error, outcome.retry_after),
-                        Err(_) => return Ok(None),
-                    }
+        let trace = HopTrace::default();
+        let result = send_segment_traced(client, task, &url, range, Follow::Yes, &trace).await;
+        // The original URL may mint a target only once. Retry that target.
+        if let Some(target) = trace.target() {
+            url = target;
+        }
+        let (error, retry_after) = match result {
+            Ok(outcome) => {
+                match classify_segment_status(
+                    &outcome.status,
+                    start,
+                    end,
+                    task.validators.expected_size,
+                ) {
+                    Ok(()) => break outcome,
+                    Err(error) if is_transient(&outcome.status) => (error, outcome.retry_after),
+                    Err(_) => return Ok(None),
                 }
-                Err(error) if error.retryable && error.category == FailureCategory::Network => {
-                    (error, None)
-                }
-                Err(error) => return Err(error),
-            };
+            }
+            Err(error) if error.retryable && error.category == FailureCategory::Network => {
+                (error, None)
+            }
+            Err(error) => return Err(error),
+        };
         attempt += 1;
         if attempt > REFRESH_RETRIES {
             // Let the next refusal try the original URL again.
