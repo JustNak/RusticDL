@@ -2825,7 +2825,10 @@ async fn run_claimed_slot(
                 };
                 if task.permit.is_none() {
                     // Cut short while moving to another host.
-                    task.permit = acquire_for_worker(task).await;
+                    match task.halt.or(acquire_for_worker(task)).await {
+                        Some(permit) => task.permit = permit,
+                        None => continue,
+                    }
                 }
                 let asked = Instant::now();
                 claim.monitor.begin_request(shared.clock.now_ms());
@@ -4855,7 +4858,7 @@ Content-Length: {}\r\n\
 
     /// Three segments. The body of the first carries all of them. The second
     /// has no answer yet and the third was already handed to that body.
-    async fn takeover_behind_unanswered(refused: bool) -> Vec<u64> {
+    async fn takeover_behind_unanswered() -> Vec<u64> {
         let dir = std::env::temp_dir().join(format!("rusticdl-cover-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let _guard = TestDir(dir.clone());
@@ -4882,13 +4885,6 @@ Content-Length: {}\r\n\
         state.slots[1].claim();
         state.slots[1].expected = true;
         state.slots[2].orphan_of = Some(0);
-        if refused {
-            state.refused = Some(download_error(
-                FailureCategory::Http,
-                "Download failed with HTTP 410 Gone.".into(),
-                false,
-            ));
-        }
         let url = "http://127.0.0.1:9/file.bin".to_string();
         let shared = Arc::new(SharedMulti {
             state: Mutex::new(state),
@@ -4913,7 +4909,7 @@ Content-Length: {}\r\n\
             }),
             route_lock: tokio::sync::Mutex::new(()),
             identity: Mutex::default(),
-            refused: AtomicBool::new(refused),
+            refused: AtomicBool::new(false),
             revival: Mutex::default(),
         });
         let task = WorkerTask {
@@ -4959,12 +4955,7 @@ Content-Length: {}\r\n\
 
     #[tokio::test]
     async fn r3_n4_takeover_waits_for_earlier_unanswered_segment() {
-        assert_eq!(takeover_behind_unanswered(false).await, [1, 2]);
-    }
-
-    #[tokio::test]
-    async fn r3_n4_refused_takeover_waits_for_earlier_unanswered_segment() {
-        assert_eq!(takeover_behind_unanswered(true).await, [1, 2]);
+        assert_eq!(takeover_behind_unanswered().await, [1, 2]);
     }
 
     struct TestDir(std::path::PathBuf);

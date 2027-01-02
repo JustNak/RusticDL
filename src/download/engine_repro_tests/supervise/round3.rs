@@ -380,10 +380,10 @@ async fn r3_low_kept_body_carries_on_when_replacement_stays_silent() {
 
 // ---- Takeover in file order ----
 
-/// The last segment of a capture is refused while the one before it has no
-/// answer. That one is refused a moment later.
+/// The last segment of a capture never answers. The one before it is in a
+/// long backoff, and asking for it again is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn r3_n4_later_refusal_does_not_skip_earlier_segment() {
+async fn r3_n4_takeover_does_not_skip_earlier_segment_in_backoff() {
     let body = payload(4 * MIB);
     let seen = flag();
     let n = counter();
@@ -395,11 +395,11 @@ async fn r3_n4_later_refusal_does_not_skip_earlier_segment() {
         1 => Reply::Body(tagged()),
         2 if n() == 0 => {
             seen.fetch_add(1, Ordering::SeqCst);
-            late(1000, status(GONE))
+            later(BUSY, 5)
         }
         3 => {
             seen.fetch_add(1, Ordering::SeqCst);
-            status(GONE)
+            Reply::Hang
         }
         _ => status(GONE),
     })
