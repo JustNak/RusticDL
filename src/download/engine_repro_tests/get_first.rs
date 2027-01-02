@@ -643,3 +643,17 @@ async fn r2_low_total_change_without_expected_size_is_rejected() {
     assert_eq!(srv.log(), ["HEAD /f.bin", "GET /f.bin 1048576-2097151"]);
     assert_sha(&job.temp_path, &part);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_low_lying_head_corrected_by_206_to_plain_get() {
+    let body = payload(MIB);
+    let srv = server(body.clone(), |_| {
+        Reply::Body(Body {
+            always_partial: true,
+            ..lying(2 * MIB)
+        })
+    })
+    .await;
+    download(srv.url("/f.bin"), None, small_files(), &body).await;
+    assert_eq!(srv.log(), ["HEAD /f.bin", "GET /f.bin"]);
+}

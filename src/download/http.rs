@@ -738,22 +738,31 @@ pub async fn run_http_download_with_ctx(
         // Only HEAD vouched for the expected size. Let a `Content-Range` total
         // settle the disagreement before failing the download.
         if let Some(head_size) = head_only_size.take() {
-            if let Some((actual, expected)) =
+            // Some servers answer a plain GET with a 206 that names the total.
+            let mismatch = content_range_size_mismatch(range_total, expected_size).or_else(|| {
                 content_length_size_mismatch(http_status, announced_length, expected_size)
-            {
+            });
+            if let Some((actual, expected)) = mismatch {
                 if existing_bytes == 0
                     && expected == head_size
                     && actual > 0
                     && current_url == job_url
                 {
-                    let confirmed = super::preflight::confirm_total_with_range(
-                        &client,
-                        &job_url,
-                        &current_url,
-                        handoff_auth.as_ref(),
-                        &control,
-                    )
-                    .await;
+                    let confirmed = if range_total.is_some() {
+                        match range_status {
+                            RangeStatus::Partial { end, .. } if end < actual => range_total,
+                            _ => None,
+                        }
+                    } else {
+                        super::preflight::confirm_total_with_range(
+                            &client,
+                            &job_url,
+                            &current_url,
+                            handoff_auth.as_ref(),
+                            &control,
+                        )
+                        .await
+                    };
                     if let Some(outcome) = control_outcome(&control) {
                         return Ok(outcome);
                     }
