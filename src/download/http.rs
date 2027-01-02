@@ -19,8 +19,8 @@ use super::conn_budget::ConnectionBudget;
 use super::engine::EngineRuntimeConfig;
 use super::eta::EtaSmoother;
 use super::fetch::{
-    content_range_size_mismatch, fetch_charged, missing_content_range_error, sleep_interruptible,
-    Charge, FetchRequest, RangeSpec, RangeStatus, STALL_TIMEOUT,
+    content_range_size_mismatch, fetch_traced, missing_content_range_error, sleep_interruptible,
+    Charge, FetchRequest, HopTrace, RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{
     clear_rejected_partial, ensure_parent_directory, metadata_len, move_to_final_path,
@@ -217,10 +217,11 @@ pub async fn run_http_download_with_ctx(
             return Ok(outcome);
         }
 
+        let trace = HopTrace::default();
         let fetch_result = match opened.take() {
             Some(result) => result,
             None => {
-                fetch_charged(
+                fetch_traced(
                     FetchRequest {
                         client: &client,
                         job_url: &job_url,
@@ -234,10 +235,12 @@ pub async fn run_http_download_with_ctx(
                         control: &control,
                         header_timeout: STALL_TIMEOUT,
                     },
+                    None,
                     Some(Charge {
                         budget: &budget,
                         permit: &mut permit,
                     }),
+                    &trace,
                 )
                 .await
             }
@@ -255,6 +258,11 @@ pub async fn run_http_download_with_ctx(
             Err(error) => {
                 if let Some(outcome) = control_outcome(&control) {
                     return Ok(outcome);
+                }
+                // Reconnect to the target that failed, as after a 5xx there.
+                if let Some(target) = trace.target() {
+                    current_url = target;
+                    ctx.resolved_url = current_url.clone();
                 }
                 match prepare_reconnect(
                     &error,
@@ -354,22 +362,23 @@ pub async fn run_http_download_with_ctx(
                 start,
                 end,
                 total: None,
-            } if *start == existing_bytes
-                && end >= start
-                && end - start + 1 >= MIN_CONTINUED_SLICE =>
-            {
-                end.checked_add(1)
-            }
+            } if *start == existing_bytes && continues_at_once(*start, *end) => end.checked_add(1),
             RangeStatus::Partial {
                 start,
                 end,
                 total: Some(total),
             } if *start == existing_bytes
-                && end >= start
-                && end.saturating_add(1) < *total
-                && end - start + 1 >= MIN_CONTINUED_SLICE =>
+                && continues_at_once(*start, *end)
+                && end.saturating_add(1) < *total =>
             {
-                Some(end + 1)
+                end.checked_add(1)
+            }
+            _ => None,
+        };
+        // Offset after every byte this 206 promised.
+        let promised_end = match &range_status {
+            RangeStatus::Partial { start, end, .. } if *start == existing_bytes && end >= start => {
+                end.checked_add(1)
             }
             _ => None,
         };
@@ -754,22 +763,31 @@ pub async fn run_http_download_with_ctx(
         // Only HEAD vouched for the expected size. Let a `Content-Range` total
         // settle the disagreement before failing the download.
         if let Some(head_size) = head_only_size.take() {
-            if let Some((actual, expected)) =
+            // Some servers answer a plain GET with a 206 that names the total.
+            let mismatch = content_range_size_mismatch(range_total, expected_size).or_else(|| {
                 content_length_size_mismatch(http_status, announced_length, expected_size)
-            {
+            });
+            if let Some((actual, expected)) = mismatch {
                 if existing_bytes == 0
                     && expected == head_size
                     && actual > 0
                     && current_url == job_url
                 {
-                    let confirmed = super::preflight::confirm_total_with_range(
-                        &client,
-                        &job_url,
-                        &current_url,
-                        handoff_auth.as_ref(),
-                        &control,
-                    )
-                    .await;
+                    let confirmed = if range_total.is_some() {
+                        match range_status {
+                            RangeStatus::Partial { end, .. } if end < actual => range_total,
+                            _ => None,
+                        }
+                    } else {
+                        super::preflight::confirm_total_with_range(
+                            &client,
+                            &job_url,
+                            &current_url,
+                            handoff_auth.as_ref(),
+                            &control,
+                        )
+                        .await
+                    };
                     if let Some(outcome) = control_outcome(&control) {
                         return Ok(outcome);
                     }
@@ -1180,7 +1198,10 @@ pub async fn run_http_download_with_ctx(
                     discard_rejected_partial(ctx, &temp_path).await;
                     return Err(error);
                 }
-                if is_clean_short_body(&error) {
+                // A complete 206 slice that stops short of the known size is a
+                // prefix of the file, however short or however framed.
+                let whole_slice = promised_end == Some(downloaded);
+                if is_clean_short_body(&error) && !whole_slice {
                     if let Some((actual, expected)) = lengthless_size_mismatch(
                         accept_new_size,
                         announced_length,
@@ -1225,6 +1246,14 @@ pub async fn run_http_download_with_ctx(
             }
         }
     }
+}
+
+/// Whether the slice `start..=end` is long enough to continue without backoff.
+/// A slice whose length does not fit in a `u64` is not a slice.
+fn continues_at_once(start: u64, end: u64) -> bool {
+    end.checked_sub(start)
+        .and_then(|span| span.checked_add(1))
+        .is_some_and(|len| len >= MIN_CONTINUED_SLICE)
 }
 
 enum ReconnectAction {
@@ -1883,7 +1912,7 @@ pub(crate) async fn apply_preflight(
         plan,
     )
     .await;
-    let info = match probed {
+    let mut info = match probed {
         super::preflight::ProbeOutcome::Probed(info) => info,
         super::preflight::ProbeOutcome::Redirected(target) => {
             // The probe may have spent a one-time redirect. Go on from its target.
@@ -1899,14 +1928,33 @@ pub(crate) async fn apply_preflight(
         }
     };
     // No Range probe confirmed this size. If the GET disagrees, a
-    // `Content-Range` total gets to settle it.
-    if head_only
-        && plan.prove_ranges
-        && ctx.job.total_bytes == 0
-        && ctx.job.validators.is_empty()
-        && !ctx.job.rejected_partial
-    {
+    // `Content-Range` total gets to settle it. An earlier attempt that stored
+    // HEAD's size and saved no bytes leaves that open too.
+    if head_only && plan.prove_ranges && !ctx.job.rejected_partial {
         ctx.direct.head_only_size = info.total_bytes;
+    }
+    // A resumed transfer already has a size from a GET body. HEAD alone must
+    // not replace it when a `Content-Range` total confirms the stored one.
+    if head_only && !plan.prove_ranges && !plan.skip_range_probes && !ctx.job.rejected_partial {
+        let stored = match &oracle {
+            ResumeOracle::Multi { map } => Some(map.total_bytes).filter(|&n| n > 0),
+            _ => known_expected_size(ctx.job.total_bytes, &ctx.job.validators),
+        };
+        if let (Some(stored), Some(claimed)) = (stored, info.total_bytes) {
+            if stored != claimed {
+                let confirmed = super::preflight::confirm_total_with_range(
+                    &client,
+                    &ctx.job.url,
+                    &ctx.resolved_url,
+                    ctx.handoff_auth.as_ref(),
+                    &ctx.control,
+                )
+                .await;
+                if confirmed == Some(stored) {
+                    info.total_bytes = Some(stored);
+                }
+            }
+        }
     }
     ctx.resolved_url = info.final_url.clone();
     let identity = preflight_commit_identity(&ctx.job, &info);

@@ -17,9 +17,9 @@ use super::client::{download_client, download_client_for_slot};
 use super::conn_budget::{host_key_for_budget, ConnectionPermit};
 use super::context::TransferContext;
 use super::fetch::{
-    classify_segment_status, control_outcome, etags_differ, fetch_charged, fetch_range,
-    last_modified_differs, sleep_interruptible, Charge, FetchOutcome, FetchRequest, RangeSpec,
-    RangeStatus, STALL_TIMEOUT,
+    classify_segment_status, control_outcome, etags_differ, fetch_range, fetch_traced,
+    last_modified_differs, sleep_interruptible, Charge, FetchOutcome, FetchRequest, HopTrace,
+    RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::metadata_len;
 use super::job::{ContentValidators, DownloadError, FailureCategory};
@@ -155,7 +155,8 @@ pub(crate) async fn open(ctx: &mut TransferContext) -> Option<PreflightInfo> {
     let mut attempt = 0;
     let (result, ttfb) = loop {
         let started = Instant::now();
-        let result = fetch_charged(
+        let trace = HopTrace::default();
+        let result = fetch_traced(
             FetchRequest {
                 client: &client,
                 job_url: &ctx.job.url,
@@ -167,13 +168,19 @@ pub(crate) async fn open(ctx: &mut TransferContext) -> Option<PreflightInfo> {
                 control: &ctx.control,
                 header_timeout: STALL_TIMEOUT,
             },
+            None,
             Some(Charge {
                 budget: &ctx.conn_budget,
                 permit: &mut held,
             }),
+            &trace,
         )
         .await;
         let ttfb = started.elapsed();
+        // The redirector may work only once. Any retry goes to its target.
+        if let Some(target) = trace.target() {
+            ctx.resolved_url = target;
+        }
         attempt += 1;
         if attempt > FIRST_RETRIES {
             break (result, ttfb);

@@ -47,6 +47,8 @@ pub(crate) const EVICT_NONE: u8 = 0;
 pub(crate) const EVICT_STALL: u8 = 1;
 pub(crate) const EVICT_OUTLIER: u8 = 2;
 pub(crate) const EVICT_COLLAPSE: u8 = 3;
+/// An open body takes over the segment this request asked for.
+pub(crate) const EVICT_YIELD: u8 = 4;
 
 /// Shared clock for one transfer, in milliseconds since it started.
 #[derive(Clone, Copy)]
@@ -271,6 +273,13 @@ impl ConnMonitor {
             .is_ok()
         {
             self.evicted.notify_waiters();
+        }
+    }
+
+    /// Ask the owner to give up its pending request.
+    pub(crate) fn request_yield(&self) {
+        if self.is_connecting() {
+            self.request_eviction(self.epoch(), EVICT_YIELD);
         }
     }
 

@@ -13,9 +13,9 @@ use super::context::TransferContext;
 use super::direct::PrimedSegment;
 use super::eta::EtaSmoother;
 use super::fetch::{
-    classify_segment_status, continue_redirect, control_outcome, etags_differ, fetch_charged,
-    last_modified_differs, present, sleep_interruptible, Charge, FetchOutcome, FetchRequest,
-    RangeSpec, RangeStatus, STALL_TIMEOUT,
+    classify_segment_status, control_outcome, etags_differ, fetch_charged, fetch_hedged,
+    fetch_traced, last_modified_differs, present, sleep_interruptible, Charge, FetchOutcome,
+    FetchRequest, HopTrace, RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{ensure_parent_directory, is_untracked_preallocate_hole, metadata_len};
 use super::http::{
@@ -36,7 +36,7 @@ use super::resume::{
 };
 use super::schedule::{
     min_piece, split_keep, worth_waiting, Clock, ConnMonitor, Observed, Supervisor, EVICT_COLLAPSE,
-    EVICT_NONE, TICK_MS,
+    EVICT_NONE, EVICT_STALL, EVICT_YIELD, TICK_MS,
 };
 use super::segment::{partition, Segment, SegmentMap, SegmentState, MIN_SEGMENT_SIZE};
 use super::segment_io::{try_preallocate, SegmentFileWriter};
@@ -53,11 +53,15 @@ const DROPS_BEFORE_RETIRE: u32 = 2;
 const SIBLING_GRACE: Duration = Duration::from_millis(1500);
 const DENIED_RETRY_DELAY: Duration = Duration::from_millis(300);
 const MAX_ROUTE_REFRESHES: u32 = 16;
-const REFRESH_MIN_AGE: Duration = Duration::from_secs(1);
 const RATE_LIMIT_HITS_BEFORE_RETIRE: u32 = 2;
 const REFRESH_RETRIES: u32 = 4;
 /// How long an open body waits for requests inside the range it covers.
 const COVER_WAIT: Duration = Duration::from_secs(3);
+/// How long workers get to hand their segments to an open body.
+const YIELD_GRACE: Duration = Duration::from_secs(1);
+/// How long a body the supervisor wants replaced stays open while its
+/// replacement is requested.
+const SPARE_HOLD: Duration = Duration::from_secs(2);
 /// Pause before a retired worker tries the host again.
 const REVIVE_AFTER_DROP: Duration = Duration::from_secs(1);
 const REVIVE_AFTER_REFUSAL: Duration = Duration::from_secs(4);
@@ -646,8 +650,13 @@ struct SegmentSlot {
     /// The host refused a request for this slot. The open body of the slot
     /// with this id will fill it.
     orphan_of: Option<u64>,
-    /// Its first request has not been answered yet.
+    /// Its first request has no definite answer yet. Retries after a
+    /// transient failure keep it so.
     expected: bool,
+    /// The worker meant for this slot is queued for a connection.
+    parked: bool,
+    /// An open body stopped waiting for an answer and takes this slot.
+    recalled: bool,
 }
 
 impl SegmentSlot {
@@ -668,6 +677,8 @@ impl SegmentSlot {
             cover: None,
             orphan_of: None,
             expected: false,
+            parked: false,
+            recalled: false,
         }
     }
 
@@ -681,6 +692,12 @@ impl SegmentSlot {
 
     fn claim(&mut self) -> ClaimedSlot {
         self.claimed = true;
+        if self.orphan_of.is_none() {
+            self.recalled = false;
+        }
+        if std::mem::take(&mut self.parked) {
+            self.expected = true;
+        }
         self.orphan_of = None;
         self.state = SegmentState::Active;
         ClaimedSlot {
@@ -964,7 +981,6 @@ struct Revival {
 struct Route {
     url: String,
     generation: u64,
-    since: Option<Instant>,
     /// A response from this generation was accepted.
     served: bool,
     refreshes: u32,
@@ -1138,7 +1154,11 @@ fn steal_terms(shared: &SharedMulti, thief_rate: f64) -> (f64, f64) {
 /// Where to split `slot` and how costly leaving it alone would be.
 fn split_candidate(slot: &SegmentSlot, thief: f64, setup: f64) -> Option<(u64, f64)> {
     // A response that has not delivered yet has no speed to judge.
-    if !slot.claimed || !slot.proven_live.load(Ordering::Acquire) || !slot.monitor.has_data() {
+    if !slot.claimed
+        || slot.recalled
+        || !slot.proven_live.load(Ordering::Acquire)
+        || !slot.monitor.has_data()
+    {
         return None;
     }
     let cursor = slot.cursor();
@@ -1217,6 +1237,7 @@ fn release_slot_to_queue(shared: &SharedMulti, slot_id: u64) {
         if let Some(slot) = state.slot_mut(slot_id) {
             slot.claimed = false;
             slot.expected = false;
+            slot.recalled = false;
             slot.proven_live.store(false, Ordering::Release);
             let committed = slot.committed_offset.load(Ordering::Acquire);
             slot.accepted_cursor.store(committed, Ordering::Release);
@@ -1300,8 +1321,8 @@ async fn run_segment_workers(
         supervisor: Supervisor::default(),
         route: Mutex::new(Route {
             url: ctx.resolved_url.clone(),
-            since: Some(Instant::now()),
-            unresolved: ctx.direct.wanted && ctx.resolved_url == ctx.job.url,
+            // Also when a probe was redirected: its target may redirect again.
+            unresolved: ctx.direct.wanted,
             ..Default::default()
         }),
         route_lock: tokio::sync::Mutex::new(()),
@@ -1378,7 +1399,12 @@ async fn run_segment_workers(
             budget: ctx.conn_budget.clone(),
             writer: writer.clone(),
             shared: shared.clone(),
-            validators: ctx.job.validators.clone(),
+            // An ETag stored before any size leaves `expected_size` empty.
+            // Every segment must still come from a file of the map's size.
+            validators: ContentValidators {
+                expected_size: Some(map.total_bytes),
+                ..ctx.job.validators.clone()
+            },
             primed,
             last_rate: 0.0,
         };
@@ -1640,10 +1666,10 @@ async fn run_worker(client: reqwest::Client, mut task: WorkerTask) -> Result<(),
                 match task.budget.try_acquire(&host).await {
                     Some(permit) => permit,
                     None => {
-                        // Nobody should hold a connection open for a worker
-                        // that is queued behind it.
+                        // Nobody should wait for a worker that is queued
+                        // behind it. An open body fills its slot instead.
                         if let Some(id) = task.initial_slot_id {
-                            settle(&task.shared, id);
+                            park(&task.shared, id);
                         }
                         match acquire_for_worker(&task).await {
                             Some(permit) => permit,
@@ -1686,6 +1712,7 @@ async fn run_worker(client: reqwest::Client, mut task: WorkerTask) -> Result<(),
         if let Some(slot) = state.slot_mut(id) {
             if !slot.claimed {
                 slot.expected = false;
+                slot.parked = false;
                 state.drop_cover(id);
             }
         }
@@ -1803,6 +1830,8 @@ enum SlotOutcome {
     RetireWorker(Retirement),
     /// Left to another worker's open body.
     Orphaned,
+    /// Left to an open body that stopped waiting for an answer.
+    Yielded,
 }
 
 /// `Ok(true)` when the worker ran out of work it could take.
@@ -1853,6 +1882,7 @@ async fn run_worker_loop(
                 return Ok(false);
             }
             Ok(SlotOutcome::Orphaned) => return Ok(false),
+            Ok(SlotOutcome::Yielded) => return Ok(true),
             Err(error) => {
                 finish_slot(&task.shared, claim.id, SegmentState::Failed);
                 return Err(error);
@@ -1884,43 +1914,38 @@ fn segment_request<'a>(
 
 /// Send one segment request with the identity learned so far, charging the
 /// connection to whichever host answers.
-async fn send_segment(
+async fn send_segment_traced(
     client: &reqwest::Client,
     task: &mut WorkerTask,
     url: &str,
     range: RangeSpec,
     follow: Follow,
+    trace: &HopTrace,
 ) -> Result<FetchOutcome, DownloadError> {
     let mut permit = task.permit.take();
     let budget = task.budget.clone();
     let validators = lock(&task.shared.identity).clone();
-    let charge = Some(Charge {
+    let request = segment_request(client, task, url, range, &validators, true);
+    let charge = Charge {
         budget: &budget,
         permit: &mut permit,
-    });
+    };
     let result = match follow {
-        Follow::Yes => {
-            fetch_charged(
-                segment_request(client, task, url, range, &validators, true),
-                charge,
-            )
-            .await
-        }
-        Follow::From(redirect) => {
-            continue_redirect(
-                segment_request(client, task, url, range, &validators, true),
-                *redirect,
-                charge,
-            )
-            .await
-        }
+        Follow::Yes => fetch_traced(request, None, Some(charge), trace).await,
+        Follow::Hedged => fetch_hedged(request, charge, trace, RESOLVE_HEDGE_AFTER).await,
+        Follow::From(redirect) => fetch_traced(request, Some(*redirect), Some(charge), trace).await,
     };
     task.permit = permit;
     result
 }
 
+/// How long the request that resolves the route for every worker may go
+/// unanswered before a second one is sent alongside it.
+const RESOLVE_HEDGE_AFTER: Duration = Duration::from_secs(2);
+
 enum Follow {
     Yes,
+    Hedged,
     From(Box<reqwest::Response>),
 }
 
@@ -1932,7 +1957,6 @@ fn current_route(shared: &SharedMulti) -> (String, u64) {
 fn publish_route(route: &mut Route, url: String) {
     route.url = url;
     route.generation += 1;
-    route.since = Some(Instant::now());
     route.served = true;
     route.unresolved = false;
 }
@@ -1967,10 +1991,14 @@ async fn fetch_segment(
         if lock(&shared.route).unresolved {
             let (url, _) = current_route(&shared);
             claim.monitor.begin_request(shared.clock.now_ms());
-            let outcome = send_segment(client, task, &url, range, Follow::Yes).await?;
+            let trace = HopTrace::default();
+            let result =
+                send_segment_traced(client, task, &url, range, Follow::Hedged, &trace).await;
+            keep_reached_hop(&shared, &trace, &result);
+            let outcome = result?;
             let mut route = lock(&shared.route);
             if accepts(task, &outcome, start, end) {
-                if outcome.final_url != url {
+                if outcome.final_url != url || url != task.job_url {
                     publish_route(&mut route, outcome.final_url.clone());
                 }
                 route.unresolved = false;
@@ -2015,12 +2043,35 @@ async fn fetch_segment(
         return Ok(Fetched::Rerouted);
     }
     let follow = Follow::From(Box::new(outcome.response));
-    let resolved = send_segment(client, task, &url, range, follow).await?;
+    let trace = HopTrace::default();
+    let result = send_segment_traced(client, task, &url, range, follow, &trace).await;
+    keep_reached_hop(&shared, &trace, &result);
+    let resolved = result?;
     let mut route = lock(&shared.route);
     if accepts(task, &resolved, start, end) && resolved.final_url != url {
         publish_route(&mut route, resolved.final_url.clone());
     }
     Ok(Fetched::Got(Box::new(resolved), route.generation))
+}
+
+/// A redirect target failed for a moment. The redirector before it may work
+/// only once, so the next attempt starts at that target.
+fn keep_reached_hop(
+    shared: &SharedMulti,
+    trace: &HopTrace,
+    result: &Result<FetchOutcome, DownloadError>,
+) {
+    let transient = match result {
+        Ok(outcome) => is_transient(&outcome.status),
+        Err(error) => error.retryable,
+    };
+    if let (true, Some(target)) = (transient, trace.target()) {
+        let mut route = lock(&shared.route);
+        route.url = target;
+        route.generation += 1;
+        route.served = false;
+        route.unresolved = true;
+    }
 }
 
 fn is_transient(status: &RangeStatus) -> bool {
@@ -2050,7 +2101,6 @@ fn may_have_expired(status: &RangeStatus) -> bool {
 async fn refresh_route(
     client: &reqwest::Client,
     task: &mut WorkerTask,
-    claim: &ClaimedSlot,
     generation: u64,
     start: u64,
     end: u64,
@@ -2063,16 +2113,11 @@ async fn refresh_route(
         if route.generation != generation {
             return Ok(None);
         }
-        // A brand-new target refused while siblings download is a connection
-        // cap, not an expiry.
-        let young = route
-            .since
-            .is_some_and(|since| since.elapsed() < REFRESH_MIN_AGE);
+        // However young the target is: some links last for one request.
         if route.url == task.job_url
             || !route.served
             || route.refreshes >= MAX_ROUTE_REFRESHES
             || route.refreshed_at == Some(received)
-            || (young && sibling_streaming(&shared, claim.id))
         {
             return Ok(None);
         }
@@ -2080,28 +2125,33 @@ async fn refresh_route(
         route.refreshed_at = Some(received);
     }
     let range = RangeSpec::Closed { start, end };
-    let job_url = task.job_url.clone();
+    let mut url = task.job_url.clone();
     let mut attempt = 0;
     let outcome = loop {
-        let (error, retry_after) =
-            match send_segment(client, task, &job_url, range, Follow::Yes).await {
-                Ok(outcome) => {
-                    match classify_segment_status(
-                        &outcome.status,
-                        start,
-                        end,
-                        task.validators.expected_size,
-                    ) {
-                        Ok(()) => break outcome,
-                        Err(error) if is_transient(&outcome.status) => (error, outcome.retry_after),
-                        Err(_) => return Ok(None),
-                    }
+        let trace = HopTrace::default();
+        let result = send_segment_traced(client, task, &url, range, Follow::Yes, &trace).await;
+        // The original URL may mint a target only once. Retry that target.
+        if let Some(target) = trace.target() {
+            url = target;
+        }
+        let (error, retry_after) = match result {
+            Ok(outcome) => {
+                match classify_segment_status(
+                    &outcome.status,
+                    start,
+                    end,
+                    task.validators.expected_size,
+                ) {
+                    Ok(()) => break outcome,
+                    Err(error) if is_transient(&outcome.status) => (error, outcome.retry_after),
+                    Err(_) => return Ok(None),
                 }
-                Err(error) if error.retryable && error.category == FailureCategory::Network => {
-                    (error, None)
-                }
-                Err(error) => return Err(error),
-            };
+            }
+            Err(error) if error.retryable && error.category == FailureCategory::Network => {
+                (error, None)
+            }
+            Err(error) => return Err(error),
+        };
         attempt += 1;
         if attempt > REFRESH_RETRIES {
             // Let the next refusal try the original URL again.
@@ -2202,6 +2252,35 @@ fn orphan_slot(shared: &SharedMulti, claim: &ClaimedSlot, error: &DownloadError)
     true
 }
 
+/// The host refused to replace an open body. Open bodies finish the file.
+fn stop_replacing(shared: &SharedMulti, error: DownloadError) {
+    lock_state(&shared.state).refused.get_or_insert(error);
+    shared.refused.store(true, Ordering::Release);
+    shared.supervisor.disable_chunking();
+    shared.work_notify.notify_waiters();
+}
+
+/// Give up the body kept for `id` in favor of its replacement. `false` when
+/// the host refused another request meanwhile, so the kept body is needed.
+fn release_spare(shared: &SharedMulti, id: u64) -> bool {
+    let mut state = lock_state(&shared.state);
+    if state.refused.is_some() {
+        return false;
+    }
+    state.drop_cover(id);
+    drop(state);
+    shared.cover_notify.notify_waiters();
+    true
+}
+
+/// Whether a body the supervisor evicts is worth keeping until its
+/// replacement answers. A host known to cap connections refuses the
+/// replacement for as long as the old body is open.
+fn worth_sparing(shared: &SharedMulti, claim: &ClaimedSlot) -> bool {
+    claim.remaining() > 0
+        && !(claim.monitor.reason() == EVICT_STALL && lock_state(&shared.state).capped)
+}
+
 /// Next slot an open body at `position`, carrying bytes through `body_end`,
 /// should fill. Waits a while for requests inside that range to settle.
 async fn next_covered(
@@ -2228,6 +2307,7 @@ async fn next_covered(
             };
             let mut undecided = false;
             let mut take = None;
+            let mut parked = None;
             for (idx, slot) in state.slots.iter().enumerate() {
                 if !inside(slot) {
                     continue;
@@ -2235,6 +2315,15 @@ async fn next_covered(
                 if slot.orphan_of.is_some() || (refused && slot.queued()) {
                     take = Some(idx);
                     break;
+                }
+                // Its worker has no connection to ask with. Reading past an
+                // earlier slot still undecided would give that one up.
+                if slot.parked && slot.queued() {
+                    if !undecided {
+                        take = Some(idx);
+                        break;
+                    }
+                    parked.get_or_insert(idx);
                 }
                 // Its answer decides whether these bytes are needed. A slot
                 // nobody has claimed may be waiting for this very connection.
@@ -2244,6 +2333,21 @@ async fn next_covered(
                         break;
                     }
                 }
+            }
+            let mut patience = if refused { STALL_TIMEOUT } else { COVER_WAIT };
+            if take.is_none() && undecided && !refused && started.elapsed() >= patience {
+                // No answer in time. Fill those bytes from this body rather
+                // than close it and depend on an answer that may be a refusal.
+                for slot in &mut state.slots {
+                    if inside(slot) && slot.expected && slot.claimed {
+                        slot.recalled = true;
+                        slot.monitor.request_yield();
+                    }
+                }
+                patience += YIELD_GRACE;
+            }
+            if take.is_none() && started.elapsed() >= patience {
+                take = parked;
             }
             if let Some(idx) = take {
                 let claimed = state.slots[idx].claim();
@@ -2259,7 +2363,6 @@ async fn next_covered(
                 }
                 return Some(claimed);
             }
-            let patience = if refused { STALL_TIMEOUT } else { COVER_WAIT };
             if !undecided || started.elapsed() >= patience {
                 state.drop_cover(own);
                 return None;
@@ -2273,13 +2376,35 @@ async fn next_covered(
     }
 }
 
-fn settle(shared: &SharedMulti, id: u64) {
-    let was = lock_state(&shared.state)
-        .slot_mut(id)
-        .is_some_and(|slot| std::mem::take(&mut slot.expected));
-    if was {
-        shared.cover_notify.notify_waiters();
+/// Hand a slot without an answer to the open body that recalled it.
+fn yield_slot(shared: &SharedMulti, claim: &ClaimedSlot) -> bool {
+    let mut state = lock_state(&shared.state);
+    if !state.slot_mut(claim.id).is_some_and(|s| s.recalled) {
+        return false;
     }
+    let owner = state.cover_for(claim.id);
+    if let Some(slot) = state.slot_mut(claim.id) {
+        if owner.is_none() {
+            slot.recalled = false;
+            return false;
+        }
+        slot.claimed = false;
+        slot.expected = false;
+        slot.orphan_of = owner;
+        slot.state = SegmentState::Pending;
+    }
+    drop(state);
+    shared.cover_notify.notify_waiters();
+    true
+}
+
+fn park(shared: &SharedMulti, id: u64) {
+    if let Some(slot) = lock_state(&shared.state).slot_mut(id) {
+        if slot.queued() && std::mem::take(&mut slot.expected) {
+            slot.parked = true;
+        }
+    }
+    shared.cover_notify.notify_waiters();
 }
 
 /// Retry, hand the segment to a sibling that is still being served, or fail.
@@ -2291,7 +2416,6 @@ async fn recover(
     failing_since: &mut Option<u64>,
 ) -> Result<Option<SlotOutcome>, DownloadError> {
     claim.monitor.idle();
-    settle(&task.shared, claim.id);
     if control_outcome(&task.control).is_some() {
         return Ok(Some(SlotOutcome::Control));
     }
@@ -2329,6 +2453,10 @@ async fn run_claimed_slot(
     let mut refusals = 0u32;
     let mut denied_once = false;
     let shared = task.shared.clone();
+    // The body the supervisor wants replaced, kept open with its last byte
+    // until a replacement is served. The link may have expired meanwhile.
+    let mut spare = None;
+    let mut resume_spare = false;
 
     loop {
         if control_outcome(&task.control).is_some() {
@@ -2347,68 +2475,77 @@ async fn run_claimed_slot(
         let mut range_start = claim.start.saturating_add(written);
         claim.accepted_cursor.store(range_start, Ordering::Release);
 
-        let (response, body_end, mut buffered) = if let Some(body) = primed.take() {
-            // Validated when it was opened. It may run past this segment.
-            lock(&shared.route).served = true;
-            (body.outcome.response, body.end, true)
-        } else {
-            drop_cover(&shared, claim.id);
-            let refusal = lock_state(&shared.state).refused.clone();
-            if let Some(error) = refusal {
-                if orphan_slot(&shared, claim, &error) {
-                    return Ok(SlotOutcome::Orphaned);
+        if spare.is_some() && shared.refused.load(Ordering::Acquire) {
+            resume_spare = true;
+        }
+        let (mut stream, body_end, mut buffered) =
+            if let Some((stream, end)) = spare.take_if(|_| std::mem::take(&mut resume_spare)) {
+                (stream, end, true)
+            } else if let Some(body) = primed.take() {
+                // Validated when it was opened. It may run past this segment.
+                lock(&shared.route).served = true;
+                check_identity(&shared, body.outcome.response.headers())?;
+                (open_stream(body.outcome.response)?, body.end, true)
+            } else {
+                if spare.is_none() {
+                    drop_cover(&shared, claim.id);
                 }
-            }
-            let request_end = match shared.supervisor.chunk_cap() {
-                Some(cap) if !task.limiter.is_limited() => {
-                    current_end.min(range_start.saturating_add(cap - 1))
+                if yield_slot(&shared, claim) {
+                    return Ok(SlotOutcome::Yielded);
                 }
-                _ => current_end,
-            };
-            let asked = Instant::now();
-            claim.monitor.begin_request(shared.clock.now_ms());
-            let fetched = fetch_segment(client, task, claim, range_start, request_end).await;
-            claim.monitor.idle();
-
-            let (mut outcome, mut generation) = match fetched {
-                Ok(Fetched::Got(outcome, generation)) => (*outcome, generation),
-                Ok(Fetched::Rerouted) => continue,
-                Ok(Fetched::Evicted) => {
-                    settle(&shared, claim.id);
-                    continue;
-                }
-                Err(error) => match recover(
-                    task,
-                    claim,
-                    error,
-                    &mut short_reconnects,
-                    &mut failing_since,
-                )
-                .await?
-                {
-                    Some(done) => return Ok(done),
-                    None => continue,
-                },
-            };
-
-            if control_outcome(&task.control).is_some() {
-                return Ok(SlotOutcome::Control);
-            }
-
-            if may_have_expired(&outcome.status) {
-                match refresh_route(client, task, claim, generation, range_start, request_end).await
-                {
-                    Ok(Some((fresh, next))) => {
-                        outcome = fresh;
-                        generation = next;
+                let refusal = lock_state(&shared.state).refused.clone();
+                if let Some(error) = refusal {
+                    if orphan_slot(&shared, claim, &error) {
+                        return Ok(SlotOutcome::Orphaned);
                     }
-                    Ok(None) => {
-                        if lock(&shared.route).generation != generation {
-                            continue;
+                }
+                let request_end = match shared.supervisor.chunk_cap() {
+                    Some(cap) if !task.limiter.is_limited() => {
+                        current_end.min(range_start.saturating_add(cap - 1))
+                    }
+                    _ => current_end,
+                };
+                let asked = Instant::now();
+                claim.monitor.begin_request(shared.clock.now_ms());
+                let fetched = {
+                    let fetch = fetch_segment(client, task, claim, range_start, request_end);
+                    tokio::pin!(fetch);
+                    let hold = SPARE_HOLD
+                        .max(Duration::from_secs_f64(shared.supervisor.ttfb_s() * 8.0))
+                        .min(STALL_TIMEOUT);
+                    tokio::select! {
+                        biased;
+                        fetched = &mut fetch => fetched,
+                        _ = tokio::time::sleep(hold), if spare.is_some() => {
+                            // Some hosts queue a connection over their limit
+                            // until another one closes.
+                            if release_spare(&shared, claim.id) {
+                                spare = None;
+                            }
+                            fetch.await
                         }
                     }
+                };
+                let recalled = claim.monitor.reason() == EVICT_YIELD;
+                claim.monitor.idle();
+                if recalled && yield_slot(&shared, claim) {
+                    return Ok(SlotOutcome::Yielded);
+                }
+                let mut give_up_spare = || {
+                    if spare.take().is_some() {
+                        drop_cover(&shared, claim.id);
+                    }
+                };
+
+                let (mut outcome, mut generation) = match fetched {
+                    Ok(Fetched::Got(outcome, generation)) => (*outcome, generation),
+                    Ok(Fetched::Rerouted) => continue,
+                    Ok(Fetched::Evicted) => {
+                        give_up_spare();
+                        continue;
+                    }
                     Err(error) => {
-                        drop(outcome);
+                        give_up_spare();
                         match recover(
                             task,
                             claim,
@@ -2422,86 +2559,138 @@ async fn run_claimed_slot(
                             None => continue,
                         }
                     }
+                };
+
+                if control_outcome(&task.control).is_some() {
+                    return Ok(SlotOutcome::Control);
                 }
-            }
 
-            let FetchOutcome {
-                response,
-                status: range_status,
-                retry_after,
-                ..
-            } = outcome;
-
-            // A 206 is about to be written at this offset. Name a non-identity
-            // coding before the range-size check, and before `stream_segment`.
-            if matches!(range_status, RangeStatus::Partial { .. }) {
-                if let Err(error) = reject_encoded_body(response.headers()) {
-                    if control_outcome(&task.control).is_some() {
-                        return Ok(SlotOutcome::Control);
+                if may_have_expired(&outcome.status) {
+                    match refresh_route(client, task, generation, range_start, request_end).await {
+                        Ok(Some((fresh, next))) => {
+                            outcome = fresh;
+                            generation = next;
+                        }
+                        Ok(None) => {
+                            if lock(&shared.route).generation != generation {
+                                continue;
+                            }
+                        }
+                        Err(error) => {
+                            drop(outcome);
+                            give_up_spare();
+                            match recover(
+                                task,
+                                claim,
+                                error,
+                                &mut short_reconnects,
+                                &mut failing_since,
+                            )
+                            .await?
+                            {
+                                Some(done) => return Ok(done),
+                                None => continue,
+                            }
+                        }
                     }
-                    return Err(error);
                 }
-            }
 
-            let is_rate_limited = matches!(
-                range_status,
-                RangeStatus::Other {
-                    status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
+                let FetchOutcome {
+                    response,
+                    status: range_status,
+                    retry_after,
                     ..
-                }
-            );
-            if is_rate_limited {
-                shared.supervisor.disable_chunking();
-            }
+                } = outcome;
 
-            if let Err(error) = classify_segment_status(
-                &range_status,
-                range_start,
-                request_end,
-                task.validators.expected_size,
-            ) {
-                // A spent quota or an expired link. A response that is still
-                // open and carries these bytes can finish them.
-                if may_have_expired(&range_status) && orphan_slot(&shared, claim, &error) {
-                    return Ok(SlotOutcome::Orphaned);
-                }
-                settle(&shared, claim.id);
-                // Adaptive concurrency backoff: if the server turns away excess
-                // connections (429, 503, or another 5xx) while sibling workers
-                // are downloading, retire this worker and return the segment to
-                // the queue instead of exhausting retries and aborting healthy
-                // siblings.
-                if is_transient(&range_status) {
-                    refusals = refusals.saturating_add(1);
-                    let served = sibling_streaming(&shared, claim.id)
-                        || (is_rate_limited
-                            && shared.active.load(Ordering::Relaxed) > 1
-                            && shared.healthy_workers.load(Ordering::Relaxed) >= 1);
-                    if served && (task.revived || refusals >= RATE_LIMIT_HITS_BEFORE_RETIRE) {
-                        return Ok(SlotOutcome::RetireWorker(Retirement::Refused));
-                    }
-                }
-                // Other hosts answer the connection over their limit with 403.
-                if matches!(
-                    range_status,
-                    RangeStatus::AuthDenied {
-                        status: StatusCode::FORBIDDEN
-                    }
-                ) {
-                    drop(response);
-                    if sibling_is_served(task, claim.id).await {
-                        return Ok(SlotOutcome::RetireWorker(Retirement::Refused));
-                    }
-                    // The host may still count the connection this worker
-                    // just finished. One short wait tells that apart.
-                    if !denied_once && shared.received.load(Ordering::Relaxed) > 0 {
-                        denied_once = true;
-                        if sleep_interruptible(&task.control, DENIED_RETRY_DELAY)
-                            .await
-                            .is_some()
-                        {
+                // A 206 is about to be written at this offset. Name a non-identity
+                // coding before the range-size check, and before `stream_segment`.
+                if matches!(range_status, RangeStatus::Partial { .. }) {
+                    if let Err(error) = reject_encoded_body(response.headers()) {
+                        if control_outcome(&task.control).is_some() {
                             return Ok(SlotOutcome::Control);
                         }
+                        return Err(error);
+                    }
+                }
+
+                let is_rate_limited = matches!(
+                    range_status,
+                    RangeStatus::Other {
+                        status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
+                        ..
+                    }
+                );
+                if is_rate_limited {
+                    shared.supervisor.disable_chunking();
+                }
+
+                if let Err(error) = classify_segment_status(
+                    &range_status,
+                    range_start,
+                    request_end,
+                    task.validators.expected_size,
+                ) {
+                    if spare.is_some() {
+                        if may_have_expired(&range_status) {
+                            stop_replacing(&shared, error);
+                            resume_spare = true;
+                            continue;
+                        }
+                        spare = None;
+                        drop_cover(&shared, claim.id);
+                    }
+                    // A spent quota or an expired link. A response that is still
+                    // open and carries these bytes can finish them.
+                    if may_have_expired(&range_status) && orphan_slot(&shared, claim, &error) {
+                        return Ok(SlotOutcome::Orphaned);
+                    }
+                    // Adaptive concurrency backoff: if the server turns away excess
+                    // connections (429, 503, or another 5xx) while sibling workers
+                    // are downloading, retire this worker and return the segment to
+                    // the queue instead of exhausting retries and aborting healthy
+                    // siblings.
+                    if is_transient(&range_status) {
+                        refusals = refusals.saturating_add(1);
+                        let served = sibling_streaming(&shared, claim.id)
+                            || (is_rate_limited
+                                && shared.active.load(Ordering::Relaxed) > 1
+                                && shared.healthy_workers.load(Ordering::Relaxed) >= 1);
+                        if served && (task.revived || refusals >= RATE_LIMIT_HITS_BEFORE_RETIRE) {
+                            return Ok(SlotOutcome::RetireWorker(Retirement::Refused));
+                        }
+                    }
+                    // Other hosts answer the connection over their limit with 403.
+                    if matches!(
+                        range_status,
+                        RangeStatus::AuthDenied {
+                            status: StatusCode::FORBIDDEN
+                        }
+                    ) {
+                        drop(response);
+                        if sibling_is_served(task, claim.id).await {
+                            return Ok(SlotOutcome::RetireWorker(Retirement::Refused));
+                        }
+                        // The host may still count the connection this worker
+                        // just finished. One short wait tells that apart.
+                        if !denied_once && shared.received.load(Ordering::Relaxed) > 0 {
+                            denied_once = true;
+                            if sleep_interruptible(&task.control, DENIED_RETRY_DELAY)
+                                .await
+                                .is_some()
+                            {
+                                return Ok(SlotOutcome::Control);
+                            }
+                            continue;
+                        }
+                        if control_outcome(&task.control).is_some() {
+                            return Ok(SlotOutcome::Control);
+                        }
+                        return Err(error);
+                    }
+                    if error.retryable
+                        && try_segment_reconnect(task, &error, retry_after, &mut short_reconnects)
+                            .await?
+                    {
                         continue;
                     }
                     if control_outcome(&task.control).is_some() {
@@ -2509,44 +2698,40 @@ async fn run_claimed_slot(
                     }
                     return Err(error);
                 }
-                if error.retryable
-                    && try_segment_reconnect(task, &error, retry_after, &mut short_reconnects)
-                        .await?
+
+                if spare.is_some() {
+                    if !release_spare(&shared, claim.id) {
+                        resume_spare = true;
+                        continue;
+                    }
+                    spare = None;
+                }
+                refusals = 0;
+                denied_once = false;
+                revival_succeeded(task);
+                shared
+                    .supervisor
+                    .note_ttfb(asked.elapsed().as_millis() as u64);
                 {
-                    continue;
+                    let mut route = lock(&shared.route);
+                    if route.generation == generation {
+                        route.served = true;
+                    }
                 }
-                if control_outcome(&task.control).is_some() {
-                    return Ok(SlotOutcome::Control);
-                }
-                return Err(error);
-            }
 
-            refusals = 0;
-            denied_once = false;
-            revival_succeeded(task);
-            shared
-                .supervisor
-                .note_ttfb(asked.elapsed().as_millis() as u64);
-            {
-                let mut route = lock(&shared.route);
-                if route.generation == generation {
-                    route.served = true;
-                }
-            }
-
-            // Honor a shorter 206. The next loop requests the remainder.
-            let response_end = match range_status {
-                RangeStatus::Partial { end: got, .. } => got,
-                _ => request_end,
+                // Honor a shorter 206. The next loop requests the remainder.
+                let response_end = match range_status {
+                    RangeStatus::Partial { end: got, .. } => got,
+                    _ => request_end,
+                };
+                check_identity(&shared, response.headers())?;
+                (open_stream(response)?, response_end, false)
             };
-            (response, response_end, false)
-        };
-
-        check_identity(&shared, response.headers())?;
-        let mut stream = open_stream(response)?;
         if let Some(slot) = lock_state(&shared.state).slot_mut(claim.id) {
             slot.cover = Some(body_end);
-            slot.expected = false;
+            if std::mem::take(&mut slot.expected) {
+                slot.recalled = false;
+            }
         }
         shared.cover_notify.notify_waiters();
 
@@ -2619,7 +2804,11 @@ async fn run_claimed_slot(
                     }
                 }
                 Ok(StreamSegmentEnd::Recycled) => {
-                    drop_cover(&shared, claim.id);
+                    if worth_sparing(&shared, claim) {
+                        spare = Some((stream, body_end));
+                    } else {
+                        drop_cover(&shared, claim.id);
+                    }
                     short_reconnects = 0;
                     failing_since = None;
                     break;
