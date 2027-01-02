@@ -18,6 +18,8 @@ import {
 } from '@rusticdl/protocol';
 import {
   cookieAllowedForHandoff,
+  cookieAppliesToHost,
+  cookieSearchDomains,
   cookieStoreIdForHandoff,
   cookieUrlsForHandoff,
   handoffReferrer,
@@ -326,23 +328,34 @@ export async function collectHandoffAuth(
       const origin = httpOrigin(cookieUrl);
       if (!origin) continue;
       const sameSite = !crossedSites && isSameSiteForCookies(cookieUrl, initiatorUrl);
-      const scoped = extra.finalUrl && extra.finalUrl !== cookieUrl
+      const captured = byOrigin.get(origin)
+        ?.some((header) => header.name.toLowerCase() === 'cookie') ?? false;
+      let scoped = extra.finalUrl && extra.finalUrl !== cookieUrl
         && httpOrigin(extra.finalUrl) === origin
         ? [...cookies, ...(await jar(extra.finalUrl))]
         : cookies;
+      // A cached Cookie header may hold cookies scoped to any path of this host.
+      if (captured) {
+        const host = new URL(cookieUrl).hostname;
+        const found = await Promise.all(cookieSearchDomains(host).map((domain) =>
+          browser.cookies.getAll(storeId ? { domain, storeId } : { domain })));
+        scoped = [...scoped, ...found.flat().filter((cookie) => cookieAppliesToHost(cookie, host))];
+      }
       const strict = [...new Set(scoped
         .filter((cookie) => (cookie.sameSite ?? '').toLowerCase() === 'strict')
         .map((cookie) => cookie.name))];
-      if (crossedSites && strict.length > 0) dropCapturedCookies(byOrigin, origin, strict);
+      // A cached Cookie header may come from an earlier same-site visit.
+      if (!sameSite && strict.length > 0) dropCapturedCookies(byOrigin, origin, strict);
       const allowed = cookies.filter((cookie) =>
         cookieAllowedForHandoff(cookie, { sameSite, topLevelNavigation, unspecifiedIsLax }),
       );
-      if (allowed.length === 0) continue;
-      mergeOriginHeaders(byOrigin, origin, [{
-        name: 'Cookie',
-        value: allowed.map((cookie) => `${cookie.name}=${cookie.value}`).join('; '),
-      }]);
-      if (sameSite && strict.length > 0) {
+      if (allowed.length > 0) {
+        mergeOriginHeaders(byOrigin, origin, [{
+          name: 'Cookie',
+          value: allowed.map((cookie) => `${cookie.name}=${cookie.value}`).join('; '),
+        }]);
+      }
+      if (sameSite && strict.length > 0 && (captured || allowed.length > 0)) {
         mergeOriginHeaders(byOrigin, origin, [{
           name: STRICT_COOKIES_MARKER,
           value: strict.join('; '),

@@ -767,6 +767,31 @@ export function isSameSiteForCookies(
   }
 }
 
+/**
+ * Every domain that can own cookies sent to `host`. `cookies.getAll` with a
+ * domain returns that domain's cookies and its subdomains', never a parent's.
+ */
+export function cookieSearchDomains(host: string): string[] {
+  const name = host.toLowerCase();
+  if (isIpLiteralHost(name)) return [name.replace(/^\[|\]$/g, '')];
+  const labels = name.split('.');
+  const domains = [name];
+  for (let i = 1; i < labels.length - 1; i += 1) domains.push(labels.slice(i).join('.'));
+  return domains;
+}
+
+/** Whether a cookie found by domain can be sent to some path on `host`. */
+export function cookieAppliesToHost(
+  cookie: { domain?: string; hostOnly?: boolean },
+  host: string,
+): boolean {
+  const name = host.toLowerCase().replace(/^\[|\]$/g, '');
+  const domain = (cookie.domain ?? '').toLowerCase().replace(/^\./, '').replace(/^\[|\]$/g, '');
+  if (!domain) return false;
+  if (domain === name) return true;
+  return cookie.hostOnly !== true && !isIpLiteralHost(name) && name.endsWith(`.${domain}`);
+}
+
 export type HandoffCookieLike = { name: string; value: string; sameSite?: string };
 
 /**

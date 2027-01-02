@@ -193,7 +193,7 @@ pub(crate) async fn fetch_charged(
     charge: Option<Charge<'_>>,
 ) -> Result<FetchOutcome, DownloadError> {
     if req.follow_redirects {
-        return follow_charged(req, None, charge).await;
+        return follow_charged(req, None, charge, None).await;
     }
     let mut charge = charge;
     refuse_downgrade(is_https(req.job_url), req.url)?;
@@ -212,14 +212,116 @@ pub(crate) async fn fetch_charged(
     Ok(outcome_for(response, req.url.to_string(), req.range))
 }
 
-/// Continue a redirect chain from a 3xx that was already received for
-/// `req.url`, so the redirecting URL is not requested a second time.
-pub(crate) async fn continue_redirect(
+/// The furthest redirect target a request reached. Unlike
+/// [`FetchOutcome::final_url`] it survives a network error at that target.
+#[derive(Default)]
+pub(crate) struct HopTrace(std::sync::Mutex<Option<String>>);
+
+impl HopTrace {
+    fn reached(&self, url: &str) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(url.to_string());
+    }
+
+    /// `None` while no redirect was followed.
+    pub(crate) fn target(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// Follow redirects from `req.url` and record each target in `trace`. With a
+/// 3xx already received for `req.url`, that URL is not requested again.
+pub(crate) async fn fetch_traced(
     req: FetchRequest<'_>,
-    redirect: reqwest::Response,
+    redirect: Option<reqwest::Response>,
     charge: Option<Charge<'_>>,
+    trace: &HopTrace,
 ) -> Result<FetchOutcome, DownloadError> {
-    follow_charged(req, Some(redirect), charge).await
+    follow_charged(req, redirect, charge, Some(trace)).await
+}
+
+/// [`fetch_traced`] for a request other connections wait on. When no answer
+/// comes within `after` and a connection is spare, the hop being waited on is
+/// asked a second time. The first 206 wins. If neither brings one, the first
+/// request's result stands, so a slow one-time link loses nothing.
+pub(crate) async fn fetch_hedged(
+    req: FetchRequest<'_>,
+    charge: Charge<'_>,
+    trace: &HopTrace,
+    after: Duration,
+) -> Result<FetchOutcome, DownloadError> {
+    let budget = charge.budget;
+    let mut permit = charge.permit.take();
+    let again = FetchRequest { ..req };
+    let start = req.url.to_string();
+    let control = req.control;
+    let usable = |result: &Result<FetchOutcome, DownloadError>| {
+        matches!(
+            result,
+            Ok(FetchOutcome {
+                status: RangeStatus::Partial { .. },
+                ..
+            })
+        )
+    };
+
+    let mut spare = None;
+    let spare_trace = HopTrace::default();
+    let (result, won) = {
+        let first = fetch_traced(
+            req,
+            None,
+            Some(Charge {
+                budget,
+                permit: &mut permit,
+            }),
+            trace,
+        );
+        tokio::pin!(first);
+        tokio::select! {
+            biased;
+            result = &mut first => (result, false),
+            _ = sleep(after) => {
+                let hop = trace.target().unwrap_or(start);
+                spare = budget.try_acquire(&host_key_for_budget(&hop)).await;
+                if spare.is_none() {
+                    (first.await, false)
+                } else {
+                    let second = fetch_traced(
+                        FetchRequest { url: &hop, ..again },
+                        None,
+                        Some(Charge {
+                            budget,
+                            permit: &mut spare,
+                        }),
+                        &spare_trace,
+                    );
+                    tokio::pin!(second);
+                    tokio::select! {
+                        biased;
+                        result = &mut first => {
+                            if usable(&result) || control_outcome(control).is_some() {
+                                (result, false)
+                            } else {
+                                match tokio::time::timeout(after, second).await {
+                                    Ok(other) if usable(&other) => (other, true),
+                                    _ => (result, false),
+                                }
+                            }
+                        }
+                        other = &mut second => {
+                            if usable(&other) {
+                                (other, true)
+                            } else {
+                                (first.await, false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    *charge.permit = if won { spare } else { permit };
+    result
 }
 
 fn outcome_for(response: reqwest::Response, final_url: String, range: RangeSpec) -> FetchOutcome {
@@ -255,6 +357,7 @@ async fn follow_charged(
     req: FetchRequest<'_>,
     mut first: Option<reqwest::Response>,
     mut charge: Option<Charge<'_>>,
+    trace: Option<&HopTrace>,
 ) -> Result<FetchOutcome, DownloadError> {
     let mut chain = Chain::new(req.url, is_https(req.job_url));
     refuse_downgrade(chain.secure, req.url)?;
@@ -274,13 +377,9 @@ async fn follow_charged(
                     }
                 }
                 let response = send_for(&req, &chain.current, req.range).await?;
-                // Some redirectors reject Range. Ask once more without it,
-                // only to learn where they point.
-                if response.status() == StatusCode::BAD_REQUEST
-                    && sends_range
-                    && chain.redirects == 0
-                    && req.url == req.job_url
-                {
+                // Some redirectors reject Range, on any hop of the chain. Ask
+                // once more without it, only to learn where they point.
+                if response.status() == StatusCode::BAD_REQUEST && sends_range {
                     let plain =
                         send_for(&req, &chain.current, RangeSpec::Open { start: 0 }).await?;
                     if plain.status().is_redirection() {
@@ -295,6 +394,9 @@ async fn follow_charged(
         };
         if !chain.advance(&response)? {
             return Ok(outcome_for(response, chain.current, req.range));
+        }
+        if let Some(trace) = trace {
+            trace.reached(&chain.current);
         }
     }
 }

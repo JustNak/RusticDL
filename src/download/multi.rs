@@ -13,9 +13,9 @@ use super::context::TransferContext;
 use super::direct::PrimedSegment;
 use super::eta::EtaSmoother;
 use super::fetch::{
-    classify_segment_status, continue_redirect, control_outcome, etags_differ, fetch_charged,
-    last_modified_differs, present, sleep_interruptible, Charge, FetchOutcome, FetchRequest,
-    RangeSpec, RangeStatus, STALL_TIMEOUT,
+    classify_segment_status, control_outcome, etags_differ, fetch_charged, fetch_hedged,
+    fetch_traced, last_modified_differs, present, sleep_interruptible, Charge, FetchOutcome,
+    FetchRequest, HopTrace, RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{ensure_parent_directory, is_untracked_preallocate_hole, metadata_len};
 use super::http::{
@@ -53,7 +53,6 @@ const DROPS_BEFORE_RETIRE: u32 = 2;
 const SIBLING_GRACE: Duration = Duration::from_millis(1500);
 const DENIED_RETRY_DELAY: Duration = Duration::from_millis(300);
 const MAX_ROUTE_REFRESHES: u32 = 16;
-const REFRESH_MIN_AGE: Duration = Duration::from_secs(1);
 const RATE_LIMIT_HITS_BEFORE_RETIRE: u32 = 2;
 const REFRESH_RETRIES: u32 = 4;
 /// How long an open body waits for requests inside the range it covers.
@@ -964,7 +963,6 @@ struct Revival {
 struct Route {
     url: String,
     generation: u64,
-    since: Option<Instant>,
     /// A response from this generation was accepted.
     served: bool,
     refreshes: u32,
@@ -1300,8 +1298,8 @@ async fn run_segment_workers(
         supervisor: Supervisor::default(),
         route: Mutex::new(Route {
             url: ctx.resolved_url.clone(),
-            since: Some(Instant::now()),
-            unresolved: ctx.direct.wanted && ctx.resolved_url == ctx.job.url,
+            // Also when a probe was redirected: its target may redirect again.
+            unresolved: ctx.direct.wanted,
             ..Default::default()
         }),
         route_lock: tokio::sync::Mutex::new(()),
@@ -1378,7 +1376,12 @@ async fn run_segment_workers(
             budget: ctx.conn_budget.clone(),
             writer: writer.clone(),
             shared: shared.clone(),
-            validators: ctx.job.validators.clone(),
+            // An ETag stored before any size leaves `expected_size` empty.
+            // Every segment must still come from a file of the map's size.
+            validators: ContentValidators {
+                expected_size: Some(map.total_bytes),
+                ..ctx.job.validators.clone()
+            },
             primed,
             last_rate: 0.0,
         };
@@ -1884,43 +1887,38 @@ fn segment_request<'a>(
 
 /// Send one segment request with the identity learned so far, charging the
 /// connection to whichever host answers.
-async fn send_segment(
+async fn send_segment_traced(
     client: &reqwest::Client,
     task: &mut WorkerTask,
     url: &str,
     range: RangeSpec,
     follow: Follow,
+    trace: &HopTrace,
 ) -> Result<FetchOutcome, DownloadError> {
     let mut permit = task.permit.take();
     let budget = task.budget.clone();
     let validators = lock(&task.shared.identity).clone();
-    let charge = Some(Charge {
+    let request = segment_request(client, task, url, range, &validators, true);
+    let charge = Charge {
         budget: &budget,
         permit: &mut permit,
-    });
+    };
     let result = match follow {
-        Follow::Yes => {
-            fetch_charged(
-                segment_request(client, task, url, range, &validators, true),
-                charge,
-            )
-            .await
-        }
-        Follow::From(redirect) => {
-            continue_redirect(
-                segment_request(client, task, url, range, &validators, true),
-                *redirect,
-                charge,
-            )
-            .await
-        }
+        Follow::Yes => fetch_traced(request, None, Some(charge), trace).await,
+        Follow::Hedged => fetch_hedged(request, charge, trace, RESOLVE_HEDGE_AFTER).await,
+        Follow::From(redirect) => fetch_traced(request, Some(*redirect), Some(charge), trace).await,
     };
     task.permit = permit;
     result
 }
 
+/// How long the request that resolves the route for every worker may go
+/// unanswered before a second one is sent alongside it.
+const RESOLVE_HEDGE_AFTER: Duration = Duration::from_secs(2);
+
 enum Follow {
     Yes,
+    Hedged,
     From(Box<reqwest::Response>),
 }
 
@@ -1932,7 +1930,6 @@ fn current_route(shared: &SharedMulti) -> (String, u64) {
 fn publish_route(route: &mut Route, url: String) {
     route.url = url;
     route.generation += 1;
-    route.since = Some(Instant::now());
     route.served = true;
     route.unresolved = false;
 }
@@ -1967,10 +1964,14 @@ async fn fetch_segment(
         if lock(&shared.route).unresolved {
             let (url, _) = current_route(&shared);
             claim.monitor.begin_request(shared.clock.now_ms());
-            let outcome = send_segment(client, task, &url, range, Follow::Yes).await?;
+            let trace = HopTrace::default();
+            let result =
+                send_segment_traced(client, task, &url, range, Follow::Hedged, &trace).await;
+            keep_reached_hop(&shared, &trace, &result);
+            let outcome = result?;
             let mut route = lock(&shared.route);
             if accepts(task, &outcome, start, end) {
-                if outcome.final_url != url {
+                if outcome.final_url != url || url != task.job_url {
                     publish_route(&mut route, outcome.final_url.clone());
                 }
                 route.unresolved = false;
@@ -2015,12 +2016,35 @@ async fn fetch_segment(
         return Ok(Fetched::Rerouted);
     }
     let follow = Follow::From(Box::new(outcome.response));
-    let resolved = send_segment(client, task, &url, range, follow).await?;
+    let trace = HopTrace::default();
+    let result = send_segment_traced(client, task, &url, range, follow, &trace).await;
+    keep_reached_hop(&shared, &trace, &result);
+    let resolved = result?;
     let mut route = lock(&shared.route);
     if accepts(task, &resolved, start, end) && resolved.final_url != url {
         publish_route(&mut route, resolved.final_url.clone());
     }
     Ok(Fetched::Got(Box::new(resolved), route.generation))
+}
+
+/// A redirect target failed for a moment. The redirector before it may work
+/// only once, so the next attempt starts at that target.
+fn keep_reached_hop(
+    shared: &SharedMulti,
+    trace: &HopTrace,
+    result: &Result<FetchOutcome, DownloadError>,
+) {
+    let transient = match result {
+        Ok(outcome) => is_transient(&outcome.status),
+        Err(error) => error.retryable,
+    };
+    if let (true, Some(target)) = (transient, trace.target()) {
+        let mut route = lock(&shared.route);
+        route.url = target;
+        route.generation += 1;
+        route.served = false;
+        route.unresolved = true;
+    }
 }
 
 fn is_transient(status: &RangeStatus) -> bool {
@@ -2050,7 +2074,6 @@ fn may_have_expired(status: &RangeStatus) -> bool {
 async fn refresh_route(
     client: &reqwest::Client,
     task: &mut WorkerTask,
-    claim: &ClaimedSlot,
     generation: u64,
     start: u64,
     end: u64,
@@ -2063,16 +2086,11 @@ async fn refresh_route(
         if route.generation != generation {
             return Ok(None);
         }
-        // A brand-new target refused while siblings download is a connection
-        // cap, not an expiry.
-        let young = route
-            .since
-            .is_some_and(|since| since.elapsed() < REFRESH_MIN_AGE);
+        // However young the target is: some links last for one request.
         if route.url == task.job_url
             || !route.served
             || route.refreshes >= MAX_ROUTE_REFRESHES
             || route.refreshed_at == Some(received)
-            || (young && sibling_streaming(&shared, claim.id))
         {
             return Ok(None);
         }
@@ -2080,28 +2098,33 @@ async fn refresh_route(
         route.refreshed_at = Some(received);
     }
     let range = RangeSpec::Closed { start, end };
-    let job_url = task.job_url.clone();
+    let mut url = task.job_url.clone();
     let mut attempt = 0;
     let outcome = loop {
-        let (error, retry_after) =
-            match send_segment(client, task, &job_url, range, Follow::Yes).await {
-                Ok(outcome) => {
-                    match classify_segment_status(
-                        &outcome.status,
-                        start,
-                        end,
-                        task.validators.expected_size,
-                    ) {
-                        Ok(()) => break outcome,
-                        Err(error) if is_transient(&outcome.status) => (error, outcome.retry_after),
-                        Err(_) => return Ok(None),
-                    }
+        let trace = HopTrace::default();
+        let result = send_segment_traced(client, task, &url, range, Follow::Yes, &trace).await;
+        // The original URL may mint a target only once. Retry that target.
+        if let Some(target) = trace.target() {
+            url = target;
+        }
+        let (error, retry_after) = match result {
+            Ok(outcome) => {
+                match classify_segment_status(
+                    &outcome.status,
+                    start,
+                    end,
+                    task.validators.expected_size,
+                ) {
+                    Ok(()) => break outcome,
+                    Err(error) if is_transient(&outcome.status) => (error, outcome.retry_after),
+                    Err(_) => return Ok(None),
                 }
-                Err(error) if error.retryable && error.category == FailureCategory::Network => {
-                    (error, None)
-                }
-                Err(error) => return Err(error),
-            };
+            }
+            Err(error) if error.retryable && error.category == FailureCategory::Network => {
+                (error, None)
+            }
+            Err(error) => return Err(error),
+        };
         attempt += 1;
         if attempt > REFRESH_RETRIES {
             // Let the next refusal try the original URL again.
@@ -2396,8 +2419,7 @@ async fn run_claimed_slot(
             }
 
             if may_have_expired(&outcome.status) {
-                match refresh_route(client, task, claim, generation, range_start, request_end).await
-                {
+                match refresh_route(client, task, generation, range_start, request_end).await {
                     Ok(Some((fresh, next))) => {
                         outcome = fresh;
                         generation = next;
