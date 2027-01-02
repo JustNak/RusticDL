@@ -25,6 +25,9 @@ pub mod urls;
 pub mod verify;
 
 #[cfg(test)]
+mod engine_repro_tests;
+
+#[cfg(test)]
 mod regression_tests;
 
 pub use drop_files::extract_urls_from_dropped_paths;

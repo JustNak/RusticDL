@@ -193,7 +193,7 @@ pub(crate) async fn fetch_charged(
     charge: Option<Charge<'_>>,
 ) -> Result<FetchOutcome, DownloadError> {
     if req.follow_redirects {
-        return follow_charged(req, None, charge).await;
+        return follow_charged(req, None, charge, None).await;
     }
     let mut charge = charge;
     refuse_downgrade(is_https(req.job_url), req.url)?;
@@ -219,7 +219,34 @@ pub(crate) async fn continue_redirect(
     redirect: reqwest::Response,
     charge: Option<Charge<'_>>,
 ) -> Result<FetchOutcome, DownloadError> {
-    follow_charged(req, Some(redirect), charge).await
+    follow_charged(req, Some(redirect), charge, None).await
+}
+
+/// The furthest redirect target a request reached. Unlike
+/// [`FetchOutcome::final_url`] it survives a network error at that target.
+#[derive(Default)]
+pub(crate) struct HopTrace(std::sync::Mutex<Option<String>>);
+
+impl HopTrace {
+    fn reached(&self, url: &str) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(url.to_string());
+    }
+
+    /// `None` while no redirect was followed.
+    pub(crate) fn target(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// Follow redirects from `req.url`, or from a 3xx already received for it,
+/// and record each target in `trace`.
+pub(crate) async fn fetch_traced(
+    req: FetchRequest<'_>,
+    redirect: Option<reqwest::Response>,
+    charge: Option<Charge<'_>>,
+    trace: &HopTrace,
+) -> Result<FetchOutcome, DownloadError> {
+    follow_charged(req, redirect, charge, Some(trace)).await
 }
 
 fn outcome_for(response: reqwest::Response, final_url: String, range: RangeSpec) -> FetchOutcome {
@@ -255,6 +282,7 @@ async fn follow_charged(
     req: FetchRequest<'_>,
     mut first: Option<reqwest::Response>,
     mut charge: Option<Charge<'_>>,
+    trace: Option<&HopTrace>,
 ) -> Result<FetchOutcome, DownloadError> {
     let mut chain = Chain::new(req.url, is_https(req.job_url));
     refuse_downgrade(chain.secure, req.url)?;
@@ -295,6 +323,9 @@ async fn follow_charged(
         };
         if !chain.advance(&response)? {
             return Ok(outcome_for(response, chain.current, req.range));
+        }
+        if let Some(trace) = trace {
+            trace.reached(&chain.current);
         }
     }
 }

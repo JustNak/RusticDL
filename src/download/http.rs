@@ -19,8 +19,8 @@ use super::conn_budget::ConnectionBudget;
 use super::engine::EngineRuntimeConfig;
 use super::eta::EtaSmoother;
 use super::fetch::{
-    content_range_size_mismatch, fetch_charged, missing_content_range_error, sleep_interruptible,
-    Charge, FetchRequest, RangeSpec, RangeStatus, STALL_TIMEOUT,
+    content_range_size_mismatch, fetch_traced, missing_content_range_error, sleep_interruptible,
+    Charge, FetchRequest, HopTrace, RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{
     clear_rejected_partial, ensure_parent_directory, metadata_len, move_to_final_path,
@@ -214,10 +214,11 @@ pub async fn run_http_download_with_ctx(
             return Ok(outcome);
         }
 
+        let trace = HopTrace::default();
         let fetch_result = match opened.take() {
             Some(result) => result,
             None => {
-                fetch_charged(
+                fetch_traced(
                     FetchRequest {
                         client: &client,
                         job_url: &job_url,
@@ -231,10 +232,12 @@ pub async fn run_http_download_with_ctx(
                         control: &control,
                         header_timeout: STALL_TIMEOUT,
                     },
+                    None,
                     Some(Charge {
                         budget: &budget,
                         permit: &mut permit,
                     }),
+                    &trace,
                 )
                 .await
             }
@@ -252,6 +255,11 @@ pub async fn run_http_download_with_ctx(
             Err(error) => {
                 if let Some(outcome) = control_outcome(&control) {
                     return Ok(outcome);
+                }
+                // Reconnect to the target that failed, as after a 5xx there.
+                if let Some(target) = trace.target() {
+                    current_url = target;
+                    ctx.resolved_url = current_url.clone();
                 }
                 match prepare_reconnect(
                     &error,
