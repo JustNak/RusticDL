@@ -212,16 +212,6 @@ pub(crate) async fn fetch_charged(
     Ok(outcome_for(response, req.url.to_string(), req.range))
 }
 
-/// Continue a redirect chain from a 3xx that was already received for
-/// `req.url`, so the redirecting URL is not requested a second time.
-pub(crate) async fn continue_redirect(
-    req: FetchRequest<'_>,
-    redirect: reqwest::Response,
-    charge: Option<Charge<'_>>,
-) -> Result<FetchOutcome, DownloadError> {
-    follow_charged(req, Some(redirect), charge, None).await
-}
-
 /// The furthest redirect target a request reached. Unlike
 /// [`FetchOutcome::final_url`] it survives a network error at that target.
 #[derive(Default)]
@@ -238,8 +228,8 @@ impl HopTrace {
     }
 }
 
-/// Follow redirects from `req.url`, or from a 3xx already received for it,
-/// and record each target in `trace`.
+/// Follow redirects from `req.url` and record each target in `trace`. With a
+/// 3xx already received for `req.url`, that URL is not requested again.
 pub(crate) async fn fetch_traced(
     req: FetchRequest<'_>,
     redirect: Option<reqwest::Response>,

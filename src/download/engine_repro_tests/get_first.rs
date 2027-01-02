@@ -138,3 +138,85 @@ async fn r2_h2_single_stream_drop_retries_redirect_target() {
         ["GET /go?s=1", "GET /cdn/f.bin", "GET /cdn/f.bin"]
     );
 }
+
+// ---- M3: resolving the route on resume retries the redirect target ----
+
+async fn resumed_fault(fault: fn() -> Reply) -> Vec<String> {
+    let body = payload(2 * MIB);
+    let srv = one_time_then_fault(body.clone(), fault).await;
+    let dir = Dir::new();
+    let job = dir.mapped(srv.url("/go?s=1"), &body, &[MIB, MIB], &[MIB, 256 * KIB]);
+    resume(&dir, job, config(1), &body).await;
+    srv.log()
+}
+
+const RESUMED_AT_TARGET: [&str; 3] = [
+    "GET /go?s=1 1310720-2097151",
+    "GET /cdn/f.bin 1310720-2097151",
+    "GET /cdn/f.bin 1310720-2097151",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m3_resume_503_retries_redirect_target() {
+    let log = resumed_fault(|| status("503 Service Unavailable")).await;
+    assert_eq!(log, RESUMED_AT_TARGET);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m3_resume_drop_retries_redirect_target() {
+    assert_eq!(resumed_fault(|| Reply::Drop).await, RESUMED_AT_TARGET);
+}
+
+/// With several workers, the next one in line asks the target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m3_next_worker_retries_redirect_target() {
+    let body = payload(4 * MIB);
+    let srv = one_time_then_fault(body.clone(), || status("503 Service Unavailable")).await;
+    let dir = Dir::new();
+    let job = dir.mapped(srv.url("/go?s=1"), &body, &[MIB; 4], &[MIB]);
+    resume(&dir, job, config(3), &body).await;
+    let paths: Vec<String> = srv.seen().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths,
+        [
+            "/go?s=1",
+            "/cdn/f.bin",
+            "/cdn/f.bin",
+            "/cdn/f.bin",
+            "/cdn/f.bin"
+        ]
+    );
+    let log = srv.log();
+    let first = log[0].replace("/go?s=1", "/cdn/f.bin");
+    assert_eq!(log[1], first);
+    let mut want = segments("/cdn/f.bin", MIB, 4).split_off(1);
+    want.push(first);
+    assert_eq!(sorted(log[1..].to_vec()), sorted(want));
+}
+
+/// A probed URL that starts redirecting: the same retry rule applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m3_later_redirect_503_retries_redirect_target() {
+    let body = payload(2 * MIB);
+    let (go, target) = (counter(), counter());
+    let srv = server(body.clone(), move |r| match r.path.as_str() {
+        "/f.bin" if r.head => ok(),
+        "/f.bin" if go() == 0 => redirect("/cdn/f.bin"),
+        "/f.bin" => status("410 Gone"),
+        _ if target() == 0 => status("503 Service Unavailable"),
+        _ => ok(),
+    })
+    .await;
+    let dir = Dir::new();
+    let job = dir.mapped(srv.url("/f.bin"), &body, &[MIB, MIB], &[MIB]);
+    resume(&dir, job, config(1), &body).await;
+    assert_eq!(
+        srv.log(),
+        [
+            "HEAD /f.bin",
+            "GET /f.bin 1048576-2097151",
+            "GET /cdn/f.bin 1048576-2097151",
+            "GET /cdn/f.bin 1048576-2097151",
+        ]
+    );
+}

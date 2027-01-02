@@ -13,8 +13,8 @@ use super::context::TransferContext;
 use super::direct::PrimedSegment;
 use super::eta::EtaSmoother;
 use super::fetch::{
-    classify_segment_status, continue_redirect, control_outcome, fetch_charged,
-    sleep_interruptible, Charge, FetchOutcome, FetchRequest, RangeSpec, RangeStatus, STALL_TIMEOUT,
+    classify_segment_status, control_outcome, fetch_charged, fetch_traced, sleep_interruptible,
+    Charge, FetchOutcome, FetchRequest, HopTrace, RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{ensure_parent_directory, is_untracked_preallocate_hole, metadata_len};
 use super::http::{
@@ -1381,12 +1381,13 @@ fn segment_request<'a>(
 
 /// Send one segment request, charging the connection to whichever host
 /// answers.
-async fn send_segment(
+async fn send_segment_traced(
     client: &reqwest::Client,
     task: &mut WorkerTask,
     url: &str,
     range: RangeSpec,
     follow: Follow,
+    trace: &HopTrace,
 ) -> Result<FetchOutcome, DownloadError> {
     let mut permit = task.permit.take();
     let budget = task.budget.clone();
@@ -1395,23 +1396,12 @@ async fn send_segment(
         budget: &budget,
         permit: &mut permit,
     });
-    let result = match follow {
-        Follow::Yes => {
-            fetch_charged(
-                segment_request(client, task, url, range, &validators, true),
-                charge,
-            )
-            .await
-        }
-        Follow::From(redirect) => {
-            continue_redirect(
-                segment_request(client, task, url, range, &validators, true),
-                *redirect,
-                charge,
-            )
-            .await
-        }
+    let redirect = match follow {
+        Follow::Yes => None,
+        Follow::From(redirect) => Some(*redirect),
     };
+    let request = segment_request(client, task, url, range, &validators, true);
+    let result = fetch_traced(request, redirect, charge, trace).await;
     task.permit = permit;
     result
 }
@@ -1458,7 +1448,10 @@ async fn fetch_segment(
         let _resolving = shared.route_lock.lock().await;
         if lock(&shared.route).unresolved {
             let (url, _) = current_route(&shared);
-            let outcome = send_segment(client, task, &url, range, Follow::Yes).await?;
+            let trace = HopTrace::default();
+            let result = send_segment_traced(client, task, &url, range, Follow::Yes, &trace).await;
+            keep_reached_hop(&shared, &trace, &result);
+            let outcome = result?;
             let mut route = lock(&shared.route);
             if accepts(task, &outcome, start, end) {
                 if outcome.final_url != url {
@@ -1498,12 +1491,34 @@ async fn fetch_segment(
         return Ok(Fetched::Rerouted);
     }
     let follow = Follow::From(Box::new(outcome.response));
-    let resolved = send_segment(client, task, &url, range, follow).await?;
+    let trace = HopTrace::default();
+    let result = send_segment_traced(client, task, &url, range, follow, &trace).await;
+    keep_reached_hop(&shared, &trace, &result);
+    let resolved = result?;
     let mut route = lock(&shared.route);
     if accepts(task, &resolved, start, end) && resolved.final_url != url {
         publish_route(&mut route, resolved.final_url.clone());
     }
     Ok(Fetched::Got(Box::new(resolved)))
+}
+
+/// A redirect target failed for a moment. The redirector before it may work
+/// only once, so the next attempt starts at that target.
+fn keep_reached_hop(
+    shared: &SharedMulti,
+    trace: &HopTrace,
+    result: &Result<FetchOutcome, DownloadError>,
+) {
+    let transient = match result {
+        Ok(outcome) => is_transient(&outcome.status),
+        Err(error) => error.retryable,
+    };
+    if let (true, Some(target)) = (transient, trace.target()) {
+        let mut route = lock(&shared.route);
+        route.url = target;
+        route.generation += 1;
+        route.unresolved = true;
+    }
 }
 
 fn is_transient(status: &RangeStatus) -> bool {
