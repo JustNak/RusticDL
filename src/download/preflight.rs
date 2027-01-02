@@ -7,8 +7,8 @@ use reqwest::Client;
 use std::sync::atomic::AtomicU8;
 
 use super::fetch::{
-    closed_slice_matches, control_outcome, redirect_target, send_probe, ProbeError,
-    TransferRequestKind,
+    closed_slice_matches, control_outcome, parse_retry_after, redirect_target, send_probe,
+    should_retry_status, sleep_interruptible, ProbeError, TransferRequestKind,
 };
 use super::filesystem::{parse_content_disposition_filename, parse_content_range};
 use super::handoff::HandoffAuth;
@@ -314,6 +314,19 @@ fn content_range_total(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     total.filter(|&total| total > end)
 }
 
+/// What a `Content-Range` check said about the size of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SizeCheck {
+    Total(u64),
+    /// A definite answer that names no total.
+    NoTotal,
+    /// No answer: interrupted, or still failing for a transient reason.
+    Unanswered,
+}
+
+const SIZE_CHECK_RETRIES: u32 = 2;
+const SIZE_CHECK_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Ask a `Content-Range` total to settle a disagreement between a HEAD length
 /// and the length of the GET body. Only a 206 for the requested byte counts.
 pub(crate) async fn confirm_total_with_range(
@@ -322,23 +335,46 @@ pub(crate) async fn confirm_total_with_range(
     url: &str,
     handoff_auth: Option<&HandoffAuth>,
     control: &AtomicU8,
-) -> Option<u64> {
-    let response = send_probe(
-        client,
-        TransferRequestKind::RangeProbe,
-        job_url,
-        url,
-        handoff_auth,
-        control,
-    )
-    .await
-    .ok()?;
-    if !closed_slice_matches(&response, 0, 0)
-        || super::body::reject_encoded_body(response.headers()).is_err()
-    {
-        return None;
+) -> SizeCheck {
+    let mut attempt = 0;
+    loop {
+        let answer = send_probe(
+            client,
+            TransferRequestKind::RangeProbe,
+            job_url,
+            url,
+            handoff_auth,
+            control,
+        )
+        .await;
+        if control_outcome(control).is_some() {
+            return SizeCheck::Unanswered;
+        }
+        let retry_after = match answer {
+            Ok(response) if should_retry_status(response.status()) => {
+                parse_retry_after(response.headers()).unwrap_or_default()
+            }
+            Ok(response) => {
+                if !closed_slice_matches(&response, 0, 0)
+                    || super::body::reject_encoded_body(response.headers()).is_err()
+                {
+                    return SizeCheck::NoTotal;
+                }
+                return content_range_total(response.headers())
+                    .map_or(SizeCheck::NoTotal, SizeCheck::Total);
+            }
+            Err(ProbeError::TimedOut) => return SizeCheck::Unanswered,
+            Err(ProbeError::Failed) => std::time::Duration::ZERO,
+        };
+        attempt += 1;
+        if attempt > SIZE_CHECK_RETRIES || retry_after > SIZE_CHECK_MAX_WAIT {
+            return SizeCheck::Unanswered;
+        }
+        let delay = super::http::reconnect_backoff(attempt).max(retry_after);
+        if sleep_interruptible(control, delay).await.is_some() {
+            return SizeCheck::Unanswered;
+        }
     }
-    content_range_total(response.headers())
 }
 
 /// Metadata read from the headers of the GET that is downloading the file.

@@ -5,9 +5,10 @@
 import * as esbuild from 'esbuild';
 import { createRequire } from 'module';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'fs';
-import { join } from 'path';
+import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
+import { runObservedCookieTests } from './observed-cookies.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const tmp = mkdtempSync(join(tmpdir(), 'rusticdl-security-'));
@@ -23,7 +24,7 @@ const require = createRequire(import.meta.url);
 async function load(entry) {
   const outfile = join(tmp, `${entry.replace(/[\\/]/g, '_')}.cjs`);
   await esbuild.build({
-    entryPoints: [join(root, entry)],
+    entryPoints: [resolve(root, entry)],
     bundle: true,
     platform: 'node',
     format: 'cjs',
@@ -241,8 +242,9 @@ console.log('\noriginAuth scope across redirects\n');
     }],
   });
   assert(
-    'captured Cookie header loses Strict cookies too',
-    header(captured, 'https://bank.com', 'cookie') === 'bank_lax=L',
+    'captured Cookie header is replayed as the browser sent it',
+    header(captured, 'https://bank.com', 'cookie') === 'bank_strict=S; bank_lax=L'
+      && header(captured, 'https://bank.com', 'X-RusticDL-Strict-Cookies') === 'bank_strict',
   );
 
   const bounced = await native.collectHandoffAuth('https://bank.com/go', {
@@ -391,8 +393,9 @@ console.log('\nCached Cookie headers and SameSite=Strict\n');
         if (query.url) return [];
         const all = [
           { name: 'parent', value: 'P', sameSite: 'strict', domain: '.bank.com', hostOnly: false, path: '/a' },
-          { name: 'apex', value: 'A', sameSite: 'strict', domain: 'bank.com', hostOnly: true, path: '/a' },
-          { name: 'sibling', value: 'S', sameSite: 'strict', domain: 'www.bank.com', hostOnly: true, path: '/a' },
+          { name: 'apex', value: 'A', sameSite: 'lax', domain: 'bank.com', hostOnly: true, path: '/a' },
+          { name: 'sibling', value: 'S', sameSite: 'lax', domain: 'www.bank.com', hostOnly: true, path: '/a' },
+          { name: 'other', value: 'O', sameSite: 'lax', domain: '.bank.com', hostOnly: false, path: '/a' },
         ];
         return query.domain === 'bank.com' ? all : [];
       },
@@ -409,7 +412,11 @@ console.log('\nCached Cookie headers and SameSite=Strict\n');
     'r2_m8_parent_domain_path_cookie_is_checked',
     JSON.stringify(auth?.originAuth) === JSON.stringify([{
       origin: 'https://dl.bank.com',
-      headers: [{ name: 'Cookie', value: 'apex=A; sibling=S; other=O' }],
+      headers: [
+        { name: 'Cookie', value: 'parent=P; apex=A; sibling=S; other=O' },
+        // Only `parent` and `other` apply to this host; the rest are unknown.
+        { name: 'X-RusticDL-Strict-Cookies', value: 'parent; apex; sibling' },
+      ],
     }]),
   );
 }
@@ -537,6 +544,11 @@ const subframeCandidate = firefox.firefoxWebRequestDownloadCandidate({
   ],
 }, settings);
 assert('sub_frame iframe download is not a top-level navigation', subframeCandidate?.topLevelNavigation === false);
+
+const appEntry = join(tmp, 'app.ts');
+writeFileSync(appEntry, ['captureCoordinator', 'chromiumCapture', 'captureFilter']
+  .map((name) => `export * from ${JSON.stringify(join(root, 'src/background', `${name}.ts`))};`).join('\n'));
+await runObservedCookieTests({ app: await load(appEntry), assert, root, setUserAgent });
 
 rmSync(tmp, { recursive: true, force: true });
 console.log(`\n${passed} passed, ${failed} failed`);

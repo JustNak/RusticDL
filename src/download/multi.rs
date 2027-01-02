@@ -830,6 +830,7 @@ struct Route {
     refreshed_at: Option<u64>,
     /// This URL may redirect, so one worker asks before the others do.
     unresolved: bool,
+    trace: HopTrace,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1583,7 +1584,7 @@ async fn fetch_segment(
         let _resolving = shared.route_lock.lock().await;
         if lock(&shared.route).unresolved {
             let (url, _) = current_route(&shared);
-            let trace = HopTrace::default();
+            let trace = lock(&shared.route).trace.clone();
             let result =
                 send_segment_traced(client, task, &url, range, Follow::Hedged, &trace).await;
             keep_reached_hop(&shared, &trace, &result);
@@ -1627,7 +1628,7 @@ async fn fetch_segment(
         return Ok(Fetched::Rerouted);
     }
     let follow = Follow::From(Box::new(outcome.response));
-    let trace = HopTrace::default();
+    let trace = lock(&shared.route).trace.clone();
     let result = send_segment_traced(client, task, &url, range, follow, &trace).await;
     keep_reached_hop(&shared, &trace, &result);
     let resolved = result?;

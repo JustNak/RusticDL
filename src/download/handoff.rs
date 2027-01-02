@@ -38,8 +38,8 @@ impl RedirectChain {
         self.crossed_sites.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn visit(&self, job_url: &str, url: &str) {
-        if job_url != url && !same_site(job_url, url) {
+    pub(crate) fn visit(&self, job_url: &str, url: &str, seen: bool) {
+        if !seen && job_url != url && !same_site(job_url, url) {
             self.crossed_sites.store(true, Ordering::SeqCst);
         }
     }
@@ -54,8 +54,39 @@ impl PartialEq for RedirectChain {
 impl Eq for RedirectChain {}
 
 /// Names the `SameSite=Strict` cookies inside an entry's `Cookie` header,
-/// separated by `;`. Never sent on the wire.
+/// separated by `;`. A cookie without a name is listed as `=value`. Never
+/// sent on the wire.
 pub const STRICT_COOKIES_MARKER: &str = "X-RusticDL-Strict-Cookies";
+
+/// Origins on other sites that the browser visited for this download,
+/// separated by spaces. Visiting one is not a crossing: the browser already
+/// chose the cookies for that hop. Never sent on the wire.
+pub const SEEN_HOPS_MARKER: &str = "X-RusticDL-Seen-Hops";
+
+fn is_marker(header: &HandoffAuthHeader, marker: &str) -> bool {
+    header.name.trim().eq_ignore_ascii_case(marker)
+}
+
+fn browser_saw(auth: &HandoffAuth, url: &str) -> bool {
+    let Some(origin) = http_origin(url) else {
+        return false;
+    };
+    auth.origin_auth
+        .iter()
+        .flat_map(|entry| &entry.headers)
+        .filter(|h| is_marker(h, SEEN_HOPS_MARKER))
+        .flat_map(|h| h.value.split_whitespace())
+        .any(|seen| http_origin(seen).as_deref() == Some(origin.as_str()))
+}
+
+/// Whether the marker entry `name` stands for `pair` of a `Cookie` header.
+fn marks(name: &str, pair: &str) -> bool {
+    match pair.split_once('=') {
+        Some((own, _)) if !own.trim().is_empty() => own.trim() == name,
+        Some(_) => pair == name,
+        None => name.strip_prefix('=') == Some(pair),
+    }
+}
 
 /// Same rule the extension applies: equal scheme, and equal hosts or a
 /// parent/child pair.
@@ -176,7 +207,8 @@ pub fn handoff_headers_for_request<'a>(
 }
 
 /// Headers for one request of a redirect chain. Once the chain has crossed
-/// sites, `SameSite=Strict` cookies stay behind, as in a browser.
+/// sites by a hop the browser did not follow, `SameSite=Strict` cookies stay
+/// behind.
 pub(crate) fn chain_headers_for_request<'a>(
     job_url: &str,
     request_url: &str,
@@ -185,7 +217,10 @@ pub(crate) fn chain_headers_for_request<'a>(
     let Some(auth) = handoff_auth else {
         return Vec::new();
     };
-    auth.chain.visit(job_url, request_url);
+    if job_url != request_url && !auth.chain.crossed_sites() {
+        auth.chain
+            .visit(job_url, request_url, browser_saw(auth, request_url));
+    }
     let headers = handoff_headers_for_request(job_url, request_url, Some(auth));
     let strict: Vec<&str> = if auth.chain.crossed_sites() {
         let origin = http_origin(request_url);
@@ -194,7 +229,7 @@ pub(crate) fn chain_headers_for_request<'a>(
             .filter(|entry| Some(&entry.origin) == origin.as_ref())
             .flat_map(|entry| &entry.headers)
             .chain(&auth.headers)
-            .filter(|h| h.name.trim().eq_ignore_ascii_case(STRICT_COOKIES_MARKER))
+            .filter(|h| is_marker(h, STRICT_COOKIES_MARKER))
             .flat_map(|h| h.value.split(';'))
             .map(str::trim)
             .filter(|name| !name.is_empty())
@@ -212,10 +247,7 @@ pub(crate) fn chain_headers_for_request<'a>(
                 .value
                 .split(';')
                 .map(str::trim)
-                .filter(|pair| {
-                    let name = pair.split('=').next().unwrap_or("").trim();
-                    !pair.is_empty() && !strict.contains(&name)
-                })
+                .filter(|pair| !pair.is_empty() && !strict.iter().any(|name| marks(name, pair)))
                 .collect();
             (!kept.is_empty()).then(|| {
                 Cow::Owned(HandoffAuthHeader {

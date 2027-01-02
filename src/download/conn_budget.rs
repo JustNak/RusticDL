@@ -13,6 +13,9 @@ pub struct ConnectionBudget {
     max_total: AtomicUsize,
     max_per_host: AtomicUsize,
     hosts: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// One permit per host outside both limits, for overtaking a request
+    /// that others wait on.
+    reserves: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
 const CONTROL_POLL: Duration = Duration::from_millis(50);
@@ -21,12 +24,16 @@ const CONTROL_POLL: Duration = Duration::from_millis(50);
 pub struct ConnectionPermit {
     _host: OwnedSemaphorePermit,
     key: String,
-    _global: OwnedSemaphorePermit,
+    _global: Option<OwnedSemaphorePermit>,
 }
 
 impl ConnectionPermit {
     pub(crate) fn is_for(&self, host: &str) -> bool {
         self.key == ConnectionBudget::normalize_host(host)
+    }
+
+    pub(crate) fn is_reserve(&self) -> bool {
+        self._global.is_none()
     }
 }
 
@@ -57,6 +64,7 @@ impl ConnectionBudget {
             max_total: AtomicUsize::new(max_total),
             max_per_host: AtomicUsize::new(max_per_host),
             hosts: Mutex::new(HashMap::new()),
+            reserves: Mutex::new(HashMap::new()),
         })
     }
 
@@ -112,7 +120,7 @@ impl ConnectionBudget {
         ConnectionPermit {
             _host: host,
             key,
-            _global: global,
+            _global: Some(global),
         }
     }
 
@@ -134,7 +142,7 @@ impl ConnectionBudget {
         Ok(ConnectionPermit {
             _host: host,
             key,
-            _global: global,
+            _global: Some(global),
         })
     }
 
@@ -149,10 +157,34 @@ impl ConnectionBudget {
             Ok(global) => Some(ConnectionPermit {
                 _host: host,
                 key,
-                _global: global,
+                _global: Some(global),
             }),
             Err(_) => None, // host dropped → released
         }
+    }
+
+    /// A spare connection, or else this host's one reserve outside the budget.
+    /// The holder must hand back a budgeted permit when done.
+    pub(crate) async fn acquire_overtaking(
+        self: &Arc<Self>,
+        host: &str,
+    ) -> Option<ConnectionPermit> {
+        if let Some(permit) = self.try_acquire(host).await {
+            return Some(permit);
+        }
+        let key = Self::normalize_host(host);
+        let reserve = self
+            .reserves
+            .lock()
+            .await
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone();
+        Some(ConnectionPermit {
+            _host: reserve.try_acquire_owned().ok()?,
+            key,
+            _global: None,
+        })
     }
 
     /// Charge this connection to another host after a redirect. When that
@@ -164,7 +196,7 @@ impl ConnectionBudget {
         host: &str,
         control: &AtomicU8,
     ) -> Result<ConnectionPermit, DownloadOutcome> {
-        if permit.is_for(host) {
+        if permit.is_for(host) || permit.is_reserve() {
             return Ok(permit);
         }
         let key = Self::normalize_host(host);
