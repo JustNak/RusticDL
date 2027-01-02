@@ -350,6 +350,13 @@ pub async fn run_http_download_with_ctx(
             }
             _ => None,
         };
+        // Offset after every byte this 206 promised.
+        let promised_end = match &range_status {
+            RangeStatus::Partial { start, end, .. } if *start == existing_bytes && end >= start => {
+                end.checked_add(1)
+            }
+            _ => None,
+        };
         let range_total = match &range_status {
             RangeStatus::RangeNotSatisfiable { at } => {
                 // The slices ran out exactly here.
@@ -1157,7 +1164,10 @@ pub async fn run_http_download_with_ctx(
                     discard_rejected_partial(ctx, &temp_path).await;
                     return Err(error);
                 }
-                if is_clean_short_body(&error) {
+                // A complete 206 slice that stops short of the known size is a
+                // prefix of the file, however short or however framed.
+                let whole_slice = promised_end == Some(downloaded);
+                if is_clean_short_body(&error) && !whole_slice {
                     if let Some((actual, expected)) = lengthless_size_mismatch(
                         accept_new_size,
                         announced_length,

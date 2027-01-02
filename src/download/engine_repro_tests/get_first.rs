@@ -528,3 +528,24 @@ async fn r2_low_content_range_ending_at_u64_max_does_not_overflow() {
     download(srv.url("/f.bin?s=1"), None, single(), &body).await;
     assert_eq!(srv.log(), ["GET /f.bin?s=1"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_low_tiny_chunked_star_slice_keeps_partial() {
+    let body = payload(1058816);
+    let srv = server(body.clone(), |r| {
+        Reply::Body(Body {
+            star: true,
+            chunked: true,
+            cap: (r.start() == 512 * KIB).then_some(10 * KIB),
+            ..Default::default()
+        })
+    })
+    .await;
+    let dir = Dir::new();
+    let job = dir.partial(srv.url("/f.bin?s=1"), &body, 512 * KIB);
+    resume(&dir, job, single(), &body).await;
+    assert_eq!(
+        srv.log(),
+        ["GET /f.bin?s=1 524288-", "GET /f.bin?s=1 534528-"]
+    );
+}
