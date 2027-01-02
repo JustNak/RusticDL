@@ -570,7 +570,7 @@ async fn capped_with(code: &'static str) {
     let seen = active.clone();
     let refused = Arc::new(AtomicUsize::new(0));
     let counted = refused.clone();
-    let srv = server_counted(body.clone(), active, move |r| {
+    let srv = server_counted(body.clone(), active, move |_| {
         if seen.load(Ordering::SeqCst) >= 1 {
             counted.fetch_add(1, Ordering::SeqCst);
             return status(code);

@@ -19,7 +19,7 @@ const CONTROL_POLL: Duration = Duration::from_millis(50);
 
 #[must_use = "the permit is released when dropped"]
 pub struct ConnectionPermit {
-    host: OwnedSemaphorePermit,
+    _host: OwnedSemaphorePermit,
     key: String,
     _global: OwnedSemaphorePermit,
 }
@@ -110,7 +110,7 @@ impl ConnectionBudget {
             .expect("connection budget global semaphore closed");
 
         ConnectionPermit {
-            host,
+            _host: host,
             key,
             _global: global,
         }
@@ -132,7 +132,7 @@ impl ConnectionBudget {
         let global = acquire_owned_interruptible(self.global.clone(), control).await?;
 
         Ok(ConnectionPermit {
-            host,
+            _host: host,
             key,
             _global: global,
         })
@@ -147,7 +147,7 @@ impl ConnectionBudget {
 
         match self.global.clone().try_acquire_owned() {
             Ok(global) => Some(ConnectionPermit {
-                host,
+                _host: host,
                 key,
                 _global: global,
             }),
@@ -171,7 +171,7 @@ impl ConnectionBudget {
         let host_sem = self.host_semaphore(key.clone()).await;
         if let Ok(slot) = host_sem.try_acquire_owned() {
             return Ok(ConnectionPermit {
-                host: slot,
+                _host: slot,
                 key,
                 _global: permit._global,
             });

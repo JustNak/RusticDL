@@ -1,5 +1,4 @@
 use std::error::Error as StdError;
-use std::future::Future;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
@@ -411,6 +410,7 @@ pub(crate) enum ProbeError {
     Failed,
 }
 
+#[cfg(test)]
 pub async fn send_following_redirects<F, Fut>(
     start_url: &str,
     control: &AtomicU8,
@@ -418,7 +418,7 @@ pub async fn send_following_redirects<F, Fut>(
 ) -> Result<(reqwest::Response, String), DownloadError>
 where
     F: FnMut(&str) -> Fut,
-    Fut: Future<Output = Result<reqwest::Response, DownloadError>>,
+    Fut: std::future::Future<Output = Result<reqwest::Response, DownloadError>>,
 {
     let mut chain = Chain::new(start_url, false);
     loop {

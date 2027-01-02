@@ -1899,13 +1899,6 @@ async fn send_segment(
         permit: &mut permit,
     });
     let result = match follow {
-        Follow::No => {
-            fetch_charged(
-                segment_request(client, task, url, range, &validators, false),
-                charge,
-            )
-            .await
-        }
         Follow::Yes => {
             fetch_charged(
                 segment_request(client, task, url, range, &validators, true),
@@ -1927,7 +1920,6 @@ async fn send_segment(
 }
 
 enum Follow {
-    No,
     Yes,
     From(Box<reqwest::Response>),
 }
