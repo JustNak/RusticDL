@@ -17,9 +17,9 @@ use super::client::{download_client, download_client_for_slot};
 use super::conn_budget::{host_key_for_budget, ConnectionPermit};
 use super::context::TransferContext;
 use super::fetch::{
-    classify_segment_status, control_outcome, etags_differ, fetch_range, fetch_traced,
-    last_modified_differs, sleep_interruptible, Charge, FetchOutcome, FetchRequest, HopTrace,
-    RangeSpec, RangeStatus, STALL_TIMEOUT,
+    classify_segment_status, control_outcome, etags_differ, fetch_traced, last_modified_differs,
+    sleep_interruptible, Charge, FetchOutcome, FetchRequest, HopTrace, RangeSpec, RangeStatus,
+    STALL_TIMEOUT,
 };
 use super::filesystem::metadata_len;
 use super::job::{ContentValidators, DownloadError, FailureCategory};
@@ -64,6 +64,8 @@ pub struct DirectStart {
     pub(crate) keep_single: bool,
     /// Size this attempt learned from HEAD alone, with no `Content-Range`.
     pub(crate) head_only_size: Option<u64>,
+    /// What this attempt learned about its redirects.
+    pub(crate) trace: HopTrace,
     stash: Arc<Mutex<Stash>>,
 }
 
@@ -155,7 +157,7 @@ pub(crate) async fn open(ctx: &mut TransferContext) -> Option<PreflightInfo> {
     let mut attempt = 0;
     let (result, ttfb) = loop {
         let started = Instant::now();
-        let trace = HopTrace::default();
+        let trace = ctx.direct.trace.clone();
         let result = fetch_traced(
             FetchRequest {
                 client: &client,
@@ -177,7 +179,7 @@ pub(crate) async fn open(ctx: &mut TransferContext) -> Option<PreflightInfo> {
         )
         .await;
         let ttfb = started.elapsed();
-        // The redirector may work only once. Any retry goes to its target.
+        // The redirector may work only once. Retries start at its target.
         if let Some(target) = trace.target() {
             ctx.resolved_url = target;
         }
@@ -294,24 +296,34 @@ async fn open_sibling(
     // Some hosts queue extra connections instead of refusing them.
     let wait = (ttfb * 4).clamp(SIBLING_WAIT_MIN, SIBLING_WAIT_MAX);
     let mut attempt = 0;
+    let trace = HopTrace::rooted_at(&info.final_url);
+    let mut url = info.final_url.clone();
     let outcome = loop {
         let asked = Instant::now();
         let result = tokio::time::timeout(
             wait,
-            fetch_range(FetchRequest {
-                client: &client,
-                job_url: &ctx.job.url,
-                url: &info.final_url,
-                range: RangeSpec::Closed { start, end },
-                validators: &validators,
-                handoff: ctx.handoff_auth.as_ref(),
-                follow_redirects: true,
-                control: &ctx.control,
-                header_timeout: wait,
-            }),
+            fetch_traced(
+                FetchRequest {
+                    client: &client,
+                    job_url: &ctx.job.url,
+                    url: &url,
+                    range: RangeSpec::Closed { start, end },
+                    validators: &validators,
+                    handoff: ctx.handoff_auth.as_ref(),
+                    follow_redirects: true,
+                    control: &ctx.control,
+                    header_timeout: wait,
+                },
+                None,
+                None,
+                &trace,
+            ),
         )
         .await
         .ok()?;
+        if let Some(target) = trace.target() {
+            url = target;
+        }
         attempt += 1;
         match transient_delay(&result, attempt, asked.elapsed()) {
             Some(delay) if attempt <= SIBLING_RETRIES && delay <= wait => {

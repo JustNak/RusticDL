@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod round3;
+
 // ---- H2: the first GET retries the redirect target ----
 
 /// `/go` redirects once. The target fails once with `fault`.
@@ -108,8 +110,9 @@ async fn r2_h2_small_file_503_retries_redirect_target() {
     );
 }
 
-/// Four drops outlast the first GET's own retries. The single-stream path
-/// takes over and must stay on the target too.
+/// Four failures outlast the first GET's own retries. The single-stream path
+/// takes over and must stay on the target too. Retryable statuses never send
+/// a retry back to the redirector; `r3_n1_*` covers repeated drops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2_h2_repeated_drops_stay_on_redirect_target() {
     let body = payload(256 * KIB);
@@ -117,7 +120,7 @@ async fn r2_h2_repeated_drops_stay_on_redirect_target() {
     let srv = server(body.clone(), move |r| match r.path.as_str() {
         "/go?s=1" if go() == 0 => redirect("/cdn/f.bin"),
         "/go?s=1" => status("410 Gone"),
-        _ if target() < 5 => Reply::Drop,
+        _ if target() < 5 => status("503 Service Unavailable"),
         _ => ok(),
     })
     .await;

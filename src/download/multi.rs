@@ -988,6 +988,7 @@ struct Route {
     refreshed_at: Option<u64>,
     /// This URL may redirect, so one worker asks before the others do.
     unresolved: bool,
+    trace: HopTrace,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1991,7 +1992,7 @@ async fn fetch_segment(
         if lock(&shared.route).unresolved {
             let (url, _) = current_route(&shared);
             claim.monitor.begin_request(shared.clock.now_ms());
-            let trace = HopTrace::default();
+            let trace = lock(&shared.route).trace.clone();
             let result =
                 send_segment_traced(client, task, &url, range, Follow::Hedged, &trace).await;
             keep_reached_hop(&shared, &trace, &result);
@@ -2043,7 +2044,7 @@ async fn fetch_segment(
         return Ok(Fetched::Rerouted);
     }
     let follow = Follow::From(Box::new(outcome.response));
-    let trace = HopTrace::default();
+    let trace = lock(&shared.route).trace.clone();
     let result = send_segment_traced(client, task, &url, range, follow, &trace).await;
     keep_reached_hop(&shared, &trace, &result);
     let resolved = result?;
@@ -2127,8 +2128,8 @@ async fn refresh_route(
     let range = RangeSpec::Closed { start, end };
     let mut url = task.job_url.clone();
     let mut attempt = 0;
+    let trace = HopTrace::default();
     let outcome = loop {
-        let trace = HopTrace::default();
         let result = send_segment_traced(client, task, &url, range, Follow::Yes, &trace).await;
         // The original URL may mint a target only once. Retry that target.
         if let Some(target) = trace.target() {
@@ -2154,8 +2155,18 @@ async fn refresh_route(
         };
         attempt += 1;
         if attempt > REFRESH_RETRIES {
+            let mut route = lock(&shared.route);
             // Let the next refusal try the original URL again.
-            lock(&shared.route).refreshed_at = None;
+            route.refreshed_at = None;
+            if url != task.job_url {
+                // The minted target is still busy. Later attempts go on
+                // resolving it under the same retry rules.
+                route.url = url;
+                route.generation += 1;
+                route.served = false;
+                route.unresolved = true;
+                route.trace = trace;
+            }
             return Err(error);
         }
         let delay = multi_reconnect_delay(attempt, task.worker_slot, retry_after);
