@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build and run the end-to-end engine benchmark against any checkout.
 #
-#   scripts/engine-bench/run.sh build <checkout> <out-dir>
+#   scripts/engine-bench/run.sh build <checkout> [out-dir]   (default: new mktemp dir)
 #   scripts/engine-bench/run.sh compare <before-bin> <after-bin> [scenario,...]
 #   <out-dir>/target/release/engine-bench [scenario,...] [runs]
 #
@@ -13,10 +13,27 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 build() {
   local repo out
   repo="$(cd "$1" && pwd)"
-  mkdir -p "$2/.cargo"
-  out="$(cd "$2" && pwd)"
+  umask 077
+  if [ -z "${2:-}" ]; then
+    out="$(mktemp -d "${TMPDIR:-/tmp}/engine-bench.XXXXXX")"
+  else
+    out="$2"
+    # Cargo trusts whatever config and lock file it finds here, so only a
+    # new or empty private directory of this user is accepted.
+    if [ ! -e "$out" ] && [ ! -L "$out" ]; then
+      mkdir -m 700 "$out"
+    fi
+    if [ -L "$out" ] || [ ! -d "$out" ] || [ ! -O "$out" ] \
+      || [ -n "$(find "$out" -prune \( -perm -010 -o -perm -001 -o -perm -020 -o -perm -002 -o -perm -040 -o -perm -004 \) -print)" ] \
+      || [ -n "$(ls -A "$out")" ]; then
+      echo "refusing $out: need a new or empty directory you own with mode 0700" >&2
+      exit 1
+    fi
+  fi
+  out="$(cd "$out" && pwd)"
+  mkdir "$out/.cargo"
   cp "$repo/.cargo/config.toml" "$out/.cargo/"
-  [ -f "$out/Cargo.lock" ] || cp "$repo/Cargo.lock" "$out/Cargo.lock"
+  cp "$repo/Cargo.lock" "$out/Cargo.lock"
   cat >"$out/Cargo.toml" <<'T'
 [package]
 name = "engine_bench"

@@ -21,6 +21,9 @@ use super::segment::{partition, SegmentState};
 use super::transfer::run_transfer;
 use super::verify::sha256_hex;
 
+#[path = "review_tests.rs"]
+mod review;
+
 const KIB: usize = 1024;
 const MIB: usize = 1024 * 1024;
 
@@ -29,9 +32,18 @@ struct Req {
     head: bool,
     path: String,
     range: Option<(usize, Option<usize>)>,
+    raw: String,
 }
 
 impl Req {
+    fn header(&self, name: &str) -> Option<String> {
+        self.raw.lines().skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    }
+
     fn is_probe(&self) -> bool {
         self.head || matches!(self.range, Some((s, Some(e))) if s == e)
     }
@@ -45,6 +57,10 @@ enum Reply {
     /// Honest 200 or 206 for the requested range.
     Serve(Serve),
     Raw(String),
+    /// `Reply` after a delay in milliseconds.
+    Late(u64, Box<Reply>),
+    /// `Reply` once this counter reaches the given value.
+    After((Arc<AtomicUsize>, usize), Box<Reply>),
     Hang,
     Drop,
 }
@@ -67,6 +83,16 @@ struct Serve {
     /// Delay before the headers.
     delay_ms: u64,
     ignore_range: bool,
+    /// Serve these bytes instead of the server's body.
+    body: Option<Arc<Vec<u8>>>,
+    /// Delay between the headers and the first body byte.
+    gap_ms: u64,
+    /// Answer every GET with a 206 whose total is `*`, capped at this size.
+    star_cap: Option<usize>,
+    /// Hold the headers until this many requests have arrived.
+    gate: Option<(Arc<AtomicUsize>, usize)>,
+    /// Hold the body until this counter reaches the given value.
+    hold: Option<(Arc<AtomicUsize>, usize)>,
 }
 
 fn serve() -> Reply {
@@ -156,7 +182,12 @@ async fn read_req(sock: &mut TcpStream) -> Option<Req> {
             range = Some((a.parse().ok()?, b.parse().ok()));
         }
     }
-    Some(Req { head, path, range })
+    Some(Req {
+        head,
+        path,
+        range,
+        raw: text,
+    })
 }
 
 async fn hang(sock: &mut TcpStream) {
@@ -219,8 +250,22 @@ async fn server_counted(
                     });
                     (reply, guard)
                 };
+                let reply = match reply {
+                    Reply::Late(ms, reply) => {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        *reply
+                    }
+                    Reply::After((count, want), reply) => {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while count.load(Ordering::SeqCst) < want && Instant::now() < deadline {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        *reply
+                    }
+                    other => other,
+                };
                 match reply {
-                    Reply::Drop => {}
+                    Reply::Drop | Reply::Late(..) | Reply::After(..) => {}
                     Reply::Hang => hang(&mut sock).await,
                     Reply::Raw(text) => {
                         let _ = sock.write_all(text.as_bytes()).await;
@@ -240,10 +285,19 @@ async fn server_counted(
 }
 
 async fn respond(sock: &mut TcpStream, req: &Req, body: &[u8], spec: Serve, guard: Option<Active>) {
+    let other = spec.body.clone();
+    let body: &[u8] = other.as_deref().map_or(body, Vec::as_slice);
     let total = body.len();
     let extra = &spec.headers;
     if spec.delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(spec.delay_ms)).await;
+    }
+    if let Some((arrived, want)) = &spec.gate {
+        arrived.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while arrived.load(Ordering::SeqCst) < *want && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
     if req.head {
         let len = spec.head_len.unwrap_or(total);
@@ -254,6 +308,22 @@ async fn respond(sock: &mut TcpStream, req: &Req, body: &[u8], spec: Serve, guar
         return;
     }
     let (start, end, head) = match req.range.filter(|_| !spec.ignore_range) {
+        _ if spec.star_cap.is_some() => {
+            let s = req.start();
+            if s >= total {
+                let head = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                return;
+            }
+            let e = (s + spec.star_cap.unwrap_or(1) - 1).min(total - 1);
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nConnection: close\r\n{extra}Content-Range: bytes {s}-{e}/*\r\nContent-Length: {}\r\n\r\n",
+                e - s + 1
+            );
+            (s, e, head)
+        }
         Some((s, e)) => {
             let mut e = e.unwrap_or(total - 1).min(total - 1);
             if let Some(cap) = spec.cap {
@@ -275,6 +345,16 @@ async fn respond(sock: &mut TcpStream, req: &Req, body: &[u8], spec: Serve, guar
     };
     if sock.write_all(head.as_bytes()).await.is_err() {
         return;
+    }
+    if let Some((count, want)) = &spec.hold {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count.load(Ordering::SeqCst) < *want && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    if spec.gap_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(spec.gap_ms)).await;
     }
     let mut data = &body[start..=end];
     if req.is_probe() {
@@ -487,18 +567,17 @@ async fn one_time_browser_capture_is_not_probed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_time_redirect_hop_is_not_probed() {
     let body = payload(4 * MIB);
-    let target = one_time();
-    let srv = server(body.clone(), move |r| {
-        if r.path == "/go" {
-            redirect("/cdn/file.bin")
-        } else {
-            target(r)
-        }
+    let (go, target) = (once(), one_time());
+    let srv = server(body.clone(), move |r| match r.path.as_str() {
+        "/go" if go() => redirect("/cdn/file.bin"),
+        "/go" => status("403 Forbidden"),
+        _ => target(r),
     })
     .await;
     let fx = Fixture::new();
     complete(fx.ctx(fx.job(srv.url("/go")), None, config()), 20).await;
     fx.assert_file(&body);
+    assert_eq!(srv.seen().iter().filter(|r| r.path == "/go").count(), 1);
     let hops: Vec<Req> = srv.seen().into_iter().filter(|r| r.path != "/go").collect();
     assert!(hops.iter().all(|r| !r.is_probe()), "{hops:?}");
 }
@@ -506,16 +585,19 @@ async fn one_time_redirect_hop_is_not_probed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn range_probe_does_not_follow_redirect() {
     let body = payload(4 * MIB);
-    let target = one_time();
+    let (go, target) = (once(), one_time());
     let srv = server(body.clone(), move |r| match (r.path.as_str(), r.head) {
         ("/go", true) => status("405 Method Not Allowed"),
-        ("/go", false) => redirect("/cdn/file.bin"),
+        ("/go", false) if go() => redirect("/cdn/file.bin"),
+        ("/go", false) => status("403 Forbidden"),
         _ => target(r),
     })
     .await;
     let fx = Fixture::new();
     complete(fx.ctx(fx.job(srv.url("/go")), None, config()), 20).await;
     fx.assert_file(&body);
+    // HEAD, one GET to `/go`, the downloading GET and one sibling.
+    assert_eq!(srv.seen().len(), 4, "{:?}", srv.seen());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -562,6 +644,21 @@ async fn redirected_download_goes_parallel_and_keeps_disposition_name() {
     assert!(fx.went_multi());
     let got = std::fs::read(fx.dir.join("named.iso")).expect("adopted name");
     assert_eq!(sha256_hex(&got), sha256_hex(&body));
+
+    // A second download offered the same name keeps its own.
+    let other = Fixture::new();
+    let job = Job::new(
+        srv.url("/go"),
+        "download.bin".into(),
+        fx.dir.join("download.bin"),
+        fx.dir.join("download.bin.part"),
+    );
+    complete(other.ctx(job, None, config()), 20).await;
+    assert!(other.went_multi());
+    for name in ["named.iso", "download.bin"] {
+        let got = std::fs::read(fx.dir.join(name)).expect(name);
+        assert_eq!(sha256_hex(&got), sha256_hex(&body));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -706,6 +803,8 @@ async fn multi_resume_follows_redirect() {
     let job = fx.resumed(srv.url("/go"), &body, 4, 1);
     complete(fx.ctx(job, None, config()), 15).await;
     fx.assert_file(&body);
+    let asked = srv.bodies().iter().filter(|r| r.path == "/go").count();
+    assert_eq!(asked, 1, "{:?}", srv.seen());
 }
 
 async fn expiring(auth: Option<HandoffAuth>, multi: bool) {
@@ -809,11 +908,16 @@ async fn dropped_excess_connections_retire() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn segments_with_different_etags_are_not_mixed() {
+    mixed_etags("").await;
+    mixed_etags("W/").await;
+}
+
+async fn mixed_etags(prefix: &'static str) {
     let body = payload(4 * MIB);
-    let srv = server(body.clone(), |r| {
+    let srv = server(body.clone(), move |r| {
         let tag = if r.start() >= 3 * MIB { "v2" } else { "v1" };
         Reply::Serve(Serve {
-            headers: format!("ETag: \"{tag}\"\r\n"),
+            headers: format!("ETag: {prefix}\"{tag}\"\r\n"),
             delay_ms: if tag == "v2" { 200 } else { 0 },
             ..paced(4 * MIB)
         })

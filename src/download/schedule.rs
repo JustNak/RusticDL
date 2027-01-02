@@ -5,7 +5,7 @@
 //! replace. Decisions compare a connection with its peers, so a link that
 //! slows down or drops for everyone is left to the ordinary stall timeout.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -69,9 +69,13 @@ impl Clock {
 #[derive(Default)]
 pub(crate) struct ConnMonitor {
     phase: AtomicU8,
-    /// Bumped for every new request so the supervisor resets its samples.
+    /// Epoch in the high bits, bumped for every new request so the supervisor
+    /// resets its samples, and the eviction reason for that epoch in the low
+    /// byte. One word, so a verdict can only land on the request it judged.
     epoch: AtomicU64,
     since_ms: AtomicU64,
+    /// When the first body byte arrived; 0 until then.
+    first_byte_ms: AtomicU64,
     last_byte_ms: AtomicU64,
     bytes: AtomicU64,
     /// Bytes received in the current and the best 50 ms bucket.
@@ -85,8 +89,6 @@ pub(crate) struct ConnMonitor {
     unmeasured: AtomicU64,
     /// Smoothed bytes/s of this connection; 0 while unknown.
     rate: AtomicU64,
-    evict: AtomicBool,
-    reason: AtomicU8,
     evicted: Notify,
     /// State that survives across requests for the same segment.
     history: Mutex<History>,
@@ -109,6 +111,8 @@ struct Sample {
     last_bytes: u64,
     last_ms: u64,
     rate: f64,
+    /// The sampling window has been moved to the first byte.
+    started: bool,
     peak: f64,
     burst: u64,
     window_ms: u64,
@@ -122,8 +126,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl ConnMonitor {
     fn reset(&self, phase: u8, now: u64) {
-        self.evict.store(false, Ordering::SeqCst);
-        self.reason.store(EVICT_NONE, Ordering::SeqCst);
+        let next = (self.epoch() + 1) << 8;
+        self.epoch.store(next, Ordering::SeqCst);
+        self.first_byte_ms.store(0, Ordering::Relaxed);
         self.bytes.store(0, Ordering::Relaxed);
         self.bucket.store(0, Ordering::Relaxed);
         self.bucket_bytes.store(0, Ordering::Relaxed);
@@ -133,7 +138,6 @@ impl ConnMonitor {
         self.rate.store(0, Ordering::Relaxed);
         self.since_ms.store(now, Ordering::Relaxed);
         self.last_byte_ms.store(now, Ordering::Relaxed);
-        self.epoch.fetch_add(1, Ordering::SeqCst);
         self.phase.store(phase, Ordering::SeqCst);
     }
 
@@ -163,6 +167,9 @@ impl ConnMonitor {
 
     /// Only the owning worker calls this.
     pub(crate) fn on_bytes(&self, n: u64, now: u64) {
+        if self.bytes.load(Ordering::Relaxed) == 0 {
+            self.first_byte_ms.store(now, Ordering::Relaxed);
+        }
         let total = self.bytes.fetch_add(n, Ordering::Relaxed) + n;
         self.last_byte_ms.store(now, Ordering::Relaxed);
         if now < self.unmeasured.load(Ordering::Relaxed) {
@@ -190,9 +197,7 @@ impl ConnMonitor {
         let mut st = lock(&sup.inner);
         let mut history = lock(&self.history);
         if let Some(floor) = history.trial_floor.take() {
-            let age = now
-                .saturating_sub(self.since_ms.load(Ordering::Relaxed))
-                .max(1);
+            let age = now.saturating_sub(self.body_start()).max(1);
             let avg = self.bytes.load(Ordering::Relaxed) as f64 * 1000.0 / age as f64;
             if st.chunking == Chunking::Trial {
                 if avg >= floor * 3.0 {
@@ -205,12 +210,40 @@ impl ConnMonitor {
         self.idle();
     }
 
-    pub(crate) fn evict_flag(&self) -> &AtomicBool {
-        &self.evict
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst) >> 8
+    }
+
+    pub(crate) fn should_evict(&self) -> bool {
+        self.reason() != EVICT_NONE
     }
 
     pub(crate) fn reason(&self) -> u8 {
-        self.reason.load(Ordering::SeqCst)
+        (self.epoch.load(Ordering::SeqCst) & 0xff) as u8
+    }
+
+    /// When this response started delivering, or when its headers arrived.
+    fn body_start(&self) -> u64 {
+        match self.first_byte_ms.load(Ordering::Relaxed) {
+            0 => self.since_ms.load(Ordering::Relaxed),
+            first => first,
+        }
+    }
+
+    /// Milliseconds between the headers and the first body byte.
+    pub(crate) fn first_byte_gap(&self) -> u64 {
+        self.body_start()
+            .saturating_sub(self.since_ms.load(Ordering::Relaxed))
+    }
+
+    /// This response has delivered at least one byte.
+    pub(crate) fn has_data(&self) -> bool {
+        self.is_streaming() && self.bytes.load(Ordering::Relaxed) > 0
+    }
+
+    /// This response delivered bytes after `since`.
+    pub(crate) fn delivered_after(&self, since: u64) -> bool {
+        self.has_data() && self.last_byte_ms.load(Ordering::Relaxed) > since
     }
 
     pub(crate) fn rate(&self) -> f64 {
@@ -226,12 +259,19 @@ impl ConnMonitor {
     }
 
     fn request_eviction(&self, epoch: u64, reason: u8) {
-        if self.epoch.load(Ordering::SeqCst) != epoch {
+        if self.epoch() != epoch {
             return;
         }
-        self.reason.store(reason, Ordering::SeqCst);
-        self.evict.store(true, Ordering::SeqCst);
-        self.evicted.notify_waiters();
+        #[cfg(test)]
+        tests::between_check_and_store(self);
+        let verdict = (epoch << 8) | u64::from(reason);
+        if self
+            .epoch
+            .compare_exchange(epoch << 8, verdict, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.evicted.notify_waiters();
+        }
     }
 
     /// Resolves once the supervisor gives up on the pending request.
@@ -239,7 +279,7 @@ impl ConnMonitor {
         loop {
             let mut notified = std::pin::pin!(self.evicted.notified());
             notified.as_mut().enable();
-            if self.evict.load(Ordering::SeqCst) {
+            if self.should_evict() {
                 return;
             }
             notified.await;
@@ -263,6 +303,7 @@ pub(crate) struct Supervisor {
     chunk: AtomicU64,
     peer_rate: AtomicU64,
     ttfb_ms: AtomicU64,
+    gap_ms: AtomicU64,
 }
 
 #[derive(Default)]
@@ -295,8 +336,18 @@ impl Supervisor {
         self.ttfb_ms.store(next.max(1), Ordering::Relaxed);
     }
 
+    /// Time a host holds back the body after sending headers.
+    pub(crate) fn note_gap(&self, ms: u64) {
+        let ms = ms.max(1);
+        let prev = self.gap_ms.load(Ordering::Relaxed);
+        let next = if prev == 0 { ms } else { (prev + ms) / 2 };
+        self.gap_ms.store(next.max(1), Ordering::Relaxed);
+    }
+
+    /// Cost of a new request: headers plus the wait for the first byte.
     pub(crate) fn ttfb_s(&self) -> f64 {
-        self.ttfb_ms.load(Ordering::Relaxed) as f64 / 1000.0
+        let ms = self.ttfb_ms.load(Ordering::Relaxed) + self.gap_ms.load(Ordering::Relaxed);
+        ms as f64 / 1000.0
     }
 
     /// Typical rate of one healthy connection in this transfer.
@@ -367,7 +418,7 @@ impl Supervisor {
 
         for (conn, view) in conns.iter().zip(&views) {
             let m = conn.monitor;
-            if view.phase == PHASE_IDLE || m.evict.load(Ordering::SeqCst) || conn.remaining == 0 {
+            if view.phase == PHASE_IDLE || m.should_evict() || conn.remaining == 0 {
                 continue;
             }
             let mut history = lock(&m.history);
@@ -386,7 +437,12 @@ impl Supervisor {
             }
 
             let idle = now.saturating_sub(view.last_byte);
-            let limit = backoff(BODY_STALL_MS, history.stall_evictions);
+            let usual = if view.bytes == 0 {
+                BODY_STALL_MS.max(self.gap_ms.load(Ordering::Relaxed) * 3)
+            } else {
+                BODY_STALL_MS
+            };
+            let limit = backoff(usual, history.stall_evictions);
             if can_evict && idle >= limit && peers_progressed(&st, view.last_byte) {
                 history.stall_evictions += 1;
                 st.evictions += 1;
@@ -515,9 +571,10 @@ struct View {
 
 fn sample(m: &ConnMonitor, now: u64) -> View {
     let phase = m.phase.load(Ordering::SeqCst);
-    let epoch = m.epoch.load(Ordering::SeqCst);
+    let epoch = m.epoch();
     let since = m.since_ms.load(Ordering::Relaxed);
     let bytes = m.bytes.load(Ordering::Relaxed);
+    let first = m.first_byte_ms.load(Ordering::Relaxed);
     let last_byte = m.last_byte_ms.load(Ordering::Relaxed);
     let mut s = lock(&m.sample);
     if s.epoch != epoch {
@@ -528,8 +585,16 @@ fn sample(m: &ConnMonitor, now: u64) -> View {
             ..Default::default()
         };
     }
+    // Nothing is known about a connection's speed before its first byte.
+    let measuring = phase == PHASE_BODY && bytes > 0;
+    let since = if measuring { first.max(since) } else { since };
+    if measuring && !s.started {
+        s.started = true;
+        s.last_ms = since;
+        s.window_ms = since;
+    }
     let dt = now.saturating_sub(s.last_ms);
-    if phase == PHASE_BODY && dt >= TICK_MS / 2 {
+    if measuring && dt >= TICK_MS / 2 {
         let delta = bytes.saturating_sub(s.last_bytes);
         let inst = delta as f64 * 1000.0 / dt as f64;
         s.rate = if s.last_ms == since {
@@ -561,7 +626,7 @@ fn sample(m: &ConnMonitor, now: u64) -> View {
             s.window_ms = now;
             s.window_bytes = bytes;
         }
-        if now.saturating_sub(since) >= 200 {
+        if now.saturating_sub(since) >= 200 && m.epoch() == epoch {
             m.rate.store(s.rate.max(1.0) as u64, Ordering::Relaxed);
         }
     }
@@ -719,5 +784,46 @@ mod tests {
         conns[0].0.begin_body(3000);
         run(&sup, &conns, 3100, 6000, &mut total);
         assert_eq!(sup.chunk_cap(), None);
+    }
+
+    thread_local! {
+        static RACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The owning worker starts its next request inside the window.
+    pub(super) fn between_check_and_store(m: &ConnMonitor) {
+        if RACE.with(|r| r.replace(false)) {
+            m.begin_request(2);
+        }
+    }
+
+    #[test]
+    fn l3_stale_eviction_never_hits_next_request() {
+        let m = ConnMonitor::default();
+        m.begin_request(1);
+        let epoch = m.epoch();
+        RACE.with(|r| r.set(true));
+        m.request_eviction(epoch, EVICT_STALL);
+        between_check_and_store(&m);
+        assert!(!m.should_evict());
+        assert_eq!(m.reason(), EVICT_NONE);
+        let epoch = m.epoch();
+        m.request_eviction(epoch, EVICT_OUTLIER);
+        assert!(m.should_evict());
+        assert_eq!(m.reason(), EVICT_OUTLIER);
+    }
+
+    #[test]
+    fn no_rate_before_the_first_byte() {
+        let sup = Supervisor::default();
+        let mut conns = pair(0, 0);
+        let mut total = 0;
+        run(&sup, &conns, 100, 800, &mut total);
+        assert_eq!(conns[0].0.rate(), 0.0);
+        conns[0].1 = 100_000;
+        run(&sup, &conns, 900, 1000, &mut total);
+        assert_eq!(conns[0].0.rate(), 0.0);
+        run(&sup, &conns, 1100, 1200, &mut total);
+        assert!(conns[0].0.rate() > 900_000.0, "{}", conns[0].0.rate());
     }
 }

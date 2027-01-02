@@ -139,6 +139,47 @@ impl IdentityCommit for EngineIdentity {
         }
     }
 
+    async fn reserve_paths(&self, job: &mut Job, c: CommitIdentity) -> Result<bool, String> {
+        {
+            let mut guard = self.inner.lock().await;
+            if guard.requeue_on_cancel.contains_key(&job.id)
+                || guard.pending_partial_deletes.contains_key(&job.id)
+            {
+                return Ok(false);
+            }
+            let wanted = [c.target_path.as_deref(), c.temp_path.as_deref()];
+            let taken = guard
+                .jobs
+                .iter()
+                .filter(|other| other.id != job.id)
+                .flat_map(|other| [&other.target_path, &other.temp_path])
+                .chain(
+                    guard
+                        .produced_files
+                        .iter()
+                        .filter(|(id, _)| **id != job.id)
+                        .map(|(_, path)| path),
+                )
+                .any(|held| {
+                    wanted
+                        .iter()
+                        .flatten()
+                        .any(|path| crate::download::filesystem::same_occupied_path(path, held))
+                });
+            if taken {
+                return Ok(false);
+            }
+            let Some(canonical) = find_job_mut(&mut guard.jobs, &job.id) else {
+                return Ok(false);
+            };
+            apply_commit_identity(canonical, &c);
+            apply_commit_identity(job, &c);
+            bump_jobs(&mut guard);
+            emit_jobs_locked(&guard);
+        }
+        persist_live_jobs(&self.inner).await.map(|()| true)
+    }
+
     async fn output_discarded(&self, job_id: &str) -> bool {
         let guard = self.inner.lock().await;
         if guard.requeue_on_cancel.contains_key(job_id)

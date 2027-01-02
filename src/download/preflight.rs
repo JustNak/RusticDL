@@ -7,7 +7,8 @@ use reqwest::Client;
 use std::sync::atomic::AtomicU8;
 
 use super::fetch::{
-    closed_slice_matches, control_outcome, send_probe, ProbeError, TransferRequestKind,
+    closed_slice_matches, control_outcome, redirect_target, send_probe, ProbeError,
+    TransferRequestKind,
 };
 use super::filesystem::{parse_content_disposition_filename, parse_content_range};
 use super::handoff::HandoffAuth;
@@ -46,7 +47,8 @@ pub(crate) enum ProbeOutcome {
     Probed(PreflightInfo),
     /// A probe was answered with a redirect. Probes never follow one, because
     /// the target may be a one-time link that only the real GET may visit.
-    Redirected,
+    /// The redirector may be one-time too, so its target is handed on.
+    Redirected(Option<String>),
     /// Nothing usable came back, or the probe was interrupted.
     Unavailable,
 }
@@ -122,7 +124,7 @@ pub async fn run_preflight_planned(
 ) -> Option<PreflightInfo> {
     match probe_without_redirects(client, job_url, start_url, handoff_auth, control, plan).await {
         ProbeOutcome::Probed(info) => Some(info),
-        ProbeOutcome::Redirected | ProbeOutcome::Unavailable => None,
+        ProbeOutcome::Redirected(_) | ProbeOutcome::Unavailable => None,
     }
 }
 
@@ -180,7 +182,9 @@ async fn probe_inner(
         return ProbeOutcome::Unavailable;
     }
     match &head_result {
-        Ok(response) if response.status().is_redirection() => return ProbeOutcome::Redirected,
+        Ok(response) if response.status().is_redirection() => {
+            return redirected(start_url, response)
+        }
         // The host is slow to answer. A second probe would likely wait as
         // long again; the real GET has a longer budget and is authoritative.
         Err(ProbeError::TimedOut) => return ProbeOutcome::Unavailable,
@@ -225,7 +229,7 @@ async fn probe_inner(
         if need_zero_probe {
             if let Ok(mut probe_response) = probe(TransferRequestKind::RangeProbe).await {
                 if probe_response.status().is_redirection() {
-                    return ProbeOutcome::Redirected;
+                    return redirected(start_url, &probe_response);
                 }
                 let one_byte_206 = closed_slice_matches(&probe_response, 0, 0);
                 if probe_response.status().is_success() {
@@ -262,7 +266,7 @@ async fn probe_inner(
                 probe(TransferRequestKind::GetClosed { start: 1, end: 1 }).await
             {
                 if mid_response.status().is_redirection() {
-                    return ProbeOutcome::Redirected;
+                    return redirected(start_url, &mid_response);
                 }
                 if closed_slice_matches(&mid_response, 1, 1) {
                     drain_probe(&mut mid_response).await;
@@ -277,7 +281,7 @@ async fn probe_inner(
     }
 
     // Every probe was refused. The real GET may still be answered.
-    if plan.prove_ranges && !head_ok && !probe_ok {
+    if !head_ok && !probe_ok {
         return ProbeOutcome::Unavailable;
     }
 
@@ -289,6 +293,11 @@ async fn probe_inner(
         last_modified,
         final_url: start_url.to_string(),
     })
+}
+
+/// A missing or refused target is left for the real GET to report.
+fn redirected(url: &str, response: &reqwest::Response) -> ProbeOutcome {
+    ProbeOutcome::Redirected(redirect_target(url, response))
 }
 
 /// Drain the 1-byte body so HTTP/1.1 keep-alive returns the warm TCP/TLS
@@ -360,7 +369,8 @@ fn apply_zero_range_probe(
     filename: &mut Option<String>,
 ) {
     let probe_status = probe_response.status();
-    if closed_slice_matches(probe_response, 0, 0) {
+    let one_byte_206 = closed_slice_matches(probe_response, 0, 0);
+    if one_byte_206 {
         *accept_ranges = Some(true);
     } else if probe_status.is_success() {
         *accept_ranges = Some(false);
@@ -395,12 +405,15 @@ fn apply_zero_range_probe(
         }
     }
 
-    if etag.is_none() {
-        *etag = header_string(probe_response.headers(), ETAG);
-    }
-    if last_modified.is_none() {
-        *last_modified = header_string(probe_response.headers(), LAST_MODIFIED);
-    }
+    // Validators of a GET describe the bodies that follow better than HEAD's.
+    let from_body = |known: &mut Option<String>, name| {
+        let seen = header_string(probe_response.headers(), name);
+        if known.is_none() || (one_byte_206 && seen.is_some()) {
+            *known = seen;
+        }
+    };
+    from_body(etag, ETAG);
+    from_body(last_modified, LAST_MODIFIED);
     if filename.is_none() {
         *filename = probe_response
             .headers()
@@ -650,7 +663,7 @@ Content-Length: 50\r\n\
         let (base, mut reqs, _handle) =
             spawn_scripted_server(vec![head, range_206(50, 0), range_206(50, 1)]).await;
         let request_url = format!("{base}/file.bin");
-        let job_url = "https://cdn.example.com/file.bin";
+        let job_url = "http://cdn.example.com/file.bin";
         let client = download_client().unwrap();
         let control = AtomicU8::new(0);
         let auth = HandoffAuth {
@@ -738,7 +751,10 @@ ETag: \"final\"\r\n\
         )
         .await;
 
-        assert_eq!(outcome, ProbeOutcome::Redirected);
+        assert_eq!(
+            outcome,
+            ProbeOutcome::Redirected(Some(format!("{base}/final.bin")))
+        );
         let first = reqs.recv().await.expect("HEAD");
         assert!(first.starts_with("HEAD /start.bin"), "{first}");
         tokio::time::timeout(std::time::Duration::from_millis(80), reqs.recv())

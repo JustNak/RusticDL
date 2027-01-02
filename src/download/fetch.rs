@@ -8,8 +8,9 @@ use reqwest::{Client, StatusCode, Version};
 use tokio::time::sleep;
 
 use super::client::referer_for_url;
+use super::conn_budget::{host_key_for_budget, ConnectionBudget, ConnectionPermit};
 use super::filesystem::parse_content_range;
-use super::handoff::{handoff_headers_for_request, is_allowed_handoff_header, HandoffAuth};
+use super::handoff::{chain_headers_for_request, is_allowed_handoff_header, HandoffAuth};
 use super::job::{
     download_error, ContentValidators, DownloadError, DownloadOutcome, FailureCategory,
     WorkerControl,
@@ -159,62 +160,57 @@ pub(crate) enum TransferRequestKind {
 }
 
 pub async fn fetch_range(req: FetchRequest<'_>) -> Result<FetchOutcome, DownloadError> {
-    let (response, final_url) = if req.follow_redirects {
-        send_following_redirects(req.url, req.control, |current| {
-            let current = current.to_string();
-            let client = req.client;
-            let job_url = req.job_url;
-            let range = req.range;
-            let validators = req.validators;
-            let handoff = req.handoff;
-            let control = req.control;
-            let header_timeout = req.header_timeout;
-            async move {
-                send_transfer_get(
-                    client,
-                    job_url,
-                    &current,
-                    range,
-                    validators,
-                    handoff,
-                    control,
-                    header_timeout,
-                )
-                .await
-            }
-        })
-        .await?
-    } else {
-        let response = send_transfer_get(
-            req.client,
-            req.job_url,
-            req.url,
-            req.range,
-            req.validators,
-            req.handoff,
-            req.control,
-            req.header_timeout,
-        )
-        .await?;
-        if response.status().is_redirection() {
-            return Ok(FetchOutcome {
-                response,
-                final_url: req.url.to_string(),
-                status: RangeStatus::RedirectWhenPinned,
-                retry_after: None,
-            });
-        }
-        (response, req.url.to_string())
-    };
+    fetch_charged(req, None).await
+}
 
-    let status = classify_range_status(&response, req.range);
-    let retry_after = parse_retry_after(response.headers());
-    Ok(FetchOutcome {
-        response,
-        final_url,
-        status,
-        retry_after,
-    })
+/// The connection permit a request runs under. It moves to each new host
+/// before that host is asked.
+pub(crate) struct Charge<'a> {
+    pub(crate) budget: &'a std::sync::Arc<ConnectionBudget>,
+    pub(crate) permit: &'a mut Option<ConnectionPermit>,
+}
+
+impl Charge<'_> {
+    async fn move_to(&mut self, url: &str, control: &AtomicU8) -> Result<(), DownloadError> {
+        let host = host_key_for_budget(url);
+        if self.permit.as_ref().is_none_or(|p| p.is_for(&host)) {
+            return Ok(());
+        }
+        if let Some(permit) = self.permit.take() {
+            let moved = self
+                .budget
+                .rebind(permit, &host, control)
+                .await
+                .map_err(download_error_from_control)?;
+            *self.permit = Some(moved);
+        }
+        Ok(())
+    }
+}
+
+/// [`fetch_range`], keeping `charge` on the host being asked.
+pub(crate) async fn fetch_charged(
+    req: FetchRequest<'_>,
+    charge: Option<Charge<'_>>,
+) -> Result<FetchOutcome, DownloadError> {
+    if req.follow_redirects {
+        return follow_charged(req, None, charge).await;
+    }
+    let mut charge = charge;
+    refuse_downgrade(is_https(req.job_url), req.url)?;
+    if let Some(charge) = charge.as_mut() {
+        charge.move_to(req.url, req.control).await?;
+    }
+    let response = send_for(&req, req.url, req.range).await?;
+    if response.status().is_redirection() {
+        return Ok(FetchOutcome {
+            response,
+            final_url: req.url.to_string(),
+            status: RangeStatus::RedirectWhenPinned,
+            retry_after: None,
+        });
+    }
+    Ok(outcome_for(response, req.url.to_string(), req.range))
 }
 
 /// Continue a redirect chain from a 3xx that was already received for
@@ -222,34 +218,160 @@ pub async fn fetch_range(req: FetchRequest<'_>) -> Result<FetchOutcome, Download
 pub(crate) async fn continue_redirect(
     req: FetchRequest<'_>,
     redirect: reqwest::Response,
+    charge: Option<Charge<'_>>,
 ) -> Result<FetchOutcome, DownloadError> {
-    let mut send = |current: &str| {
-        let current = current.to_string();
-        let req = &req;
-        async move {
-            send_transfer_get(
-                req.client,
-                req.job_url,
-                &current,
-                req.range,
-                req.validators,
-                req.handoff,
-                req.control,
-                req.header_timeout,
-            )
-            .await
-        }
-    };
-    let (response, final_url) =
-        follow_redirects_from(req.url, Some(redirect), req.control, &mut send).await?;
-    let status = classify_range_status(&response, req.range);
+    follow_charged(req, Some(redirect), charge).await
+}
+
+fn outcome_for(response: reqwest::Response, final_url: String, range: RangeSpec) -> FetchOutcome {
+    let status = classify_range_status(&response, range);
     let retry_after = parse_retry_after(response.headers());
-    Ok(FetchOutcome {
+    FetchOutcome {
         response,
         final_url,
         status,
         retry_after,
-    })
+    }
+}
+
+async fn send_for(
+    req: &FetchRequest<'_>,
+    url: &str,
+    range: RangeSpec,
+) -> Result<reqwest::Response, DownloadError> {
+    send_transfer_get(
+        req.client,
+        req.job_url,
+        url,
+        range,
+        req.validators,
+        req.handoff,
+        req.control,
+        req.header_timeout,
+    )
+    .await
+}
+
+async fn follow_charged(
+    req: FetchRequest<'_>,
+    mut first: Option<reqwest::Response>,
+    mut charge: Option<Charge<'_>>,
+) -> Result<FetchOutcome, DownloadError> {
+    let mut chain = Chain::new(req.url, is_https(req.job_url));
+    refuse_downgrade(chain.secure, req.url)?;
+    let sends_range = !matches!(req.range, RangeSpec::Open { start: 0 });
+    loop {
+        if let Some(outcome) = control_outcome(req.control) {
+            return Err(download_error_from_control(outcome));
+        }
+        let response = match first.take() {
+            Some(response) => response,
+            None => {
+                // Going back to the original URL for a refresh keeps the
+                // permit where the body will come from.
+                if let Some(charge) = charge.as_mut() {
+                    if chain.redirects > 0 || req.url != req.job_url {
+                        charge.move_to(&chain.current, req.control).await?;
+                    }
+                }
+                let response = send_for(&req, &chain.current, req.range).await?;
+                // Some redirectors reject Range. Ask once more without it,
+                // only to learn where they point.
+                if response.status() == StatusCode::BAD_REQUEST
+                    && sends_range
+                    && chain.redirects == 0
+                    && req.url == req.job_url
+                {
+                    let plain =
+                        send_for(&req, &chain.current, RangeSpec::Open { start: 0 }).await?;
+                    if plain.status().is_redirection() {
+                        plain
+                    } else {
+                        response
+                    }
+                } else {
+                    response
+                }
+            }
+        };
+        if !chain.advance(&response)? {
+            return Ok(outcome_for(response, chain.current, req.range));
+        }
+    }
+}
+
+fn is_https(url: &str) -> bool {
+    url.starts_with("https://") || url::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
+}
+
+fn refuse_downgrade(secure: bool, url: &str) -> Result<(), DownloadError> {
+    if secure && !is_https(url) {
+        return Err(download_error(
+            FailureCategory::Http,
+            "Refused a redirect from HTTPS to an insecure HTTP address.".into(),
+            false,
+        ));
+    }
+    Ok(())
+}
+
+/// Where a 3xx points. `None` when it names no target that may be followed.
+pub(crate) fn redirect_target(current: &str, response: &reqwest::Response) -> Option<String> {
+    let next = next_hop(current, response).ok()?;
+    refuse_downgrade(is_https(current), &next).ok()?;
+    Some(next)
+}
+
+fn next_hop(current: &str, response: &reqwest::Response) -> Result<String, DownloadError> {
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            download_error(
+                FailureCategory::Http,
+                "Redirect missing Location header.".into(),
+                false,
+            )
+        })?;
+    resolve_redirect_location(current, location)
+}
+
+struct Chain {
+    current: String,
+    redirects: u32,
+    /// Some hop so far used HTTPS.
+    secure: bool,
+}
+
+impl Chain {
+    fn new(start: &str, secure: bool) -> Self {
+        Self {
+            current: start.to_string(),
+            redirects: 0,
+            secure: secure || is_https(start),
+        }
+    }
+
+    /// Move to the next hop. `false` when `response` is the final answer.
+    fn advance(&mut self, response: &reqwest::Response) -> Result<bool, DownloadError> {
+        if !response.status().is_redirection() {
+            return Ok(false);
+        }
+        let next = next_hop(&self.current, response)?;
+        refuse_downgrade(self.secure, &next)?;
+        self.redirects += 1;
+        if self.redirects > MAX_REDIRECTS {
+            return Err(download_error(
+                FailureCategory::Http,
+                "Too many redirects.".into(),
+                false,
+            ));
+        }
+        self.secure |= is_https(&next);
+        self.current = next;
+        Ok(true)
+    }
 }
 
 /// One request with no redirect following. Pause and Cancel interrupt it.
@@ -261,6 +383,9 @@ pub(crate) async fn send_probe(
     handoff: Option<&HandoffAuth>,
     control: &AtomicU8,
 ) -> Result<reqwest::Response, ProbeError> {
+    if refuse_downgrade(is_https(job_url), url).is_err() {
+        return Err(ProbeError::Failed);
+    }
     let build = || build_transfer_request(client, kind, job_url, url, handoff);
     match send_with_header_stall(build(), control, PREFLIGHT_TIMEOUT).await {
         Ok(response) => Ok(response),
@@ -295,60 +420,15 @@ where
     F: FnMut(&str) -> Fut,
     Fut: Future<Output = Result<reqwest::Response, DownloadError>>,
 {
-    follow_redirects_from(start_url, None, control, &mut send_once).await
-}
-
-async fn follow_redirects_from<F, Fut>(
-    start_url: &str,
-    mut first: Option<reqwest::Response>,
-    control: &AtomicU8,
-    send_once: &mut F,
-) -> Result<(reqwest::Response, String), DownloadError>
-where
-    F: FnMut(&str) -> Fut,
-    Fut: Future<Output = Result<reqwest::Response, DownloadError>>,
-{
-    let mut current = start_url.to_string();
-    let mut redirects = 0u32;
-
+    let mut chain = Chain::new(start_url, false);
     loop {
         if let Some(outcome) = control_outcome(control) {
             return Err(download_error_from_control(outcome));
         }
-
-        let response = match first.take() {
-            Some(response) => response,
-            None => send_once(&current).await?,
-        };
-
-        if response.status().is_redirection() {
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| {
-                    download_error(
-                        FailureCategory::Http,
-                        "Redirect missing Location header.".into(),
-                        false,
-                    )
-                })?;
-
-            let next = resolve_redirect_location(&current, location)?;
-
-            redirects += 1;
-            if redirects > MAX_REDIRECTS {
-                return Err(download_error(
-                    FailureCategory::Http,
-                    "Too many redirects.".into(),
-                    false,
-                ));
-            }
-            current = next;
-            continue;
+        let response = send_once(&chain.current).await?;
+        if !chain.advance(&response)? {
+            return Ok((response, chain.current));
         }
-
-        return Ok((response, current));
     }
 }
 
@@ -368,7 +448,7 @@ pub(crate) fn build_transfer_request(
     request = request.header(ACCEPT_ENCODING, "identity");
 
     let mut has_referer = false;
-    for header in handoff_headers_for_request(job_url, url, handoff_auth) {
+    for header in chain_headers_for_request(job_url, url, handoff_auth) {
         if !is_allowed_handoff_header(&header.name) {
             continue;
         }
@@ -422,7 +502,7 @@ pub(crate) fn build_download_request(
             url,
             handoff_auth,
         ),
-        existing_bytes,
+        existing_bytes > 0,
         validators,
     )
 }
@@ -489,6 +569,32 @@ pub(crate) fn if_range_header_value(validators: &ContentValidators) -> Option<&s
         .filter(|s| !s.is_empty())
 }
 
+/// True when both ETags are present and name different versions. Weak and
+/// strong forms of one tag are the same version.
+pub(crate) fn etags_differ(a: Option<&str>, b: Option<&str>) -> bool {
+    fn opaque(tag: &str) -> &str {
+        let tag = tag.trim();
+        let tag = if is_strong_etag(tag) {
+            tag
+        } else {
+            tag.get(2..).unwrap_or(tag).trim()
+        };
+        tag.trim_matches('"')
+    }
+    match (present(a), present(b)) {
+        (Some(a), Some(b)) => opaque(a) != opaque(b),
+        _ => false,
+    }
+}
+
+pub(crate) fn last_modified_differs(a: Option<&str>, b: Option<&str>) -> bool {
+    matches!((present(a), present(b)), (Some(a), Some(b)) if a != b)
+}
+
+pub(crate) fn present(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|v| !v.is_empty())
+}
+
 /// Size mismatch when both stored expected_size and a numeric Content-Range total are known.
 pub(crate) fn content_range_size_mismatch(
     content_range_total: Option<u64>,
@@ -515,10 +621,10 @@ the host or copy the browser's final download URL."
 
 fn apply_if_range(
     mut request: reqwest::RequestBuilder,
-    start: u64,
+    ranged: bool,
     validators: &ContentValidators,
 ) -> reqwest::RequestBuilder {
-    if start > 0 {
+    if ranged {
         if let Some(if_range) = if_range_header_value(validators) {
             if let Ok(value) = reqwest::header::HeaderValue::from_str(if_range) {
                 request = request.header(IF_RANGE, value);
@@ -591,10 +697,12 @@ async fn send_transfer_get(
     control: &AtomicU8,
     header_timeout: Duration,
 ) -> Result<reqwest::Response, DownloadError> {
+    // A closed range from byte 0 is a segment like any other.
+    let ranged = !matches!(range, RangeSpec::Open { start: 0 });
     let primary = send_with_header_stall(
         apply_if_range(
             build_transfer_request(client, range_kind(range), job_url, url, handoff),
-            range.start(),
+            ranged,
             validators,
         ),
         control,
@@ -612,7 +720,7 @@ async fn send_transfer_get(
             match send_with_header_stall(
                 apply_if_range(
                     build_transfer_request(client, range_kind(range), job_url, url, handoff),
-                    range.start(),
+                    ranged,
                     validators,
                 )
                 .version(Version::HTTP_3),
@@ -1571,7 +1679,7 @@ Content-Length: 1\r\n\
             }],
             ..Default::default()
         };
-        let job_url = "https://cdn.example.com/file.bin";
+        let job_url = "http://cdn.example.com/file.bin";
         let _ = fetch_range(FetchRequest {
             client: &client,
             job_url,
@@ -1620,8 +1728,9 @@ Content-Length: 1\r\n\
                     value: "SID=drive".into(),
                 }],
             }],
+            ..Default::default()
         };
-        let job_url = "https://school.instructure.com/files/1/download";
+        let job_url = "http://school.instructure.com/files/1/download";
         let _ = fetch_range(FetchRequest {
             client: &client,
             job_url,
