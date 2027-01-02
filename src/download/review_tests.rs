@@ -1101,3 +1101,73 @@ async fn l2_stat_error_is_reported_before_any_request() {
     assert_bytes(&fx.temp(), &part);
     assert_requests(&srv, 0);
 }
+
+// ---- L4 ----
+
+#[cfg(unix)]
+#[test]
+fn l4_bench_build_refuses_untrusted_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let here = std::path::Path::new(file!());
+    let here = if here.is_absolute() {
+        here.to_path_buf()
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(here)
+    };
+    let repo = here.ancestors().nth(3).unwrap().to_path_buf();
+    let script = repo.join("scripts/engine-bench/run.sh");
+    let fx = Fixture::new();
+    let bin = fx.dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let log = fx.dir.join("calls");
+    let cargo = bin.join("cargo");
+    std::fs::write(&cargo, format!("#!/bin/sh\npwd >> '{}'\n", log.display())).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let build = |out: Option<&std::path::Path>| {
+        let mut cmd = Command::new("bash");
+        cmd.arg(&script).arg("build").arg(&repo);
+        if let Some(out) = out {
+            cmd.arg(out);
+        }
+        cmd.env("PATH", &path)
+            .env("TMPDIR", &fx.dir)
+            .output()
+            .unwrap()
+    };
+    let calls = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>()
+    };
+
+    // A planted lock file in a pre-created directory.
+    let planted = fx.dir.join("planted");
+    std::fs::create_dir(&planted).unwrap();
+    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(planted.join("Cargo.lock"), b"planted").unwrap();
+    assert!(!build(Some(&planted)).status.success());
+    assert_bytes(&planted.join("Cargo.lock"), b"planted");
+
+    // An empty directory others can write to.
+    let open = fx.dir.join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(!build(Some(&open)).status.success());
+    assert_eq!(calls().len(), 0);
+
+    let lock = std::fs::read(repo.join("Cargo.lock")).unwrap();
+    let fresh = fx.dir.join("fresh");
+    assert!(build(Some(&fresh)).status.success());
+    assert!(build(None).status.success());
+    let calls = calls();
+    assert_eq!(calls.len(), 2);
+    for dir in &calls {
+        assert_bytes(&dir.join("Cargo.lock"), &lock);
+        let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}

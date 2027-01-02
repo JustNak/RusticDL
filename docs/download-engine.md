@@ -83,3 +83,15 @@ If **Max concurrent × Max segments** exceeds **Total connections**, extra segme
 The engine persists `segment_map.written` only after fsync on pause, cancel, error, complete, or start identity. Live progress ticks do not write that field. Quit sends Drain, which pauses in-flight jobs and waits up to 2 seconds for them to leave `active` before flushing `state.json`. Max concurrent occupancy is reserved when a job becomes Starting.
 
 > **Do not downgrade mid multi download.** A 0.3.0 multi job writes `transfer_format_version = 1` and a segment map. Older builds ignore those fields and can mis-resume a preallocated `.part` (holes treated as real bytes). Finish or Restart multi jobs on 0.3.0 before installing an older release.
+
+## Benchmarks
+
+`scripts/engine-bench/` runs real downloads through the engine against a local server that emulates per-connection caps, stalls, throttling, expiring redirects, and one-time links. Every completed file is checked with SHA-256.
+
+```bash
+before=$(scripts/engine-bench/run.sh build ../RusticDL-before)
+after=$(scripts/engine-bench/run.sh build .)
+scripts/engine-bench/run.sh compare "$before" "$after"
+```
+
+`build` uses a new private temporary directory unless given a new or empty directory you own with mode 0700.
