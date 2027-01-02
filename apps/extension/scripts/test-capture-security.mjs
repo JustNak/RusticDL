@@ -4,7 +4,7 @@
  */
 import * as esbuild from 'esbuild';
 import { createRequire } from 'module';
-import { mkdtempSync, writeFileSync, rmSync } from 'fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
@@ -330,6 +330,59 @@ assert(
   'unknown-profile auth never serves incognito',
   chromium.lookupOriginAuth(['https://unknown.site.com/file.zip'], { incognito: true }).length === 0,
 );
+
+console.log('\nCached Cookie headers and SameSite=Strict\n');
+
+// The Rust test `r2_ext_handoff_fixtures_send_exact_cookies` feeds the same
+// `handoff` payloads to the engine and checks the `engine` lines.
+{
+  const site = 'http://127.0.0.1:18431';
+  const away = 'http://localhost:18432';
+  const cases = JSON.parse(
+    readFileSync(join(root, 'scripts/fixtures/handoff-auth.json'), 'utf8')
+      .replaceAll('{site}', site)
+      .replaceAll('{away}', away),
+  );
+  setUserAgent(CHROME_UA);
+  for (const fixture of cases) {
+    globalThis.__browser = {
+      cookies: {
+        async getAllCookieStores() { return [{ id: '0' }]; },
+        async getAll(query) {
+          const host = query.url ? new URL(query.url).hostname : query.domain;
+          if (host !== '127.0.0.1') return [];
+          const path = query.url ? new URL(query.url).pathname : null;
+          return fixture.jar
+            .filter((c) => path === null || c.path === '/' || path === c.path || path.startsWith(`${c.path}/`))
+            .map((c) => ({ ...c, domain: host, hostOnly: true }));
+        },
+      },
+    };
+    chromium.resetRequestAuthForTests();
+    for (const seen of fixture.seen) {
+      chromium.rememberRequestAuth({
+        url: site + seen.path,
+        type: 'main_frame',
+        tabId: 1,
+        requestHeaders: seen.cookie ? [{ name: 'Cookie', value: seen.cookie }] : [],
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const url = site + fixture.path;
+    const finalUrl = fixture.finalPath ? site + fixture.finalPath : url;
+    const auth = await native.collectHandoffAuth(url, {
+      referrer: fixture.referrer,
+      finalUrl,
+      chainCrossedSites: fixture.chainCrossedSites === true,
+      originAuth: chromium.lookupOriginAuth([url, finalUrl]),
+    });
+    const got = JSON.stringify(auth);
+    const want = JSON.stringify(fixture.handoff);
+    assert(fixture.name, got === want);
+    if (got !== want) console.error(`       got  ${got}\n       want ${want}`);
+  }
+  chromium.resetRequestAuthForTests();
+}
 
 console.log('\nRestore stays in the original profile\n');
 

@@ -657,3 +657,87 @@ async fn r2_low_lying_head_corrected_by_206_to_plain_get() {
     download(srv.url("/f.bin"), None, small_files(), &body).await;
     assert_eq!(srv.log(), ["HEAD /f.bin", "GET /f.bin"]);
 }
+
+// ---- Handoff payloads built by the extension ----
+
+#[derive(serde::Deserialize)]
+struct HandoffCase {
+    name: String,
+    path: String,
+    handoff: HandoffAuth,
+    /// Each path on the site, and whether it bounces through another site.
+    route: Vec<(String, Option<String>)>,
+    engine: Vec<String>,
+}
+
+/// `scripts/test-capture-security.mjs` checks that the extension produces
+/// exactly these payloads. Here the engine replays them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_ext_handoff_fixtures_send_exact_cookies() {
+    let fixture = include_str!("../../../apps/extension/scripts/fixtures/handoff-auth.json");
+    let count = serde_json::from_str::<Vec<serde_json::Value>>(fixture)
+        .unwrap()
+        .len();
+    assert!(count > 0);
+    for index in 0..count {
+        let body = payload(64 * KIB);
+        let home = Arc::new(Mutex::new(String::new()));
+        let back = home.clone();
+        let away = server(body.clone(), move |_| redirect(&back.lock().unwrap())).await;
+        // `localhost` is another site than `127.0.0.1`.
+        let away_base = away.base.replace("127.0.0.1", "localhost");
+        let v4 = away.base.trim_start_matches("http://").to_string();
+        // Answer on IPv6 too; Windows is slow to give up on a closed port.
+        let relay = TcpListener::bind(v4.replace("127.0.0.1", "[::1]"))
+            .await
+            .ok()
+            .map(|listener| {
+                tokio::spawn(async move {
+                    while let Ok((mut inbound, _)) = listener.accept().await {
+                        let v4 = v4.clone();
+                        tokio::spawn(async move {
+                            if let Ok(mut outbound) = TcpStream::connect(v4).await {
+                                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound)
+                                    .await;
+                            }
+                        });
+                    }
+                })
+            });
+        let bounce = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (bounces, to) = (bounce.clone(), format!("{away_base}/hop"));
+        let site = server(body.clone(), move |r| {
+            if bounces.lock().unwrap().contains(&r.path) {
+                redirect(&to)
+            } else {
+                ok()
+            }
+        })
+        .await;
+        let text = fixture
+            .replace("{site}", &site.base)
+            .replace("{away}", &away_base);
+        let mut cases: Vec<HandoffCase> = serde_json::from_str(&text).unwrap();
+        let case = cases.swap_remove(index);
+        *bounce.lock().unwrap() = case
+            .route
+            .iter()
+            .filter(|(_, hop)| hop.is_some())
+            .map(|(path, _)| path.clone())
+            .collect();
+        *home.lock().unwrap() = site.url(&case.route.last().unwrap().0);
+        download(site.url(&case.path), Some(case.handoff), config(2), &body).await;
+        let seen: Vec<String> = site
+            .seen()
+            .iter()
+            .map(|r| {
+                let cookie = r.header("cookie").unwrap_or_else(|| "(none)".into());
+                format!("{} cookie={cookie}", r.line())
+            })
+            .collect();
+        assert_eq!(seen, case.engine, "{}", case.name);
+        if let Some(relay) = relay {
+            relay.abort();
+        }
+    }
+}

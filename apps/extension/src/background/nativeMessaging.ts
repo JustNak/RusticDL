@@ -333,7 +333,8 @@ export async function collectHandoffAuth(
       const strict = [...new Set(scoped
         .filter((cookie) => (cookie.sameSite ?? '').toLowerCase() === 'strict')
         .map((cookie) => cookie.name))];
-      if (crossedSites && strict.length > 0) dropCapturedCookies(byOrigin, origin, strict);
+      // A cached Cookie header may come from an earlier same-site visit.
+      if (!sameSite && strict.length > 0) dropCapturedCookies(byOrigin, origin, strict);
       const allowed = cookies.filter((cookie) =>
         cookieAllowedForHandoff(cookie, { sameSite, topLevelNavigation, unspecifiedIsLax }),
       );

@@ -1,0 +1,50 @@
+[
+  {
+    "name": "r2_sec_m1_cached_strict_cookie_dropped_for_cross_site_initiator",
+    "jar": [
+      {
+        "name": "sid",
+        "value": "STRICT",
+        "sameSite": "strict",
+        "path": "/"
+      }
+    ],
+    "seen": [
+      {
+        "path": "/home",
+        "cookie": "sid=STRICT"
+      },
+      {
+        "path": "/export.zip",
+        "cookie": null
+      }
+    ],
+    "path": "/export.zip",
+    "referrer": "{away}/page",
+    "handoff": {
+      "headers": [
+        {
+          "name": "Referer",
+          "value": "{away}/"
+        },
+        {
+          "name": "Origin",
+          "value": "{away}"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ]
+    },
+    "route": [
+      [
+        "/export.zip",
+        null
+      ]
+    ],
+    "engine": [
+      "GET /export.zip cookie=(none)"
+    ]
+  }
+]
