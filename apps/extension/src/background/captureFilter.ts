@@ -518,7 +518,7 @@ export function followRestoreSkip(args: {
  */
 const REDIRECT_TTL_MS = CAPTURE_SESSION_TTL_MS;
 const MAX_REDIRECT_ENTRIES = 500;
-const redirectSessionByUrl = new Map<string, { sessionUrl: string; ts: number }>();
+const redirectSessionByUrl = new Map<string, { sessionUrl: string; ts: number; crossedSites: boolean }>();
 
 export function httpOrigin(url: string | undefined): string | undefined {
   if (!url) return undefined;
@@ -621,7 +621,10 @@ export function rememberDownloadRedirect(from: string, to: string, method?: stri
     ? from
     : inherited ?? from;
   if (!session || !isHttpDownloadUrl(session)) return;
-  const rec = { sessionUrl: session, ts: Date.now() };
+  const crossedSites = redirectSessionByUrl.get(fromKey)?.crossedSites === true
+    || !isSameSiteForCookies(from, to)
+    || !isSameSiteForCookies(session, to);
+  const rec = { sessionUrl: session, ts: Date.now(), crossedSites };
   redirectSessionByUrl.set(fromKey, rec);
   redirectSessionByUrl.set(toKey, rec);
 }
@@ -630,6 +633,13 @@ export function lookupRedirectSessionUrl(url: string | undefined): string | unde
   if (!url) return undefined;
   pruneDownloadRedirects();
   return redirectSessionByUrl.get(normalizeCaptureUrl(url))?.sessionUrl;
+}
+
+/** True when any hop of the remembered chain that reached `url` crossed sites. */
+export function redirectChainCrossedSites(url: string | undefined): boolean {
+  if (!url) return false;
+  pruneDownloadRedirects();
+  return redirectSessionByUrl.get(normalizeCaptureUrl(url))?.crossedSites === true;
 }
 
 /** Product rule, not settings.excludedHosts: putting Drive there would drop LMS remint. */

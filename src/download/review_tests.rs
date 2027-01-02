@@ -1,0 +1,612 @@
+//! Regression tests for the review of the GET-first engine. Each asserts the
+//! exact bytes on disk and the exact requests the server saw.
+
+use super::*;
+use crate::download::engine::{spawn_engine, EngineCommand, EngineEvent};
+use crate::download::fetch::send_following_redirects;
+use crate::download::handoff::OriginHandoffAuth;
+use crate::download::job::JobState;
+
+const SIGNED: &str = "/file.bin?sig=1";
+
+fn other_version(body: &[u8]) -> Arc<Vec<u8>> {
+    Arc::new(body.iter().map(|b| b ^ 0x5a).collect())
+}
+
+fn workers(n: u32) -> EngineRuntimeConfig {
+    EngineRuntimeConfig {
+        multi_max_segments: n,
+        ..config()
+    }
+}
+
+fn counter() -> impl Fn() -> usize + Send + Sync {
+    let n = AtomicUsize::new(0);
+    move || n.fetch_add(1, Ordering::SeqCst)
+}
+
+fn hits(srv: &Server, path: &str) -> usize {
+    srv.seen().iter().filter(|r| r.path == path).count()
+}
+
+fn assert_requests(srv: &Server, want: usize) {
+    let seen: Vec<String> = srv
+        .seen()
+        .iter()
+        .map(|r| {
+            format!(
+                "{}{} {:?}",
+                if r.head { "HEAD " } else { "" },
+                r.path,
+                r.range
+            )
+        })
+        .collect();
+    assert_eq!(seen.len(), want, "{seen:#?}");
+}
+
+fn assert_bytes(path: &std::path::Path, want: &[u8]) {
+    let got = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    assert_eq!(sha256_hex(&got), sha256_hex(want), "{}", path.display());
+}
+
+// ---- H1 ----
+
+/// A slow disk widens the gap between choosing a name and creating its file.
+struct SlowStore;
+
+impl crate::download::engine::JobStore for SlowStore {
+    fn persist_jobs(&self, _jobs: &[Job]) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(15));
+        Ok(())
+    }
+}
+
+async fn same_name_jobs(n: usize, size: usize, multi: bool) {
+    let fx = Fixture::new();
+    let bodies: Vec<Arc<Vec<u8>>> = (0..n)
+        .map(|i| Arc::new(payload(size).iter().map(|b| b ^ (i as u8 * 37)).collect()))
+        .collect();
+    let served = bodies.clone();
+    let gate = Arc::new(AtomicUsize::new(0));
+    let srv = server(bodies[0].clone(), move |r| {
+        let i: usize = r.path[2..3].parse().unwrap();
+        Reply::Serve(Serve {
+            headers: "Content-Disposition: attachment; filename=\"same.bin\"\r\n".into(),
+            body: Some(served[i].clone()),
+            gate: r.range.is_none().then(|| (gate.clone(), n)),
+            delay_ms: if r.range.is_none() { 10 * i as u64 } else { 0 },
+            ..paced(16 * MIB)
+        })
+    })
+    .await;
+    let jobs: Vec<Job> = (0..n)
+        .map(|i| {
+            let name = format!("j{i}.bin");
+            let mut job = Job::new(
+                srv.url(&format!("/{name}?sig=1")),
+                name.clone(),
+                fx.dir.join(&name),
+                fx.dir.join(format!("{name}.part")),
+            );
+            job.state = JobState::Queued;
+            job
+        })
+        .collect();
+    let cfg = EngineRuntimeConfig {
+        max_concurrent: n as u32,
+        auto_retry: 0,
+        multi_connection_enabled: multi,
+        multi_max_segments: 2,
+        ..config()
+    };
+    let (handle, mut events) = spawn_engine(jobs, cfg, Arc::new(SlowStore));
+    let done = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(EngineEvent::JobsChanged(jobs)) = events.recv().await {
+                if jobs
+                    .iter()
+                    .all(|j| matches!(j.state, JobState::Completed | JobState::Failed))
+                {
+                    return jobs;
+                }
+            }
+        }
+    })
+    .await
+    .expect("jobs did not finish");
+    handle.send(EngineCommand::Shutdown);
+    for job in done.iter() {
+        assert_eq!(job.state, JobState::Completed, "{:?}", job.error);
+        let i: usize = job.url.split("/j").nth(1).unwrap()[..1].parse().unwrap();
+        assert_bytes(&job.target_path, &bodies[i]);
+    }
+    let mut files: Vec<_> = std::fs::read_dir(&fx.dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), n, "{files:?}");
+    assert!(files.contains(&"same.bin".to_string()), "{files:?}");
+    assert_requests(&srv, if multi { 2 * n } else { n });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h1_two_concurrent_jobs_same_disposition_name() {
+    for _ in 0..3 {
+        same_name_jobs(2, 2 * MIB, true).await;
+        same_name_jobs(2, 512 * KIB, false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h1_three_concurrent_jobs_same_disposition_name() {
+    for _ in 0..3 {
+        same_name_jobs(3, 2 * MIB, true).await;
+        same_name_jobs(3, 512 * KIB, false).await;
+    }
+}
+
+/// Holds commits back so two transfers overlap between check and create.
+pub(super) struct SlowCommit(pub(super) Arc<dyn crate::download::progress::IdentityCommit>);
+
+#[async_trait::async_trait]
+impl crate::download::progress::IdentityCommit for SlowCommit {
+    async fn commit(
+        &self,
+        job: &mut Job,
+        c: crate::download::progress::CommitIdentity,
+    ) -> Result<(), String> {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.0.commit(job, c).await
+    }
+}
+
+/// Without a shared engine lock, exclusive creation of the `.part` decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h1_independent_transfers_same_disposition_name() {
+    let fx = Fixture::new();
+    let a = payload(2 * MIB);
+    let b = other_version(&a);
+    let gate = Arc::new(AtomicUsize::new(0));
+    let (a2, b2) = (a.clone(), b.clone());
+    let srv = server(a.clone(), move |r| {
+        Reply::Serve(Serve {
+            headers: "Content-Disposition: attachment; filename=\"same.bin\"\r\n".into(),
+            body: Some(if r.path.starts_with("/a") {
+                a2.clone()
+            } else {
+                b2.clone()
+            }),
+            gate: r.range.is_none().then(|| (gate.clone(), 2)),
+            ..paced(16 * MIB)
+        })
+    })
+    .await;
+    let other = Fixture::new();
+    let job = |name: &str| {
+        Job::new(
+            srv.url(&format!("/{name}?sig=1")),
+            name.into(),
+            fx.dir.join(name),
+            fx.dir.join(format!("{name}.part")),
+        )
+    };
+    let slow = |f: &Fixture, name: &str| {
+        let mut ctx = f.ctx(job(name), None, workers(2));
+        ctx.committer = Arc::new(SlowCommit(ctx.committer.clone()));
+        ctx
+    };
+    tokio::join!(
+        complete(slow(&fx, "a.bin"), 20),
+        complete(slow(&other, "b.bin"), 20),
+    );
+    let last = |f: &Fixture| f.progress.snapshots().last().unwrap().target_path.clone();
+    assert_ne!(last(&fx), last(&other));
+    assert_bytes(&last(&fx), &a);
+    assert_bytes(&last(&other), &b);
+    assert_requests(&srv, 4);
+}
+
+// ---- M4 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m4_one_time_redirector_survives_head_probe() {
+    let body = payload(512 * KIB);
+    let first = once();
+    let srv = server(body.clone(), move |r| match r.path.as_str() {
+        "/go" if first() => redirect("/cdn/file.bin"),
+        "/go" => status("403 Forbidden"),
+        _ => serve(),
+    })
+    .await;
+    let fx = Fixture::new();
+    complete(fx.ctx(fx.job(srv.url("/go")), None, config()), 15).await;
+    fx.assert_file(&body);
+    assert_eq!(hits(&srv, "/go"), 1);
+    assert_requests(&srv, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m4_one_time_redirector_survives_range_probe() {
+    let body = payload(2 * MIB);
+    let first = once();
+    let srv = server(body.clone(), move |r| match r.path.as_str() {
+        "/go" if r.head => status("405 Method Not Allowed"),
+        "/go" if first() => redirect("/cdn/file.bin"),
+        "/go" => status("403 Forbidden"),
+        _ => serve(),
+    })
+    .await;
+    let fx = Fixture::new();
+    complete(fx.ctx(fx.job(srv.url("/go")), None, workers(2)), 15).await;
+    fx.assert_file(&body);
+    assert!(fx.went_multi());
+    assert_eq!(hits(&srv, "/go"), 2);
+    assert_requests(&srv, 4);
+}
+
+// ---- M9 ----
+
+async fn transient_start(at: usize, fault: fn() -> Reply) {
+    let body = payload(4 * MIB);
+    let n = counter();
+    let srv = server(body.clone(), move |_| {
+        if n() == at {
+            fault()
+        } else {
+            Reply::Serve(paced(16 * MIB))
+        }
+    })
+    .await;
+    let fx = Fixture::new();
+    complete(fx.ctx(fx.job(srv.url(SIGNED)), None, config()), 15).await;
+    fx.assert_file(&body);
+    assert!(fx.went_multi(), "pinned to one connection");
+    assert_requests(&srv, 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_transient_503_on_first_get_stays_parallel() {
+    transient_start(0, || status("503 Service Unavailable")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_transient_drop_on_first_get_stays_parallel() {
+    transient_start(0, || Reply::Drop).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_transient_429_on_sibling_stays_parallel() {
+    transient_start(1, || status("429 Too Many Requests")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_transient_drop_on_sibling_stays_parallel() {
+    transient_start(1, || Reply::Drop).await;
+}
+
+// ---- M11 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m11_resume_asks_redirector_once() {
+    let body = payload(5 * MIB);
+    let srv = server(body.clone(), |r| {
+        if r.path.starts_with("/go") {
+            Reply::Late(50, Box::new(redirect("/cdn/file.bin")))
+        } else {
+            serve()
+        }
+    })
+    .await;
+    let fx = Fixture::new();
+    let job = fx.resumed(srv.url("/go?sig=1"), &body, 5, 1);
+    complete(fx.ctx(job, None, config()), 15).await;
+    fx.assert_file(&body);
+    assert_eq!(hits(&srv, "/go?sig=1"), 1);
+    assert_requests(&srv, 5);
+}
+
+fn no_range_redirector(r: &Req) -> Reply {
+    match r.path.as_str() {
+        "/go?sig=1" if r.range.is_some() => status("400 Bad Request"),
+        "/go?sig=1" => redirect("/cdn/file.bin"),
+        _ => serve(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m11_resume_behind_redirector_rejecting_range() {
+    let body = payload(5 * MIB);
+    let srv = server(body.clone(), no_range_redirector).await;
+    let fx = Fixture::new();
+    let job = fx.resumed(srv.url("/go?sig=1"), &body, 5, 1);
+    complete(fx.ctx(job, None, config()), 15).await;
+    fx.assert_file(&body);
+    assert_eq!(hits(&srv, "/go?sig=1"), 2);
+    assert_requests(&srv, 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m11_single_resume_behind_redirector_rejecting_range() {
+    let body = payload(512 * KIB);
+    let srv = server(body.clone(), no_range_redirector).await;
+    let fx = Fixture::new();
+    std::fs::write(fx.temp(), &body[..128 * KIB]).unwrap();
+    let mut job = fx.job(srv.url("/go?sig=1"));
+    job.downloaded_bytes = 128 * KIB as u64;
+    job.resume_supported = true;
+    complete(fx.ctx(job, None, single()), 15).await;
+    fx.assert_file(&body);
+    assert_requests(&srv, 3);
+}
+
+/// A fresh download already knows its URL does not redirect, so its segment
+/// requests go out together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_direct_download_requests_segments_together() {
+    let body = payload(4 * MIB);
+    let n = counter();
+    let gate = Arc::new(AtomicUsize::new(0));
+    let srv = server(body.clone(), move |_| {
+        Reply::Serve(Serve {
+            gate: (n() >= 2).then(|| (gate.clone(), 2)),
+            ..Default::default()
+        })
+    })
+    .await;
+    let fx = Fixture::new();
+    // The gate gives up after 5 s when the requests come one at a time.
+    complete(fx.ctx(fx.job(srv.url(SIGNED)), None, config()), 4).await;
+    fx.assert_file(&body);
+    assert_requests(&srv, 4);
+}
+
+// ---- M12 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m12_unknown_total_slices_continue_to_the_end() {
+    let body = payload(600 * KIB);
+    let srv = server(body.clone(), |r| {
+        if r.head {
+            return status("405 Method Not Allowed");
+        }
+        Reply::Serve(Serve {
+            star_cap: Some(256 * KIB),
+            ..Default::default()
+        })
+    })
+    .await;
+    let fx = Fixture::new();
+    complete(fx.ctx(fx.job(srv.url("/file.bin")), None, config()), 15).await;
+    fx.assert_file(&body);
+    // HEAD, one probe, three slices, and the 416 that ends them.
+    assert_requests(&srv, 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m12_unknown_total_slices_honor_known_size() {
+    let body = payload(512 * KIB);
+    let srv = server(body.clone(), |_| {
+        Reply::Serve(Serve {
+            star_cap: Some(256 * KIB),
+            ..Default::default()
+        })
+    })
+    .await;
+    let fx = Fixture::new();
+    let mut job = fx.job(srv.url(SIGNED));
+    job.total_bytes = body.len() as u64;
+    complete(fx.ctx(job, None, single()), 15).await;
+    fx.assert_file(&body);
+    assert_requests(&srv, 2);
+}
+
+// ---- S2 ----
+
+fn origin_auth(origin: &str, headers: &[(&str, &str)]) -> OriginHandoffAuth {
+    OriginHandoffAuth {
+        origin: origin.into(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| HandoffAuthHeader {
+                name: (*name).into(),
+                value: (*value).into(),
+            })
+            .collect(),
+    }
+}
+
+fn cookies(srv: &Server) -> Vec<Option<String>> {
+    srv.seen().iter().map(|r| r.header("cookie")).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s2_only_download_and_final_origin_get_auth() {
+    let body = payload(2 * MIB);
+    let last = server(body.clone(), |_| serve()).await;
+    let to = last.url("/file.bin");
+    let middle = server(body.clone(), move |_| redirect(&to)).await;
+    let to = middle.url("/hop");
+    let first = server(body.clone(), move |_| redirect(&to)).await;
+    let auth = HandoffAuth {
+        headers: Vec::new(),
+        origin_auth: vec![
+            origin_auth(&first.base, &[("Cookie", "a=1")]),
+            // Older extensions listed the final origin, then the page's.
+            origin_auth(&last.base, &[("Cookie", "c=3")]),
+            origin_auth(&middle.base, &[("Cookie", "b=2")]),
+        ],
+        ..Default::default()
+    };
+    let fx = Fixture::new();
+    complete(fx.ctx(fx.job(first.url("/go")), Some(auth), workers(2)), 15).await;
+    fx.assert_file(&body);
+    assert_eq!(cookies(&first), vec![Some("a=1".into())]);
+    assert_eq!(cookies(&middle), vec![None]);
+    assert_eq!(cookies(&last), vec![Some("c=3".into()); 2]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s2_strict_cookies_dropped_after_crossing_sites() {
+    for (size, n) in [(256 * KIB, 1), (2 * MIB, 2)] {
+        let body = payload(size);
+        let home = Arc::new(Mutex::new(String::new()));
+        let back = home.clone();
+        let away = server(body.clone(), move |_| redirect(&back.lock().unwrap())).await;
+        // `localhost` is another site than `127.0.0.1`.
+        let to = away.url("/hop").replace("127.0.0.1", "localhost");
+        // Answer on IPv6 too; Windows is slow to give up on a closed port.
+        let v4 = away.base.trim_start_matches("http://").to_string();
+        let v6 = v4.replace("127.0.0.1", "[::1]");
+        let relay = TcpListener::bind(v6).await.ok().map(|listener| {
+            tokio::spawn(async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    let v4 = v4.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut outbound) = TcpStream::connect(v4).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                }
+            })
+        });
+        let site = server(body.clone(), move |r| {
+            if r.path == "/go" {
+                redirect(&to)
+            } else {
+                serve()
+            }
+        })
+        .await;
+        *home.lock().unwrap() = site.url("/file.bin");
+        let auth = HandoffAuth {
+            headers: Vec::new(),
+            origin_auth: vec![origin_auth(
+                &site.base,
+                &[
+                    ("Cookie", "strict=1; lax=2"),
+                    ("X-RusticDL-Strict-Cookies", "strict"),
+                ],
+            )],
+            ..Default::default()
+        };
+        let fx = Fixture::new();
+        complete(fx.ctx(fx.job(site.url("/go")), Some(auth), workers(2)), 15).await;
+        fx.assert_file(&body);
+        let mut want = vec![Some("strict=1; lax=2".to_string())];
+        want.extend(vec![Some("lax=2".to_string()); n]);
+        assert_eq!(cookies(&site), want);
+        assert_eq!(cookies(&away), vec![None]);
+        assert!(site
+            .seen()
+            .iter()
+            .all(|r| r.header("x-rusticdl-strict-cookies").is_none()));
+        if let Some(relay) = relay {
+            relay.abort();
+        }
+    }
+}
+
+// ---- S3 ----
+
+/// Follow a chain whose `https` hops are mapped onto the local server.
+async fn chain(srv: &Server, start: &str) -> Result<Vec<u8>, DownloadError> {
+    let client = crate::download::client::download_client().unwrap();
+    let base = srv.base.clone();
+    let (response, _) = send_following_redirects(start, &AtomicU8::new(0), |url| {
+        let parsed = url::Url::parse(url).unwrap();
+        let local = format!("{base}/{}{}", parsed.scheme(), parsed.path());
+        let client = client.clone();
+        async move { Ok(client.get(local).send().await.unwrap()) }
+    })
+    .await?;
+    Ok(response.bytes().await.unwrap().to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_downgrade_after_any_https_hop_is_refused() {
+    let body = payload(64 * KIB);
+    let srv = server(body.clone(), |r| match r.path.as_str() {
+        "/http/start" => redirect("https://secure.test/hop"),
+        "/https/hop" => redirect("http://plain.test/file"),
+        "/https/good" => redirect("/file"),
+        _ => serve(),
+    })
+    .await;
+    let err = chain(&srv, "https://secure.test/hop")
+        .await
+        .expect_err("downgrade followed");
+    assert!(!err.retryable);
+    assert_requests(&srv, 1);
+    chain(&srv, "http://plain.test/start")
+        .await
+        .expect_err("downgrade followed");
+    assert_eq!(hits(&srv, "/http/file"), 0);
+    assert_requests(&srv, 3);
+    let got = chain(&srv, "https://secure.test/good").await.unwrap();
+    assert_eq!(sha256_hex(&got), sha256_hex(&body));
+    assert_requests(&srv, 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_https_job_never_fetches_http_target() {
+    let body = payload(2 * MIB);
+    let srv = server(body.clone(), |_| serve()).await;
+    let fx = Fixture::new();
+    let job = fx.resumed("https://127.0.0.1:9/go".into(), &body, 2, 1);
+    let part = std::fs::read(fx.temp()).unwrap();
+    let mut ctx = fx.ctx(job, None, workers(1));
+    ctx.preflight_done = true;
+    ctx.resolved_url = srv.url("/file.bin");
+    run(ctx, 15).await.expect_err("http target fetched");
+    assert_bytes(&fx.temp(), &part);
+    assert_requests(&srv, 0);
+}
+
+// ---- L1 ----
+
+async fn shared_target_peak(fresh: bool) {
+    let body = payload(3 * MIB);
+    let target = server(body.clone(), |_| Reply::Serve(paced(12 * MIB))).await;
+    let mut fronts = Vec::new();
+    for _ in 0..2 {
+        let to = target.url("/file.bin");
+        fronts.push(server(body.clone(), move |_| redirect(&to)).await);
+    }
+    let budget = ConnectionBudget::new(32, 1);
+    let fixtures = [Fixture::new(), Fixture::new()];
+    let mut runs = Vec::new();
+    for (fx, front) in fixtures.iter().zip(&fronts) {
+        let url = front.url("/go?sig=1");
+        let mut ctx = if fresh {
+            fx.ctx(fx.job(url), None, single())
+        } else {
+            fx.ctx(fx.resumed(url, &body, 3, 1), None, workers(2))
+        };
+        ctx.conn_budget = budget.clone();
+        runs.push(tokio::spawn(complete(ctx, 20)));
+    }
+    for run in runs {
+        run.await.unwrap();
+    }
+    for fx in &fixtures {
+        fx.assert_file(&body);
+    }
+    for front in &fronts {
+        assert_requests(front, 1);
+    }
+    assert_requests(&target, if fresh { 2 } else { 4 });
+    assert_eq!(target.peak.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l1_multi_budget_follows_redirect_target() {
+    shared_target_peak(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l1_single_budget_follows_redirect_target() {
+    shared_target_peak(true).await;
+}

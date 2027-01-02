@@ -142,6 +142,7 @@ fn parse_handoff_auth(raw: Option<RawHandoffAuth>) -> Option<HandoffAuth> {
         Some(HandoffAuth {
             headers,
             origin_auth,
+            ..Default::default()
         })
     }
 }

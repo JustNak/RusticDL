@@ -3,6 +3,7 @@ pub mod body;
 pub mod client;
 pub mod conn_budget;
 pub mod context;
+pub mod direct;
 pub mod drop_files;
 pub mod duplicates;
 pub mod engine;
@@ -22,6 +23,9 @@ pub mod segment_io;
 pub mod transfer;
 pub mod urls;
 pub mod verify;
+
+#[cfg(test)]
+mod regression_tests;
 
 pub use drop_files::extract_urls_from_dropped_paths;
 pub use duplicates::find_active_duplicate;

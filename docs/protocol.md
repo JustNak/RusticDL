@@ -45,10 +45,11 @@ Only `http` and `https` URLs are accepted.
 - Extension is untrusted; desktop re-validates URLs, sizes, and rate limits.
 - Destination path is never accepted from the extension.
 - Browser session headers (`handoffAuth`) are memory-only and never written to `state.json`.
-- `handoffAuth.originAuth` is optional per-origin Cookie/Authorization so a Canvas → Drive redirect can keep the Drive session without sending Canvas cookies cross-origin.
+- `handoffAuth.originAuth` is optional per-origin Cookie/Authorization so a Canvas → Drive redirect can keep the Drive session without sending Canvas cookies cross-origin. It holds only the download URL's origin and then the final URL's origin; the desktop ignores any further entries.
 - The extension only collects cookies the browser itself would have sent:
   - Cookies are read from the download's own cookie store. Incognito or container downloads never fall back to the default store. If a private download's store can't be found, no cookies are sent.
   - SameSite applies relative to the page that started the download. A cross-site navigation drops `Strict` cookies. A cross-site subresource or XHR capture keeps only `SameSite=None` cookies.
+  - A redirect chain that crosses sites drops `Strict` cookies on every hop. For `Strict` cookies that are kept, the `originAuth` entry adds an `X-RusticDL-Strict-Cookies` header listing their names separated by `;`. The desktop drops those cookies if a later redirect crosses sites and never sends that header.
   - `Referer` follows `strict-origin-when-cross-origin`: only the origin is sent cross-origin, and nothing is sent on an https → http downgrade.
   - Chromium request auth is only observed on `main_frame` / `sub_frame` / `other` requests, never page XHR or fetch. It is tagged by tab profile so incognito and normal sessions never share it.
 - A rejected handoff restores the download only in its original profile or container. Chromium can't target incognito, so a private download is not restored into the normal profile.

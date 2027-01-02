@@ -8,12 +8,13 @@ use tokio::sync::Notify;
 
 use super::body::{reject_encoded_body, stream_body_interruptible, PositionedSink, StreamEnd};
 use super::client::download_client_for_slot;
-use super::conn_budget::{host_key_for_budget, ConnectionBudget};
+use super::conn_budget::{host_key_for_budget, ConnectionBudget, ConnectionPermit};
 use super::context::TransferContext;
+use super::direct::PrimedSegment;
 use super::eta::EtaSmoother;
 use super::fetch::{
-    classify_segment_status, control_outcome, fetch_range, sleep_interruptible, FetchRequest,
-    RangeSpec, RangeStatus, STALL_TIMEOUT,
+    classify_segment_status, continue_redirect, control_outcome, fetch_charged,
+    sleep_interruptible, Charge, FetchOutcome, FetchRequest, RangeSpec, RangeStatus, STALL_TIMEOUT,
 };
 use super::filesystem::{ensure_parent_directory, is_untracked_preallocate_hole, metadata_len};
 use super::http::{
@@ -109,6 +110,7 @@ pub async fn run_multi_segment_download(
     // A fully written map would finalize the file without fetching. Those
     // bytes were rejected, so this attempt is a single download from 0.
     if ctx.job.rejected_partial {
+        ctx.direct.release();
         return run_http_download_with_ctx(ctx).await;
     }
     if matches!(resume_oracle(&ctx.job), ResumeOracle::LegacySingle) {
@@ -168,6 +170,7 @@ pub async fn run_multi_segment_download(
 
     let total = map.total_bytes;
     if map.written_sum() >= total && total > 0 {
+        ctx.direct.release();
         return finalize_completed(ctx, writer, &map).await;
     }
 
@@ -511,6 +514,7 @@ async fn fallback_to_single(
     ctx: &mut TransferContext,
     reason: &str,
 ) -> Result<DownloadOutcome, DownloadError> {
+    ctx.direct.release();
     rollback_multi_identity(ctx, reason, true).await;
     run_http_download_with_ctx(ctx).await
 }
@@ -558,6 +562,8 @@ struct SegmentSlot {
     /// Set once this slot has received live 206 bytes during this run.
     proven_live: Arc<AtomicBool>,
     state: SegmentState,
+    /// An open response is on its way to this slot with another worker.
+    expected: bool,
 }
 
 impl SegmentSlot {
@@ -574,6 +580,7 @@ impl SegmentSlot {
             claimed: false,
             proven_live: Arc::new(AtomicBool::new(false)),
             state: segment.state,
+            expected: false,
         }
     }
 
@@ -738,6 +745,22 @@ struct SharedMulti {
     finished: AtomicBool,
     window: Mutex<SpeedWindow>,
     work_notify: Notify,
+    route: Mutex<Route>,
+    /// Serializes redirect resolution and refresh across workers.
+    route_lock: tokio::sync::Mutex<()>,
+}
+
+/// The URL segment requests go to, shared by all workers.
+#[derive(Default)]
+struct Route {
+    url: String,
+    generation: u64,
+    /// This URL may redirect, so one worker asks before the others do.
+    unresolved: bool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -800,6 +823,7 @@ fn claim_or_steal_work(shared: &SharedMulti, preferred_id: Option<u64>) -> Optio
     // 1. Honor the worker's initial segment assignment if still unclaimed and incomplete.
     if let Some(id) = preferred_id {
         if let Some(slot) = state.slot_mut(id) {
+            slot.expected = false;
             if !slot.claimed && slot.committed_written() < slot.length() {
                 slot.claimed = true;
                 slot.state = SegmentState::Active;
@@ -821,7 +845,7 @@ fn claim_or_steal_work(shared: &SharedMulti, preferred_id: Option<u64>) -> Optio
         .slots
         .iter()
         .enumerate()
-        .filter(|(_, s)| !s.claimed && s.committed_written() < s.length())
+        .filter(|(_, s)| !s.claimed && !s.expected && s.committed_written() < s.length())
         .max_by_key(|(_, s)| s.length().saturating_sub(s.committed_written()))
         .map(|(idx, _)| idx);
 
@@ -909,6 +933,7 @@ fn claim_or_steal_work(shared: &SharedMulti, preferred_id: Option<u64>) -> Optio
         claimed: true,
         proven_live: Arc::new(AtomicBool::new(false)),
         state: SegmentState::Active,
+        expected: false,
     };
     let claimed = ClaimedSlot {
         id: new_slot.id,
@@ -984,8 +1009,8 @@ struct WorkerTask {
     initial_slot_id: Option<u64>,
     is_helper: bool,
     job_url: String,
-    pinned_url: String,
-    host: String,
+    /// Connection this worker holds while it works.
+    permit: Option<ConnectionPermit>,
     control: Arc<std::sync::atomic::AtomicU8>,
     on_progress: TransferEventCallback,
     handoff: Option<super::handoff::HandoffAuth>,
@@ -994,6 +1019,8 @@ struct WorkerTask {
     writer: Arc<SegmentFileWriter>,
     shared: Arc<SharedMulti>,
     validators: ContentValidators,
+    /// Response opened while planning, for `initial_slot_id`.
+    primed: Option<PrimedSegment>,
 }
 
 async fn run_segment_workers(
@@ -1001,7 +1028,6 @@ async fn run_segment_workers(
     writer: Arc<SegmentFileWriter>,
     map: SegmentMap,
 ) -> Result<(DownloadOutcome, SegmentMap), (DownloadError, SegmentMap)> {
-    let host = host_key_for_budget(&ctx.resolved_url);
     let shared = Arc::new(SharedMulti {
         state: Mutex::new(MultiState::from_map(&map, ctx.multi_max_segments)),
         active: AtomicU32::new(0),
@@ -1015,9 +1041,15 @@ async fn run_segment_workers(
             eta: EtaSmoother::new(),
         }),
         work_notify: Notify::new(),
+        route: Mutex::new(Route {
+            url: ctx.resolved_url.clone(),
+            unresolved: ctx.direct.wanted && ctx.resolved_url == ctx.job.url,
+            ..Default::default()
+        }),
+        route_lock: tokio::sync::Mutex::new(()),
     });
 
-    let incomplete_ids: Vec<u64> = {
+    let mut incomplete_ids: Vec<u64> = {
         let state = lock_state(&shared.state);
         state
             .slots
@@ -1028,7 +1060,27 @@ async fn run_segment_workers(
     };
 
     if incomplete_ids.is_empty() {
+        ctx.direct.release();
         return Ok((DownloadOutcome::Completed, map));
+    }
+
+    // Slots with an open response go to the first workers.
+    let mut primed: Vec<Option<PrimedSegment>> = Vec::new();
+    for body in ctx.direct.take_segments() {
+        let id = lock_state(&shared.state)
+            .slots
+            .iter()
+            .find(|s| s.start == body.start && s.committed_written() == 0)
+            .map(|s| s.id);
+        let Some(pos) = id.and_then(|id| incomplete_ids.iter().position(|&i| i == id)) else {
+            continue;
+        };
+        let id = incomplete_ids.remove(pos);
+        incomplete_ids.insert(primed.len(), id);
+        if let Some(slot) = lock_state(&shared.state).slot_mut(id) {
+            slot.expected = true;
+        }
+        primed.push(Some(body));
     }
 
     let total_remaining = map.total_bytes.saturating_sub(map.written_sum());
@@ -1057,8 +1109,7 @@ async fn run_segment_workers(
             initial_slot_id,
             is_helper,
             job_url: ctx.job.url.clone(),
-            pinned_url: ctx.resolved_url.clone(),
-            host: host.clone(),
+            permit: None,
             control: ctx.control.clone(),
             on_progress: ctx.on_progress.clone(),
             handoff: ctx.handoff_auth.clone(),
@@ -1067,6 +1118,7 @@ async fn run_segment_workers(
             writer: writer.clone(),
             shared: shared.clone(),
             validators: ctx.job.validators.clone(),
+            primed: primed.get_mut(worker_slot).and_then(Option::take),
         };
         set.spawn(async move { run_worker(client, task).await });
     }
@@ -1194,15 +1246,22 @@ async fn run_worker(client: reqwest::Client, mut task: WorkerTask) -> Result<(),
         }
     }
 
-    let permit = match task
-        .budget
-        .acquire_interruptible(&task.host, &task.control)
-        .await
-    {
-        Ok(permit) => permit,
-        Err(_) => return Ok(()),
+    let permit = match task.primed.as_mut().and_then(|body| body.permit.take()) {
+        Some(permit) => permit,
+        None => {
+            let host = host_key_for_budget(&current_route(&task.shared).0);
+            match task
+                .budget
+                .acquire_interruptible(&host, &task.control)
+                .await
+            {
+                Ok(permit) => permit,
+                Err(_) => return Ok(()),
+            }
+        }
     };
 
+    task.permit = Some(permit);
     task.active_add();
     emit_progress(&task, false);
     let mut counted_healthy = false;
@@ -1212,7 +1271,7 @@ async fn run_worker(client: reqwest::Client, mut task: WorkerTask) -> Result<(),
     }
     task.active_sub();
     emit_progress(&task, false);
-    drop(permit);
+    task.permit = None;
     result
 }
 
@@ -1268,11 +1327,16 @@ async fn run_worker_loop(
             return Ok(());
         }
 
-        let Some(claim) = claim_or_steal_work(&task.shared, task.initial_slot_id.take()) else {
+        let preferred = task.initial_slot_id.take();
+        let Some(claim) = claim_or_steal_work(&task.shared, preferred) else {
             return Ok(());
         };
+        let primed = task
+            .primed
+            .take()
+            .filter(|body| Some(claim.id) == preferred && body.start == claim.start);
 
-        match run_claimed_slot(client, task, &claim, counted_healthy).await {
+        match run_claimed_slot(client, task, &claim, primed, counted_healthy).await {
             Ok(SlotOutcome::Completed) => {
                 finish_slot(&task.shared, claim.id, SegmentState::Completed);
                 emit_progress(task, false);
@@ -1294,10 +1358,169 @@ async fn run_worker_loop(
     }
 }
 
+fn segment_request<'a>(
+    client: &'a reqwest::Client,
+    task: &'a WorkerTask,
+    url: &'a str,
+    range: RangeSpec,
+    validators: &'a ContentValidators,
+    follow_redirects: bool,
+) -> FetchRequest<'a> {
+    FetchRequest {
+        client,
+        job_url: &task.job_url,
+        url,
+        range,
+        validators,
+        handoff: task.handoff.as_ref(),
+        follow_redirects,
+        control: &task.control,
+        header_timeout: STALL_TIMEOUT,
+    }
+}
+
+/// Send one segment request, charging the connection to whichever host
+/// answers.
+async fn send_segment(
+    client: &reqwest::Client,
+    task: &mut WorkerTask,
+    url: &str,
+    range: RangeSpec,
+    follow: Follow,
+) -> Result<FetchOutcome, DownloadError> {
+    let mut permit = task.permit.take();
+    let budget = task.budget.clone();
+    let validators = task.validators.clone();
+    let charge = Some(Charge {
+        budget: &budget,
+        permit: &mut permit,
+    });
+    let result = match follow {
+        Follow::Yes => {
+            fetch_charged(
+                segment_request(client, task, url, range, &validators, true),
+                charge,
+            )
+            .await
+        }
+        Follow::From(redirect) => {
+            continue_redirect(
+                segment_request(client, task, url, range, &validators, true),
+                *redirect,
+                charge,
+            )
+            .await
+        }
+    };
+    task.permit = permit;
+    result
+}
+
+enum Follow {
+    Yes,
+    From(Box<reqwest::Response>),
+}
+
+fn current_route(shared: &SharedMulti) -> (String, u64) {
+    let route = lock(&shared.route);
+    (route.url.clone(), route.generation)
+}
+
+fn publish_route(route: &mut Route, url: String) {
+    route.url = url;
+    route.generation += 1;
+    route.unresolved = false;
+}
+
+fn accepts(task: &WorkerTask, outcome: &FetchOutcome, start: u64, end: u64) -> bool {
+    classify_segment_status(&outcome.status, start, end, task.validators.expected_size).is_ok()
+}
+
+enum Fetched {
+    Got(Box<FetchOutcome>),
+    /// The shared URL changed under this request; ask again.
+    Rerouted,
+}
+
+/// Request one segment range, following a redirect the way the single-stream
+/// path does and sharing the target with every worker.
+async fn fetch_segment(
+    client: &reqwest::Client,
+    task: &mut WorkerTask,
+    start: u64,
+    end: u64,
+) -> Result<Fetched, DownloadError> {
+    let range = RangeSpec::Closed { start, end };
+    let shared = task.shared.clone();
+
+    // A URL nobody has probed may redirect. One request finds out for all.
+    if lock(&shared.route).unresolved {
+        let _resolving = shared.route_lock.lock().await;
+        if lock(&shared.route).unresolved {
+            let (url, _) = current_route(&shared);
+            let outcome = send_segment(client, task, &url, range, Follow::Yes).await?;
+            let mut route = lock(&shared.route);
+            if accepts(task, &outcome, start, end) {
+                if outcome.final_url != url {
+                    publish_route(&mut route, outcome.final_url.clone());
+                }
+                route.unresolved = false;
+            } else if !is_transient(&outcome.status) {
+                route.unresolved = false;
+            }
+            return Ok(Fetched::Got(Box::new(outcome)));
+        }
+        return Ok(Fetched::Rerouted);
+    }
+
+    let (url, generation) = current_route(&shared);
+    let outcome = {
+        let mut permit = task.permit.take();
+        let budget = task.budget.clone();
+        let validators = task.validators.clone();
+        let result = fetch_charged(
+            segment_request(client, task, &url, range, &validators, false),
+            Some(Charge {
+                budget: &budget,
+                permit: &mut permit,
+            }),
+        )
+        .await;
+        task.permit = permit;
+        result?
+    };
+    if outcome.status != RangeStatus::RedirectWhenPinned {
+        return Ok(Fetched::Got(Box::new(outcome)));
+    }
+
+    let _resolving = shared.route_lock.lock().await;
+    if lock(&shared.route).generation != generation {
+        return Ok(Fetched::Rerouted);
+    }
+    let follow = Follow::From(Box::new(outcome.response));
+    let resolved = send_segment(client, task, &url, range, follow).await?;
+    let mut route = lock(&shared.route);
+    if accepts(task, &resolved, start, end) && resolved.final_url != url {
+        publish_route(&mut route, resolved.final_url.clone());
+    }
+    Ok(Fetched::Got(Box::new(resolved)))
+}
+
+fn is_transient(status: &RangeStatus) -> bool {
+    matches!(
+        status,
+        RangeStatus::Other {
+            retryable: true,
+            ..
+        }
+    )
+}
+
 async fn run_claimed_slot(
     client: &reqwest::Client,
-    task: &WorkerTask,
+    task: &mut WorkerTask,
     claim: &ClaimedSlot,
+    mut primed: Option<PrimedSegment>,
     counted_healthy: &mut bool,
 ) -> Result<SlotOutcome, DownloadError> {
     let mut short_reconnects = 0u32;
@@ -1321,91 +1544,93 @@ async fn run_claimed_slot(
         let range_start = claim.start.saturating_add(written);
         claim.accepted_cursor.store(range_start, Ordering::Release);
 
-        let fetch = fetch_range(FetchRequest {
-            client,
-            job_url: &task.job_url,
-            url: &task.pinned_url,
-            range: RangeSpec::Closed {
-                start: range_start,
-                end: current_end,
-            },
-            validators: &task.validators,
-            handoff: task.handoff.as_ref(),
-            follow_redirects: false,
-            control: &task.control,
-            header_timeout: STALL_TIMEOUT,
-        })
-        .await;
+        let (response, body_end) = if let Some(body) = primed.take() {
+            // Validated when it was opened. It may run past this segment.
+            (body.outcome.response, body.end)
+        } else {
+            let outcome = match fetch_segment(client, task, range_start, current_end).await {
+                Ok(Fetched::Got(outcome)) => *outcome,
+                Ok(Fetched::Rerouted) => continue,
+                Err(error) => {
+                    match fail_or_reconnect(task, error, None, &mut short_reconnects).await {
+                        Ok(true) => continue,
+                        Ok(false) => return Ok(SlotOutcome::Control),
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
 
-        let (response, range_status, retry_after) = match fetch {
-            Ok(outcome) => (outcome.response, outcome.status, outcome.retry_after),
-            Err(error) => match fail_or_reconnect(task, error, None, &mut short_reconnects).await {
-                Ok(true) => continue,
-                Ok(false) => return Ok(SlotOutcome::Control),
-                Err(error) => return Err(error),
-            },
-        };
+            if control_outcome(&task.control).is_some() {
+                return Ok(SlotOutcome::Control);
+            }
 
-        if control_outcome(&task.control).is_some() {
-            return Ok(SlotOutcome::Control);
-        }
+            let FetchOutcome {
+                response,
+                status: range_status,
+                retry_after,
+                ..
+            } = outcome;
 
-        // A 206 is about to be written at this offset. Name a non-identity
-        // coding before the range-size check, and before `stream_segment`.
-        if matches!(range_status, RangeStatus::Partial { .. }) {
-            if let Err(error) = reject_encoded_body(response.headers()) {
+            // A 206 is about to be written at this offset. Name a non-identity
+            // coding before the range-size check, and before `stream_segment`.
+            if matches!(range_status, RangeStatus::Partial { .. }) {
+                if let Err(error) = reject_encoded_body(response.headers()) {
+                    if control_outcome(&task.control).is_some() {
+                        return Ok(SlotOutcome::Control);
+                    }
+                    return Err(error);
+                }
+            }
+
+            let is_rate_limited = matches!(
+                range_status,
+                RangeStatus::Other {
+                    status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
+                    ..
+                }
+            );
+
+            if let Err(error) = classify_segment_status(
+                &range_status,
+                range_start,
+                current_end,
+                task.validators.expected_size,
+            ) {
+                // Adaptive concurrency backoff: if the server is rate-limiting excess
+                // connections while sibling workers are actively downloading, gracefully
+                // retire this excess worker and return the segment to the queue instead
+                // of exhausting retries and aborting healthy siblings.
+                if is_rate_limited
+                    && task.shared.active.load(Ordering::Relaxed) > 1
+                    && task.shared.healthy_workers.load(Ordering::Relaxed) >= 1
+                {
+                    rate_limit_hits = rate_limit_hits.saturating_add(1);
+                    if rate_limit_hits >= RATE_LIMIT_HITS_BEFORE_RETIRE {
+                        return Ok(SlotOutcome::RetireWorker);
+                    }
+                }
+                if error.retryable
+                    && try_segment_reconnect(task, &error, retry_after, &mut short_reconnects)
+                        .await?
+                {
+                    continue;
+                }
                 if control_outcome(&task.control).is_some() {
                     return Ok(SlotOutcome::Control);
                 }
                 return Err(error);
             }
-        }
 
-        let is_rate_limited = matches!(
-            range_status,
-            RangeStatus::Other {
-                status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
-                ..
-            }
-        );
+            rate_limit_hits = 0;
 
-        if let Err(error) = classify_segment_status(
-            &range_status,
-            range_start,
-            current_end,
-            task.validators.expected_size,
-        ) {
-            // Adaptive concurrency backoff: if the server is rate-limiting excess
-            // connections while sibling workers are actively downloading, gracefully
-            // retire this excess worker and return the segment to the queue instead
-            // of exhausting retries and aborting healthy siblings.
-            if is_rate_limited
-                && task.shared.active.load(Ordering::Relaxed) > 1
-                && task.shared.healthy_workers.load(Ordering::Relaxed) >= 1
-            {
-                rate_limit_hits = rate_limit_hits.saturating_add(1);
-                if rate_limit_hits >= RATE_LIMIT_HITS_BEFORE_RETIRE {
-                    return Ok(SlotOutcome::RetireWorker);
-                }
-            }
-            if error.retryable
-                && try_segment_reconnect(task, &error, retry_after, &mut short_reconnects).await?
-            {
-                continue;
-            }
-            if control_outcome(&task.control).is_some() {
-                return Ok(SlotOutcome::Control);
-            }
-            return Err(error);
-        }
-
-        rate_limit_hits = 0;
-
-        // Honor a shorter 206. The next loop requests the remainder.
-        let response_end = match range_status {
-            RangeStatus::Partial { end: got, .. } => got,
-            _ => current_end,
+            // Honor a shorter 206. The next loop requests the remainder.
+            let response_end = match range_status {
+                RangeStatus::Partial { end: got, .. } => got,
+                _ => current_end,
+            };
+            (response, response_end)
         };
+        let response_end = body_end.min(current_end);
 
         let can_soft_recycle = soft_recycles < MAX_SOFT_RECYCLES;
         match stream_segment(
@@ -1414,6 +1639,7 @@ async fn run_claimed_slot(
             claim,
             range_start,
             response_end,
+            body_end > response_end,
             counted_healthy,
             can_soft_recycle,
         )
@@ -1474,20 +1700,24 @@ enum StreamSegmentEnd {
     Control,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_segment(
     response: reqwest::Response,
     task: &WorkerTask,
     claim: &ClaimedSlot,
     offset: u64,
     end: u64,
+    overruns: bool,
     counted_healthy: &mut bool,
     can_soft_recycle: bool,
 ) -> Result<StreamSegmentEnd, DownloadError> {
-    let mut sink = PositionedSink::new(task.writer.clone(), offset, end).with_coordination(
-        claim.dynamic_end.clone(),
-        claim.accepted_cursor.clone(),
-        claim.committed_offset.clone(),
-    );
+    let mut sink = PositionedSink::new(task.writer.clone(), offset, end)
+        .with_coordination(
+            claim.dynamic_end.clone(),
+            claim.accepted_cursor.clone(),
+            claim.committed_offset.clone(),
+        )
+        .with_overrunning_body(overruns);
     let recycle_flag = AtomicBool::new(false);
     let mut last_progress = Instant::now();
     let mut since_progress_check = 0u64;
@@ -3171,14 +3401,19 @@ Content-Length: {}\r\n\
                 eta: EtaSmoother::new(),
             }),
             work_notify: Notify::new(),
+            route: Mutex::new(Route {
+                url: url.clone(),
+                ..Default::default()
+            }),
+            route_lock: tokio::sync::Mutex::new(()),
         });
         let task = WorkerTask {
             worker_slot: 0,
             initial_slot_id: Some(0),
             is_helper: false,
-            job_url: url.clone(),
-            pinned_url: url,
-            host: host_key_for_budget("http://127.0.0.1/file.bin"),
+            job_url: url,
+            primed: None,
+            permit: None,
             control: Arc::new(AtomicU8::new(0)),
             on_progress: Arc::new(|_: TransferEvent| {}),
             handoff: None,
