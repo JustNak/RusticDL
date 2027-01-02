@@ -240,6 +240,7 @@ struct Hops {
     reasks: u32,
     /// The redirector answered a second visit without redirecting.
     single_use: bool,
+    reasked: bool,
     /// Since when the latest request waits for headers.
     asked_at: Option<tokio::time::Instant>,
 }
@@ -265,6 +266,11 @@ impl HopTrace {
 
     fn followed(&self) -> u32 {
         self.with(|hops| hops.followed)
+    }
+
+    /// The latest request already asked the redirector about this refusal.
+    pub(crate) fn reasked(&self) -> bool {
+        self.with(|hops| hops.reasked)
     }
 
     /// `None` while the latest request followed no redirect.
@@ -352,6 +358,7 @@ async fn choose_start(
         hops.target = None;
         hops.followed = 0;
         hops.asked_at = None;
+        hops.reasked = false;
         if hops.kept.as_deref() != Some(req.url) {
             hops.kept = None;
             hops.drops = 0;
@@ -381,6 +388,7 @@ async fn settle(
     let expired = may_have_expired(&result)
         && trace.with(|hops| hops.followed == 0 && hops.kept.as_deref() == Some(req.url));
     if expired && req.url != root {
+        trace.with(|hops| hops.reasked = true);
         if let Some(fresh) = ask_again(req, root, trace).await? {
             let again = FetchRequest { url: root, ..*req };
             result = follow_charged(again, Some(fresh), charge.take(), Some(trace)).await;

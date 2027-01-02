@@ -295,6 +295,7 @@ pub async fn run_http_download_with_ctx(
         // A redirect target that served bytes and now refuses has usually
         // expired. Ask the original URL for a fresh one.
         let expired_target = current_url != job_url
+            && !trace.reasked()
             && existing_bytes > 0
             && redirect_refreshes < MAX_REDIRECT_REFRESHES
             && matches!(

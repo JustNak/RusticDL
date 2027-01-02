@@ -1712,8 +1712,8 @@ async fn refresh_route(
     let range = RangeSpec::Closed { start, end };
     let mut url = task.job_url.clone();
     let mut attempt = 0;
+    let trace = HopTrace::default();
     let outcome = loop {
-        let trace = HopTrace::default();
         let result = send_segment_traced(client, task, &url, range, Follow::Yes, &trace).await;
         // The original URL may mint a target only once. Retry that target.
         if let Some(target) = trace.target() {
@@ -1739,8 +1739,18 @@ async fn refresh_route(
         };
         attempt += 1;
         if attempt > REFRESH_RETRIES {
+            let mut route = lock(&shared.route);
             // Let the next refusal try the original URL again.
-            lock(&shared.route).refreshed_at = None;
+            route.refreshed_at = None;
+            if url != task.job_url {
+                // The minted target is still busy. Later attempts go on
+                // resolving it under the same retry rules.
+                route.url = url;
+                route.generation += 1;
+                route.served = false;
+                route.unresolved = true;
+                route.trace = trace;
+            }
             return Err(error);
         }
         let delay = multi_reconnect_delay(attempt, task.worker_slot, retry_after);

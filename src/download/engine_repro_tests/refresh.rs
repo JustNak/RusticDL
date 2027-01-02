@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod round3;
+
 /// `/go?s=1` mints `/cdn/0`, `/cdn/1`, ... The first target serves two
 /// requests, each later one serves one, and then they answer `expired`.
 fn expiring(
