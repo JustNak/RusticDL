@@ -549,3 +549,97 @@ async fn r2_low_tiny_chunked_star_slice_keeps_partial() {
         ["GET /f.bin?s=1 524288-", "GET /f.bin?s=1 534528-"]
     );
 }
+
+const TOTAL_CHANGED: &str = "Remote size changed (3145728 bytes vs expected 2097152). Use Restart.";
+
+/// The first attempt stores an ETag and no size. The second goes
+/// multi-segment, and one segment then reports another total.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_low_total_change_after_star_probe_is_rejected() {
+    let body = payload(2 * MIB);
+    let grown = payload(3 * MIB);
+    let phase = Arc::new(AtomicUsize::new(0));
+    let now = phase.clone();
+    let srv = server(body.clone(), move |r| {
+        if now.load(Ordering::SeqCst) == 0 {
+            if r.head {
+                return raw(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"v1\"\r\n\r\n",
+                    b"",
+                );
+            }
+            if r.is_probe() {
+                return raw(
+                    "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/*\r\nContent-Length: 1\r\n\r\nx",
+                    b"",
+                );
+            }
+            return status("404 Not Found");
+        }
+        if r.start() == MIB {
+            return Reply::Body(Body {
+                body: Some(grown.clone()),
+                delay_ms: 300,
+                ..tagged()
+            });
+        }
+        Reply::Body(tagged())
+    })
+    .await;
+    let dir = Dir::new();
+    let mut engine = dir.engine(Vec::new(), config(2));
+    engine.add(srv.url("/f.bin"), "out.bin", None);
+    let job = engine.finished(10).await;
+    assert_eq!(job.validators.etag.as_deref(), Some("\"v1\""));
+    assert_eq!(job.validators.expected_size, None);
+    phase.store(1, Ordering::SeqCst);
+    engine.forget();
+    engine.send(EngineCommand::Retry(job.id));
+    let job = engine.finished(20).await;
+    assert_eq!(
+        (job.state, job.error.as_deref()),
+        (JobState::Failed, Some(TOTAL_CHANGED))
+    );
+    assert_eq!(
+        srv.log_sorted_from(6),
+        [
+            "HEAD /f.bin",
+            "GET /f.bin 0-0",
+            "GET /f.bin",
+            "HEAD /f.bin",
+            "GET /f.bin 0-0",
+            "GET /f.bin 1-1",
+            "GET /f.bin 0-1048575",
+            "GET /f.bin 1048576-2097151",
+        ]
+    );
+    let mut part = body[..MIB].to_vec();
+    part.resize(2 * MIB, 0);
+    assert_sha(&job.temp_path, &part);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_low_total_change_without_expected_size_is_rejected() {
+    let body = payload(2 * MIB);
+    let grown = payload(3 * MIB);
+    let srv = server(body.clone(), move |r| {
+        Reply::Body(Body {
+            body: (!r.head).then(|| grown.clone()),
+            ..tagged()
+        })
+    })
+    .await;
+    let dir = Dir::new();
+    let mut job = dir.mapped(srv.url("/f.bin"), &body, &[MIB, MIB], &[MIB]);
+    job.validators.etag = Some("\"v1\"".into());
+    job.validators.expected_size = None;
+    let part = std::fs::read(&job.temp_path).unwrap();
+    let mut engine = dir.engine(vec![job], config(1));
+    let job = engine.finished(20).await;
+    assert_eq!(
+        (job.state, job.error.as_deref()),
+        (JobState::Failed, Some(TOTAL_CHANGED))
+    );
+    assert_eq!(srv.log(), ["HEAD /f.bin", "GET /f.bin 1048576-2097151"]);
+    assert_sha(&job.temp_path, &part);
+}

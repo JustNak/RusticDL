@@ -1119,7 +1119,12 @@ async fn run_segment_workers(
             budget: ctx.conn_budget.clone(),
             writer: writer.clone(),
             shared: shared.clone(),
-            validators: ctx.job.validators.clone(),
+            // An ETag stored before any size leaves `expected_size` empty.
+            // Every segment must still come from a file of the map's size.
+            validators: ContentValidators {
+                expected_size: Some(map.total_bytes),
+                ..ctx.job.validators.clone()
+            },
             primed: primed.get_mut(worker_slot).and_then(Option::take),
         };
         set.spawn(async move { run_worker(client, task).await });
