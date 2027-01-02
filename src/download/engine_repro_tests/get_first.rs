@@ -293,3 +293,33 @@ async fn r2_m4_single_resume_behind_second_hop_rejecting_range() {
         ]
     );
 }
+
+// ---- M5: one worker resolves the hops after a redirected probe ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m5_resume_asks_second_hop_once() {
+    let body = payload(4 * MIB);
+    let mid = counter();
+    let srv = server(body.clone(), move |r| match r.path.as_str() {
+        "/go" => redirect("/mid/2"),
+        "/mid/2" if mid() == 0 => Reply::Late(100, Box::new(redirect("/cdn/f.bin"))),
+        "/mid/2" => status("410 Gone"),
+        _ => ok(),
+    })
+    .await;
+    let dir = Dir::new();
+    let job = dir.mapped(srv.url("/go"), &body, &[MIB; 4], &[MIB]);
+    resume(&dir, job, config(3), &body).await;
+    let paths: Vec<String> = srv.seen().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths,
+        ["/go", "/mid/2", "/cdn/f.bin", "/cdn/f.bin", "/cdn/f.bin"]
+    );
+    let log = srv.log();
+    assert_eq!(log[0], "HEAD /go");
+    assert_eq!(log[1].replace("/mid/2", "/cdn/f.bin"), log[2]);
+    assert_eq!(
+        sorted(log[2..].to_vec()),
+        sorted(segments("/cdn/f.bin", MIB, 4).split_off(1))
+    );
+}

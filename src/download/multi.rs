@@ -1043,7 +1043,8 @@ async fn run_segment_workers(
         work_notify: Notify::new(),
         route: Mutex::new(Route {
             url: ctx.resolved_url.clone(),
-            unresolved: ctx.direct.wanted && ctx.resolved_url == ctx.job.url,
+            // Also when a probe was redirected: its target may redirect again.
+            unresolved: ctx.direct.wanted,
             ..Default::default()
         }),
         route_lock: tokio::sync::Mutex::new(()),
