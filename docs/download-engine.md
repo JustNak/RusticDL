@@ -53,6 +53,20 @@ For a download whose request headers the extension observed, the `Cookie` header
 - A cookie the jar can't match by name and value counts as `Strict`. Hops Chromium followed are recognized by origin.
 - Chromium hides the headers of `<a download>` requests, so those use the jar.
 
+### Open body hold
+
+An open response is never closed while the request meant to replace it has no definite answer. A definite answer is an accepted 206 or a non-retryable refusal. This covers both a response that finished its own segment and still carries later ones, and a response the supervisor set aside to replace.
+
+- 408, 421, 429, 5xx, `Retry-After`, dropped connections, backoff, waiting for a route, and a redirect refresh leave the request unanswered. So does a worker that retires: its segment stays unanswered.
+- A segment that nobody is asking for any more, because its worker retired or is queued for a connection, is filled from the open response.
+- After 3 s without an answer the open response takes the segment over, whatever its worker is waiting on. A set-aside response gives its replacement 5 s in total, longer on slow hosts, and then carries on itself.
+- When retries run out or the worker would retire, the open response fills the segment.
+- 401, 403, 404, and 410 hand the segment to the open response and stop further replacement. Other non-retryable answers fail the transfer.
+
+### Order of takeover
+
+An open response reads forward only. It never moves past a segment whose request is unanswered. One check decides this for every kind of takeover: the earliest segment ahead that is either free to take or unanswered settles what happens next.
+
 ## Settings → Download Engine
 
 | Setting | Default | Clamp |
