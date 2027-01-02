@@ -5,7 +5,7 @@
 //! replace. Decisions compare a connection with its peers, so a link that
 //! slows down or drops for everyone is left to the ordinary stall timeout.
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -47,8 +47,6 @@ pub(crate) const EVICT_NONE: u8 = 0;
 pub(crate) const EVICT_STALL: u8 = 1;
 pub(crate) const EVICT_OUTLIER: u8 = 2;
 pub(crate) const EVICT_COLLAPSE: u8 = 3;
-/// An open body takes over the segment this request asked for.
-pub(crate) const EVICT_YIELD: u8 = 4;
 
 /// Shared clock for one transfer, in milliseconds since it started.
 #[derive(Clone, Copy)]
@@ -92,6 +90,10 @@ pub(crate) struct ConnMonitor {
     /// Smoothed bytes/s of this connection; 0 while unknown.
     rate: AtomicU64,
     evicted: Notify,
+    /// An open body takes this segment over. Unlike a verdict it outlives
+    /// the request it was raised for.
+    recalled: AtomicBool,
+    recall: Notify,
     /// State that survives across requests for the same segment.
     history: Mutex<History>,
     sample: Mutex<Sample>,
@@ -276,10 +278,30 @@ impl ConnMonitor {
         }
     }
 
-    /// Ask the owner to give up its pending request.
-    pub(crate) fn request_yield(&self) {
-        if self.is_connecting() {
-            self.request_eviction(self.epoch(), EVICT_YIELD);
+    /// Ask the owner to give up this segment before it has an answer.
+    pub(crate) fn recall(&self) {
+        if !self.recalled.swap(true, Ordering::SeqCst) {
+            self.recall.notify_waiters();
+        }
+    }
+
+    pub(crate) fn is_recalled(&self) -> bool {
+        self.recalled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn clear_recall(&self) {
+        self.recalled.store(false, Ordering::SeqCst);
+    }
+
+    /// Resolves once the owner is asked to give up this segment.
+    pub(crate) async fn recalled(&self) {
+        loop {
+            let mut notified = std::pin::pin!(self.recall.notified());
+            notified.as_mut().enable();
+            if self.is_recalled() {
+                return;
+            }
+            notified.await;
         }
     }
 

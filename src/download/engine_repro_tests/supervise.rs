@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod round3;
+
 // ---- H1: an evicted body stays open until its replacement is served ----
 
 /// Two segments of 2 MiB after a finished one. The first is delivered by
