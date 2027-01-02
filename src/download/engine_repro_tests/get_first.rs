@@ -467,3 +467,44 @@ async fn r2_m7_lying_head_corrected_on_retry_after_404() {
         ]
     );
 }
+
+// ---- M9: an unanswered first request does not hold up a resume ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m9_unanswered_first_request_on_signed_resume_is_overtaken() {
+    let body = payload(3 * MIB);
+    let n = counter();
+    let srv = server(
+        body.clone(),
+        move |_| {
+            if n() == 0 {
+                Reply::Hang
+            } else {
+                ok()
+            }
+        },
+    )
+    .await;
+    let dir = Dir::new();
+    let job = dir.mapped(srv.url("/f.bin?s=1"), &body, &[MIB; 3], &[MIB]);
+    let mut engine = dir.engine(vec![job], config(2));
+    engine.completed(12, &body).await;
+    let log = srv.log();
+    assert_eq!(log[0], log[1]);
+    let mut want = segments("/f.bin?s=1", MIB, 3).split_off(1);
+    want.push(log[0].clone());
+    assert_eq!(sorted(log), sorted(want));
+}
+
+/// The second request goes to the hop that hangs, and the redirector that
+/// led there is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_m9_unanswered_redirect_target_is_overtaken_there() {
+    let body = payload(2 * MIB);
+    let srv = one_time_then_fault(body.clone(), || Reply::Hang).await;
+    let dir = Dir::new();
+    let job = dir.mapped(srv.url("/go?s=1"), &body, &[MIB, MIB], &[MIB, 256 * KIB]);
+    let mut engine = dir.engine(vec![job], config(2));
+    engine.completed(12, &body).await;
+    assert_eq!(srv.log(), RESUMED_AT_TARGET);
+}

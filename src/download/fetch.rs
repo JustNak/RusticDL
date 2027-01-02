@@ -239,6 +239,91 @@ pub(crate) async fn fetch_traced(
     follow_charged(req, redirect, charge, Some(trace)).await
 }
 
+/// [`fetch_traced`] for a request other connections wait on. When no answer
+/// comes within `after` and a connection is spare, the hop being waited on is
+/// asked a second time. The first 206 wins. If neither brings one, the first
+/// request's result stands, so a slow one-time link loses nothing.
+pub(crate) async fn fetch_hedged(
+    req: FetchRequest<'_>,
+    charge: Charge<'_>,
+    trace: &HopTrace,
+    after: Duration,
+) -> Result<FetchOutcome, DownloadError> {
+    let budget = charge.budget;
+    let mut permit = charge.permit.take();
+    let again = FetchRequest { ..req };
+    let start = req.url.to_string();
+    let control = req.control;
+    let usable = |result: &Result<FetchOutcome, DownloadError>| {
+        matches!(
+            result,
+            Ok(FetchOutcome {
+                status: RangeStatus::Partial { .. },
+                ..
+            })
+        )
+    };
+
+    let mut spare = None;
+    let spare_trace = HopTrace::default();
+    let (result, won) = {
+        let first = fetch_traced(
+            req,
+            None,
+            Some(Charge {
+                budget,
+                permit: &mut permit,
+            }),
+            trace,
+        );
+        tokio::pin!(first);
+        tokio::select! {
+            biased;
+            result = &mut first => (result, false),
+            _ = sleep(after) => {
+                let hop = trace.target().unwrap_or(start);
+                spare = budget.try_acquire(&host_key_for_budget(&hop)).await;
+                if spare.is_none() {
+                    (first.await, false)
+                } else {
+                    let second = fetch_traced(
+                        FetchRequest { url: &hop, ..again },
+                        None,
+                        Some(Charge {
+                            budget,
+                            permit: &mut spare,
+                        }),
+                        &spare_trace,
+                    );
+                    tokio::pin!(second);
+                    tokio::select! {
+                        biased;
+                        result = &mut first => {
+                            if usable(&result) || control_outcome(control).is_some() {
+                                (result, false)
+                            } else {
+                                match tokio::time::timeout(after, second).await {
+                                    Ok(other) if usable(&other) => (other, true),
+                                    _ => (result, false),
+                                }
+                            }
+                        }
+                        other = &mut second => {
+                            if usable(&other) {
+                                (other, true)
+                            } else {
+                                (first.await, false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    *charge.permit = if won { spare } else { permit };
+    result
+}
+
 fn outcome_for(response: reqwest::Response, final_url: String, range: RangeSpec) -> FetchOutcome {
     let status = classify_range_status(&response, range);
     let retry_after = parse_retry_after(response.headers());

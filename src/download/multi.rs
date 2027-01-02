@@ -13,8 +13,9 @@ use super::context::TransferContext;
 use super::direct::PrimedSegment;
 use super::eta::EtaSmoother;
 use super::fetch::{
-    classify_segment_status, control_outcome, fetch_charged, fetch_traced, sleep_interruptible,
-    Charge, FetchOutcome, FetchRequest, HopTrace, RangeSpec, RangeStatus, STALL_TIMEOUT,
+    classify_segment_status, control_outcome, fetch_charged, fetch_hedged, fetch_traced,
+    sleep_interruptible, Charge, FetchOutcome, FetchRequest, HopTrace, RangeSpec, RangeStatus,
+    STALL_TIMEOUT,
 };
 use super::filesystem::{ensure_parent_directory, is_untracked_preallocate_hole, metadata_len};
 use super::http::{
@@ -1393,22 +1394,25 @@ async fn send_segment_traced(
     let mut permit = task.permit.take();
     let budget = task.budget.clone();
     let validators = task.validators.clone();
-    let charge = Some(Charge {
+    let request = segment_request(client, task, url, range, &validators, true);
+    let charge = Charge {
         budget: &budget,
         permit: &mut permit,
-    });
-    let redirect = match follow {
-        Follow::Yes => None,
-        Follow::From(redirect) => Some(*redirect),
     };
-    let request = segment_request(client, task, url, range, &validators, true);
-    let result = fetch_traced(request, redirect, charge, trace).await;
+    let result = match follow {
+        Follow::Hedged => fetch_hedged(request, charge, trace, RESOLVE_HEDGE_AFTER).await,
+        Follow::From(redirect) => fetch_traced(request, Some(*redirect), Some(charge), trace).await,
+    };
     task.permit = permit;
     result
 }
 
+/// How long the request that resolves the route for every worker may go
+/// unanswered before a second one is sent alongside it.
+const RESOLVE_HEDGE_AFTER: Duration = Duration::from_secs(2);
+
 enum Follow {
-    Yes,
+    Hedged,
     From(Box<reqwest::Response>),
 }
 
@@ -1450,7 +1454,8 @@ async fn fetch_segment(
         if lock(&shared.route).unresolved {
             let (url, _) = current_route(&shared);
             let trace = HopTrace::default();
-            let result = send_segment_traced(client, task, &url, range, Follow::Yes, &trace).await;
+            let result =
+                send_segment_traced(client, task, &url, range, Follow::Hedged, &trace).await;
             keep_reached_hop(&shared, &trace, &result);
             let outcome = result?;
             let mut route = lock(&shared.route);
