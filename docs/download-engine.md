@@ -17,6 +17,32 @@ Large files can split across parallel HTTP Range connections. Smaller files, ser
 | **Redirect retries** | Once a redirect was followed, a transient failure at its target, including a dropped connection, is retried at that target. This covers the first GET, single-stream reconnects, and the request that resolves the route on a multi-segment resume. That request also resolves hops after a redirected probe. If it gets no answer within 2 s and a connection is spare, the same hop is asked a second time and the first 206 wins. The retry without `Range` after a 400 applies on every hop |
 | **Size checks** | A size corrected over a wrong HEAD `Content-Length` survives pause, resume, and retry: when HEAD disagrees with the stored size, a `Content-Range` total decides. Every segment's `Content-Range` total must match the segment map. A complete 206 slice shorter than the rest of the file is continued, also when it is tiny or chunked |
 
+## Invariants
+
+Each rule below holds on every path through the engine. The behavior table above follows from them.
+
+### Retry target
+
+A retry goes to the furthest redirect target this attempt reached. The redirector before it is asked again only to find out whether it is reusable, and only another redirect proves that it is.
+
+- A retryable HTTP status (408, 421, 429, 5xx) is always retried at the target.
+- After 2 connection failures in a row at the target (dropped, refused, or no headers), the next attempt asks the original URL once. A redirect replaces the target. Any other definite answer marks the original URL single-use for the rest of the attempt, and that same attempt continues at the target. A transient failure of the original URL also continues at the target.
+- A target kept after a transient failure that answers 401, 403, 404, or 410 before serving anything asks the original URL once in the same way. Without a new redirect, the target's refusal stands.
+- One policy decides this for the first GET, the sibling `Range` request, single-stream reconnects, and route resolution on resume.
+- Every answer counts as what it is. When the second of two overlapping requests reaches a target the first has not, or gets a transient answer the first never gives, its result and its target are used. A retryable status on the retry without `Range` is reported as that status.
+
+### Second request on resume
+
+The request that resolves the route for all workers gets a second request alongside it after 2 s without headers, whether or not the connection budget is full. With no connection spare, the second request uses one extra permit per host outside the budget. Whichever request wins keeps the budgeted permit, so the extra one is free again once the race ends. Time spent queued for a connection does not count.
+
+### Size correction
+
+A HEAD `Content-Length` replaces a stored size only after the `Content-Range` check gave a definite answer: a total, or a non-retryable response without one. Pause, Cancel, 408, 421, 429, 5xx, a dropped connection, and a timeout are not answers. The check is retried up to 2 times after a transient failure. If it stays unanswered, a resume keeps the stored size and a download with no bytes on disk fails with a retryable error.
+
+### Browser cookies
+
+For a download whose request headers the extension observed, the `Cookie` header Chromium sent on that exact request is the one the engine sends. An absent header means no cookies. Nothing is added from other requests or from the cookie jar, in normal and incognito windows alike, and nothing Chromium sent is removed for a hop Chromium itself followed. `Strict` cookies are removed only after a cross-site redirect that Chromium did not follow. When the headers were not observed, cookies come from the download's own cookie jar under SameSite rules, and a download started in a subframe is cross-site unless both its initiator and its top-level page are same-site.
+
 ## Settings → Download Engine
 
 | Setting | Default | Clamp |
