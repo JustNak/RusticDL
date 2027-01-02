@@ -36,7 +36,7 @@ use super::resume::{
 };
 use super::schedule::{
     min_piece, split_keep, worth_waiting, Clock, ConnMonitor, Observed, Supervisor, EVICT_COLLAPSE,
-    EVICT_NONE, EVICT_STALL, TICK_MS,
+    EVICT_NONE, EVICT_STALL, EVICT_YIELD, TICK_MS,
 };
 use super::segment::{partition, Segment, SegmentMap, SegmentState, MIN_SEGMENT_SIZE};
 use super::segment_io::{try_preallocate, SegmentFileWriter};
@@ -57,6 +57,8 @@ const RATE_LIMIT_HITS_BEFORE_RETIRE: u32 = 2;
 const REFRESH_RETRIES: u32 = 4;
 /// How long an open body waits for requests inside the range it covers.
 const COVER_WAIT: Duration = Duration::from_secs(3);
+/// How long workers get to hand their segments to an open body.
+const YIELD_GRACE: Duration = Duration::from_secs(1);
 /// How long a body the supervisor wants replaced stays open while its
 /// replacement is requested.
 const SPARE_HOLD: Duration = Duration::from_secs(2);
@@ -653,6 +655,8 @@ struct SegmentSlot {
     expected: bool,
     /// The worker meant for this slot is queued for a connection.
     parked: bool,
+    /// An open body stopped waiting for an answer and takes this slot.
+    recalled: bool,
 }
 
 impl SegmentSlot {
@@ -674,6 +678,7 @@ impl SegmentSlot {
             orphan_of: None,
             expected: false,
             parked: false,
+            recalled: false,
         }
     }
 
@@ -687,6 +692,9 @@ impl SegmentSlot {
 
     fn claim(&mut self) -> ClaimedSlot {
         self.claimed = true;
+        if self.orphan_of.is_none() {
+            self.recalled = false;
+        }
         if std::mem::take(&mut self.parked) {
             self.expected = true;
         }
@@ -1146,7 +1154,11 @@ fn steal_terms(shared: &SharedMulti, thief_rate: f64) -> (f64, f64) {
 /// Where to split `slot` and how costly leaving it alone would be.
 fn split_candidate(slot: &SegmentSlot, thief: f64, setup: f64) -> Option<(u64, f64)> {
     // A response that has not delivered yet has no speed to judge.
-    if !slot.claimed || !slot.proven_live.load(Ordering::Acquire) || !slot.monitor.has_data() {
+    if !slot.claimed
+        || slot.recalled
+        || !slot.proven_live.load(Ordering::Acquire)
+        || !slot.monitor.has_data()
+    {
         return None;
     }
     let cursor = slot.cursor();
@@ -1225,6 +1237,7 @@ fn release_slot_to_queue(shared: &SharedMulti, slot_id: u64) {
         if let Some(slot) = state.slot_mut(slot_id) {
             slot.claimed = false;
             slot.expected = false;
+            slot.recalled = false;
             slot.proven_live.store(false, Ordering::Release);
             let committed = slot.committed_offset.load(Ordering::Acquire);
             slot.accepted_cursor.store(committed, Ordering::Release);
@@ -1817,6 +1830,8 @@ enum SlotOutcome {
     RetireWorker(Retirement),
     /// Left to another worker's open body.
     Orphaned,
+    /// Left to an open body that stopped waiting for an answer.
+    Yielded,
 }
 
 /// `Ok(true)` when the worker ran out of work it could take.
@@ -1867,6 +1882,7 @@ async fn run_worker_loop(
                 return Ok(false);
             }
             Ok(SlotOutcome::Orphaned) => return Ok(false),
+            Ok(SlotOutcome::Yielded) => return Ok(true),
             Err(error) => {
                 finish_slot(&task.shared, claim.id, SegmentState::Failed);
                 return Err(error);
@@ -2318,7 +2334,18 @@ async fn next_covered(
                     }
                 }
             }
-            let patience = if refused { STALL_TIMEOUT } else { COVER_WAIT };
+            let mut patience = if refused { STALL_TIMEOUT } else { COVER_WAIT };
+            if take.is_none() && undecided && !refused && started.elapsed() >= patience {
+                // No answer in time. Fill those bytes from this body rather
+                // than close it and depend on an answer that may be a refusal.
+                for slot in &mut state.slots {
+                    if inside(slot) && slot.expected && slot.claimed {
+                        slot.recalled = true;
+                        slot.monitor.request_yield();
+                    }
+                }
+                patience += YIELD_GRACE;
+            }
             if take.is_none() && started.elapsed() >= patience {
                 take = parked;
             }
@@ -2347,6 +2374,28 @@ async fn next_covered(
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
+}
+
+/// Hand a slot without an answer to the open body that recalled it.
+fn yield_slot(shared: &SharedMulti, claim: &ClaimedSlot) -> bool {
+    let mut state = lock_state(&shared.state);
+    if !state.slot_mut(claim.id).is_some_and(|s| s.recalled) {
+        return false;
+    }
+    let owner = state.cover_for(claim.id);
+    if let Some(slot) = state.slot_mut(claim.id) {
+        if owner.is_none() {
+            slot.recalled = false;
+            return false;
+        }
+        slot.claimed = false;
+        slot.expected = false;
+        slot.orphan_of = owner;
+        slot.state = SegmentState::Pending;
+    }
+    drop(state);
+    shared.cover_notify.notify_waiters();
+    true
 }
 
 fn park(shared: &SharedMulti, id: u64) {
@@ -2441,6 +2490,9 @@ async fn run_claimed_slot(
                 if spare.is_none() {
                     drop_cover(&shared, claim.id);
                 }
+                if yield_slot(&shared, claim) {
+                    return Ok(SlotOutcome::Yielded);
+                }
                 let refusal = lock_state(&shared.state).refused.clone();
                 if let Some(error) = refusal {
                     if orphan_slot(&shared, claim, &error) {
@@ -2474,7 +2526,11 @@ async fn run_claimed_slot(
                         }
                     }
                 };
+                let recalled = claim.monitor.reason() == EVICT_YIELD;
                 claim.monitor.idle();
+                if recalled && yield_slot(&shared, claim) {
+                    return Ok(SlotOutcome::Yielded);
+                }
                 let mut give_up_spare = || {
                     if spare.take().is_some() {
                         drop_cover(&shared, claim.id);
@@ -2673,7 +2729,9 @@ async fn run_claimed_slot(
             };
         if let Some(slot) = lock_state(&shared.state).slot_mut(claim.id) {
             slot.cover = Some(body_end);
-            slot.expected = false;
+            if std::mem::take(&mut slot.expected) {
+                slot.recalled = false;
+            }
         }
         shared.cover_notify.notify_waiters();
 

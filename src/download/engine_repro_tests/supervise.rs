@@ -216,3 +216,50 @@ async fn r2_m6_busy_budget_finishes_on_open_body() {
     assert_eq!(log[..2], ["GET /f.bin", "GET /f.bin 1048576-2097151"]);
     assert!(segments("/f.bin", MIB, 8)[2..].contains(&log[2]), "{log:?}");
 }
+
+// ---- Low: a slow refusal of a stolen tail ----
+
+/// The idle worker steals the tail of the running segment and is refused
+/// only after the supervisor gave up on that request.
+async fn slow_refused_steal(refusal: &'static str, delay: u64) {
+    let body = payload(5 * MIB);
+    let n = counter();
+    let srv = server(body.clone(), move |r| {
+        if n() >= 2 {
+            return Reply::Late(delay, Box::new(status(refusal)));
+        }
+        Reply::Body(if r.start() == MIB {
+            tagged()
+        } else {
+            paced(3 * MIB)
+        })
+    })
+    .await;
+    let dir = Dir::new();
+    let job = dir.mapped(srv.url("/f.bin?s=1"), &body, &[MIB, MIB, 3 * MIB], &[MIB]);
+    resume(&dir, job, config(2), &body).await;
+    let seen = srv.seen();
+    let log = srv.log();
+    assert_eq!(
+        sorted(log[..2].to_vec()),
+        [
+            "GET /f.bin?s=1 1048576-2097151",
+            "GET /f.bin?s=1 2097152-5242879"
+        ]
+    );
+    let from = seen[2].start();
+    assert!(from > 2 * MIB, "{log:?}");
+    // Asked once, and once more after the supervisor gave up on it.
+    let steal = format!("GET /f.bin?s=1 {from}-5242879");
+    assert_eq!(log[2..], [steal.clone(), steal]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_low_slow_403_on_stolen_tail_returns_to_open_body() {
+    slow_refused_steal("403 Forbidden", 2200).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_low_slow_410_on_stolen_tail_returns_to_open_body() {
+    slow_refused_steal("410 Gone", 2200).await;
+}
