@@ -103,8 +103,8 @@ function cookieBrowser({ stores, jar, calls }) {
       async getAll(query) {
         calls.push(query);
         const storeId = query.storeId ?? 'default';
-        const host = new URL(query.url).hostname;
-        return (jar[storeId]?.[host] ?? []).map((c) => ({ ...c }));
+        const host = query.domain ?? new URL(query.url).hostname;
+        return (jar[storeId]?.[host] ?? []).map((c) => ({ domain: host, ...c }));
       },
     },
   };
@@ -382,6 +382,36 @@ console.log('\nCached Cookie headers and SameSite=Strict\n');
     if (got !== want) console.error(`       got  ${got}\n       want ${want}`);
   }
   chromium.resetRequestAuthForTests();
+
+  // A parent domain's path-scoped cookie reaches the subdomain too.
+  globalThis.__browser = {
+    cookies: {
+      async getAllCookieStores() { return [{ id: '0' }]; },
+      async getAll(query) {
+        if (query.url) return [];
+        const all = [
+          { name: 'parent', value: 'P', sameSite: 'strict', domain: '.bank.com', hostOnly: false, path: '/a' },
+          { name: 'apex', value: 'A', sameSite: 'strict', domain: 'bank.com', hostOnly: true, path: '/a' },
+          { name: 'sibling', value: 'S', sameSite: 'strict', domain: 'www.bank.com', hostOnly: true, path: '/a' },
+        ];
+        return query.domain === 'bank.com' ? all : [];
+      },
+    },
+  };
+  const auth = await native.collectHandoffAuth('https://dl.bank.com/f.zip', {
+    referrer: 'https://evil.com/',
+    originAuth: [{
+      origin: 'https://dl.bank.com',
+      headers: [{ name: 'Cookie', value: 'parent=P; apex=A; sibling=S; other=O' }],
+    }],
+  });
+  assert(
+    'r2_m8_parent_domain_path_cookie_is_checked',
+    JSON.stringify(auth?.originAuth) === JSON.stringify([{
+      origin: 'https://dl.bank.com',
+      headers: [{ name: 'Cookie', value: 'apex=A; sibling=S; other=O' }],
+    }]),
+  );
 }
 
 console.log('\nRestore stays in the original profile\n');
