@@ -518,7 +518,7 @@ export function followRestoreSkip(args: {
  */
 const REDIRECT_TTL_MS = CAPTURE_SESSION_TTL_MS;
 const MAX_REDIRECT_ENTRIES = 500;
-const redirectSessionByUrl = new Map<string, { sessionUrl: string; ts: number }>();
+const redirectSessionByUrl = new Map<string, { sessionUrl: string; ts: number; crossedSites: boolean }>();
 
 export function httpOrigin(url: string | undefined): string | undefined {
   if (!url) return undefined;
@@ -621,7 +621,10 @@ export function rememberDownloadRedirect(from: string, to: string, method?: stri
     ? from
     : inherited ?? from;
   if (!session || !isHttpDownloadUrl(session)) return;
-  const rec = { sessionUrl: session, ts: Date.now() };
+  const crossedSites = redirectSessionByUrl.get(fromKey)?.crossedSites === true
+    || !isSameSiteForCookies(from, to)
+    || !isSameSiteForCookies(session, to);
+  const rec = { sessionUrl: session, ts: Date.now(), crossedSites };
   redirectSessionByUrl.set(fromKey, rec);
   redirectSessionByUrl.set(toKey, rec);
 }
@@ -630,6 +633,13 @@ export function lookupRedirectSessionUrl(url: string | undefined): string | unde
   if (!url) return undefined;
   pruneDownloadRedirects();
   return redirectSessionByUrl.get(normalizeCaptureUrl(url))?.sessionUrl;
+}
+
+/** True when any hop of the remembered chain that reached `url` crossed sites. */
+export function redirectChainCrossedSites(url: string | undefined): boolean {
+  if (!url) return false;
+  pruneDownloadRedirects();
+  return redirectSessionByUrl.get(normalizeCaptureUrl(url))?.crossedSites === true;
 }
 
 /** Product rule, not settings.excludedHosts: putting Drive there would drop LMS remint. */
@@ -734,8 +744,9 @@ function isIpLiteralHost(host: string): boolean {
 /**
  * Conservative same-site test for cookie scoping (no public-suffix list).
  * Schemeful; hosts must match or be a parent/child domain. Sibling subdomains
- * (`www.a.com` vs `dl.a.com`) count as cross-site, which only drops
- * SameSite=Strict cookies on a navigation — never sends extra ones.
+ * (`www.a.com` vs `dl.a.com`) count as cross-site. This only decides which
+ * cookies come out of the jar when the browser's own request headers are
+ * unknown; observed headers are replayed as the browser sent them.
  */
 export function isSameSiteForCookies(
   targetUrl: string | undefined,
@@ -755,6 +766,32 @@ export function isSameSiteForCookies(
   } catch {
     return false;
   }
+}
+
+/**
+ * Every domain that can own cookies sent to `host`. `cookies.getAll` with a
+ * domain returns that domain's cookies and its subdomains', never a parent's.
+ */
+export function cookieSearchDomains(host: string): string[] {
+  const name = host.toLowerCase();
+  // Chromium finds IPv6 cookies only with the brackets kept.
+  if (isIpLiteralHost(name)) return [name];
+  const labels = name.split('.');
+  const domains = [name];
+  for (let i = 1; i < labels.length - 1; i += 1) domains.push(labels.slice(i).join('.'));
+  return domains;
+}
+
+/** Whether a cookie found by domain can be sent to some path on `host`. */
+export function cookieAppliesToHost(
+  cookie: { domain?: string; hostOnly?: boolean },
+  host: string,
+): boolean {
+  const name = host.toLowerCase().replace(/^\[|\]$/g, '');
+  const domain = (cookie.domain ?? '').toLowerCase().replace(/^\./, '').replace(/^\[|\]$/g, '');
+  if (!domain) return false;
+  if (domain === name) return true;
+  return cookie.hostOnly !== true && !isIpLiteralHost(name) && name.endsWith(`.${domain}`);
 }
 
 export type HandoffCookieLike = { name: string; value: string; sameSite?: string };

@@ -1,0 +1,574 @@
+[
+  {
+    "name": "r3_n5_typed_url_engine",
+    "jar": [
+      {
+        "name": "sid",
+        "value": "STRICT",
+        "sameSite": "strict",
+        "path": "/"
+      },
+      {
+        "name": "pref",
+        "value": "lax",
+        "sameSite": "lax",
+        "path": "/"
+      }
+    ],
+    "requests": [
+      {
+        "hops": [
+          [
+            "{site}/f.zip",
+            "sid=STRICT; pref=lax"
+          ]
+        ]
+      }
+    ],
+    "url": "{site}/f.zip",
+    "handoff": {
+      "headers": [
+        {
+          "name": "Cookie",
+          "value": "sid=STRICT; pref=lax"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ],
+      "originAuth": [
+        {
+          "origin": "{site}",
+          "headers": [
+            {
+              "name": "Cookie",
+              "value": "sid=STRICT; pref=lax"
+            },
+            {
+              "name": "X-RusticDL-Strict-Cookies",
+              "value": "sid"
+            }
+          ]
+        }
+      ]
+    },
+    "route": [],
+    "engine": [
+      "GET /f.zip cookie=sid=STRICT; pref=lax"
+    ]
+  },
+  {
+    "name": "r3_n5_seen_bounce_engine",
+    "jar": [
+      {
+        "name": "sid",
+        "value": "STRICT",
+        "sameSite": "strict",
+        "path": "/"
+      },
+      {
+        "name": "pref",
+        "value": "lax",
+        "sameSite": "lax",
+        "path": "/"
+      }
+    ],
+    "requests": [
+      {
+        "initiator": "{site}",
+        "hops": [
+          [
+            "{site}/go.zip",
+            "sid=STRICT; pref=lax"
+          ],
+          [
+            "{away}/hop",
+            null
+          ],
+          [
+            "{site}/back.zip",
+            "sid=STRICT; pref=lax"
+          ]
+        ]
+      }
+    ],
+    "url": "{site}/go.zip",
+    "finalUrl": "{site}/back.zip",
+    "referrer": "{site}/",
+    "handoff": {
+      "headers": [
+        {
+          "name": "Cookie",
+          "value": "sid=STRICT; pref=lax"
+        },
+        {
+          "name": "Referer",
+          "value": "{site}/"
+        },
+        {
+          "name": "Origin",
+          "value": "{site}"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ],
+      "originAuth": [
+        {
+          "origin": "{site}",
+          "headers": [
+            {
+              "name": "Cookie",
+              "value": "sid=STRICT; pref=lax"
+            },
+            {
+              "name": "X-RusticDL-Strict-Cookies",
+              "value": "sid"
+            },
+            {
+              "name": "X-RusticDL-Seen-Hops",
+              "value": "{away}"
+            }
+          ]
+        }
+      ]
+    },
+    "route": [
+      [
+        "{site}/go.zip",
+        "{away}/hop"
+      ],
+      [
+        "{away}/hop",
+        "{site}/back.zip"
+      ]
+    ],
+    "engine": [
+      "GET /go.zip cookie=sid=STRICT; pref=lax",
+      "GET /hop cookie=(none)",
+      "GET /back.zip cookie=sid=STRICT; pref=lax"
+    ]
+  },
+  {
+    "name": "r3_n5_seen_entry_engine",
+    "jar": [
+      {
+        "name": "sid",
+        "value": "STRICT",
+        "sameSite": "strict",
+        "path": "/"
+      },
+      {
+        "name": "pref",
+        "value": "lax",
+        "sameSite": "lax",
+        "path": "/"
+      }
+    ],
+    "requests": [
+      {
+        "initiator": "{site}",
+        "hops": [
+          [
+            "{away}/hop",
+            null
+          ],
+          [
+            "{site}/back.zip",
+            "sid=STRICT; pref=lax"
+          ]
+        ]
+      }
+    ],
+    "url": "{away}/hop",
+    "finalUrl": "{site}/back.zip",
+    "referrer": "{site}/",
+    "handoff": {
+      "headers": [
+        {
+          "name": "Referer",
+          "value": "{site}/"
+        },
+        {
+          "name": "Origin",
+          "value": "{site}"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ],
+      "originAuth": [
+        {
+          "origin": "{site}",
+          "headers": [
+            {
+              "name": "Cookie",
+              "value": "sid=STRICT; pref=lax"
+            },
+            {
+              "name": "X-RusticDL-Strict-Cookies",
+              "value": "sid"
+            },
+            {
+              "name": "X-RusticDL-Seen-Hops",
+              "value": "{site}"
+            }
+          ]
+        }
+      ]
+    },
+    "route": [
+      [
+        "{away}/hop",
+        "{site}/back.zip"
+      ]
+    ],
+    "engine": [
+      "GET /hop cookie=(none)",
+      "GET /back.zip cookie=sid=STRICT; pref=lax"
+    ]
+  },
+  {
+    "name": "r3_n5_unseen_crossing_engine",
+    "jar": [
+      {
+        "name": "sid",
+        "value": "STRICT",
+        "sameSite": "strict",
+        "path": "/"
+      },
+      {
+        "name": "pref",
+        "value": "lax",
+        "sameSite": "lax",
+        "path": "/"
+      }
+    ],
+    "requests": [
+      {
+        "initiator": "{site}",
+        "hops": [
+          [
+            "{site}/go.zip",
+            "sid=STRICT; pref=lax"
+          ]
+        ]
+      }
+    ],
+    "url": "{site}/go.zip",
+    "referrer": "{site}/",
+    "handoff": {
+      "headers": [
+        {
+          "name": "Cookie",
+          "value": "sid=STRICT; pref=lax"
+        },
+        {
+          "name": "Referer",
+          "value": "{site}/"
+        },
+        {
+          "name": "Origin",
+          "value": "{site}"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ],
+      "originAuth": [
+        {
+          "origin": "{site}",
+          "headers": [
+            {
+              "name": "Cookie",
+              "value": "sid=STRICT; pref=lax"
+            },
+            {
+              "name": "X-RusticDL-Strict-Cookies",
+              "value": "sid"
+            }
+          ]
+        }
+      ]
+    },
+    "route": [
+      [
+        "{site}/go.zip",
+        "{away}/hop"
+      ],
+      [
+        "{away}/hop",
+        "{site}/back.zip"
+      ]
+    ],
+    "engine": [
+      "GET /go.zip cookie=sid=STRICT; pref=lax",
+      "GET /hop cookie=(none)",
+      "GET /back.zip cookie=pref=lax"
+    ]
+  },
+  {
+    "name": "r3_sec_m1_incognito_engine",
+    "jar": [
+      {
+        "name": "sid",
+        "value": "STRICT",
+        "sameSite": "strict",
+        "path": "/"
+      }
+    ],
+    "incognito": true,
+    "requests": [
+      {
+        "page": true,
+        "hops": [
+          [
+            "{site}/home",
+            "sid=STRICT"
+          ]
+        ]
+      },
+      {
+        "initiator": "{away}",
+        "hops": [
+          [
+            "{site}/f.zip",
+            null
+          ]
+        ]
+      }
+    ],
+    "url": "{site}/f.zip",
+    "referrer": "{away}/",
+    "handoff": {
+      "headers": [
+        {
+          "name": "Referer",
+          "value": "{away}/"
+        },
+        {
+          "name": "Origin",
+          "value": "{away}"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ]
+    },
+    "route": [],
+    "engine": [
+      "GET /f.zip cookie=(none)"
+    ]
+  },
+  {
+    "name": "r3_sec_l2_nameless_engine",
+    "jar": [
+      {
+        "name": "",
+        "value": "SECRETVALUE",
+        "sameSite": "strict",
+        "path": "/"
+      },
+      {
+        "name": "pref",
+        "value": "lax",
+        "sameSite": "lax",
+        "path": "/"
+      }
+    ],
+    "requests": [
+      {
+        "initiator": "{site}",
+        "hops": [
+          [
+            "{site}/go.zip",
+            "SECRETVALUE; pref=lax"
+          ]
+        ]
+      }
+    ],
+    "url": "{site}/go.zip",
+    "referrer": "{site}/",
+    "handoff": {
+      "headers": [
+        {
+          "name": "Cookie",
+          "value": "SECRETVALUE; pref=lax"
+        },
+        {
+          "name": "Referer",
+          "value": "{site}/"
+        },
+        {
+          "name": "Origin",
+          "value": "{site}"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ],
+      "originAuth": [
+        {
+          "origin": "{site}",
+          "headers": [
+            {
+              "name": "Cookie",
+              "value": "SECRETVALUE; pref=lax"
+            },
+            {
+              "name": "X-RusticDL-Strict-Cookies",
+              "value": "=SECRETVALUE"
+            }
+          ]
+        }
+      ]
+    },
+    "route": [
+      [
+        "{site}/go.zip",
+        "{away}/hop"
+      ],
+      [
+        "{away}/hop",
+        "{site}/back.zip"
+      ]
+    ],
+    "engine": [
+      "GET /go.zip cookie=SECRETVALUE; pref=lax",
+      "GET /hop cookie=(none)",
+      "GET /back.zip cookie=pref=lax"
+    ]
+  },
+  {
+    "name": "r3_sec_l2_deleted_engine",
+    "jar": [
+      {
+        "name": "pref",
+        "value": "lax",
+        "sameSite": "lax",
+        "path": "/"
+      }
+    ],
+    "requests": [
+      {
+        "initiator": "{site}",
+        "hops": [
+          [
+            "{site}/go.zip",
+            "tok=STRICT; pref=lax"
+          ]
+        ]
+      }
+    ],
+    "url": "{site}/go.zip",
+    "referrer": "{site}/",
+    "handoff": {
+      "headers": [
+        {
+          "name": "Cookie",
+          "value": "tok=STRICT; pref=lax"
+        },
+        {
+          "name": "Referer",
+          "value": "{site}/"
+        },
+        {
+          "name": "Origin",
+          "value": "{site}"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ],
+      "originAuth": [
+        {
+          "origin": "{site}",
+          "headers": [
+            {
+              "name": "Cookie",
+              "value": "tok=STRICT; pref=lax"
+            },
+            {
+              "name": "X-RusticDL-Strict-Cookies",
+              "value": "tok"
+            }
+          ]
+        }
+      ]
+    },
+    "route": [
+      [
+        "{site}/go.zip",
+        "{away}/hop"
+      ],
+      [
+        "{away}/hop",
+        "{site}/back.zip"
+      ]
+    ],
+    "engine": [
+      "GET /go.zip cookie=tok=STRICT; pref=lax",
+      "GET /hop cookie=(none)",
+      "GET /back.zip cookie=pref=lax"
+    ]
+  },
+  {
+    "name": "r3_sec_l3_iframe_engine",
+    "jar": [
+      {
+        "name": "sid",
+        "value": "STRICT",
+        "sameSite": "strict",
+        "path": "/"
+      },
+      {
+        "name": "pref",
+        "value": "lax",
+        "sameSite": "lax",
+        "path": "/"
+      }
+    ],
+    "top": "{away}/page",
+    "requests": [
+      {
+        "type": "sub_frame",
+        "initiator": "{away}",
+        "hops": [
+          [
+            "{site}/f.zip",
+            null
+          ]
+        ]
+      }
+    ],
+    "url": "{site}/f.zip",
+    "referrer": "{away}/",
+    "handoff": {
+      "headers": [
+        {
+          "name": "Referer",
+          "value": "{away}/"
+        },
+        {
+          "name": "Origin",
+          "value": "{away}"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ]
+    },
+    "route": [],
+    "engine": [
+      "GET /f.zip cookie=(none)"
+    ]
+  }
+]

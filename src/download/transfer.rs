@@ -175,19 +175,49 @@ fn range_support(job: &Job, preflight: Option<&PreflightInfo>) -> RangeSupport {
     }
 }
 
+/// The GET already open stays on one connection. Name the reason from what
+/// that response said, ignoring a size or range flag stored earlier.
+fn single_plan_for_open_body(
+    plan: TransferPlan,
+    info: Option<&PreflightInfo>,
+    multi_min_bytes: u64,
+) -> TransferPlan {
+    let reason = match info.map(|info| (info.total_bytes, info.accept_ranges)) {
+        None => plan.reason,
+        Some((None, _)) => TransferPlanReason::SizeUnknown,
+        Some((Some(size), _)) if size < multi_min_bytes => TransferPlanReason::BelowMinSize,
+        Some((Some(_), Some(false))) => TransferPlanReason::RangesUnsupported,
+        Some(_) => TransferPlanReason::RangesUnknown,
+    };
+    TransferPlan {
+        chosen: TransferMode::Single,
+        reason: if reason.would_qualify_multi() {
+            TransferPlanReason::RangesUnknown
+        } else {
+            reason
+        },
+    }
+}
+
 pub async fn run_transfer(mut ctx: TransferContext) -> Result<DownloadOutcome, DownloadError> {
-    let preflight = apply_preflight(&mut ctx).await;
+    let mut preflight = apply_preflight(&mut ctx).await;
+    if ctx.direct.wanted && control_outcome(&ctx.control).is_none() {
+        preflight = super::direct::open(&mut ctx).await;
+    }
 
     if let Some(outcome) = control_outcome(&ctx.control) {
         return Ok(outcome);
     }
 
-    let plan = plan_transfer(
+    let mut plan = plan_transfer(
         &ctx.job,
         preflight.as_ref(),
         ctx.multi_min_bytes,
         ctx.multi_connection_enabled,
     );
+    if ctx.direct.keep_single {
+        plan = single_plan_for_open_body(plan, preflight.as_ref(), ctx.multi_min_bytes);
+    }
     if let Some(reason) = plan.fallback_reason() {
         ctx.job.fallback_reason = Some(reason.to_string());
     }
@@ -206,7 +236,9 @@ pub async fn run_transfer(mut ctx: TransferContext) -> Result<DownloadOutcome, D
     }
 
     if plan.chosen == TransferMode::Multi {
-        return run_multi_segment_download(&mut ctx).await;
+        let result = run_multi_segment_download(&mut ctx).await;
+        ctx.direct.release();
+        return result;
     }
 
     run_http_download_with_ctx(&mut ctx).await
@@ -2633,8 +2665,10 @@ Content-Length: {}\r\n\
     ) -> (PathBuf, PathBuf, Result<DownloadOutcome, DownloadError>) {
         let head = response_200(Some(head_len), true);
         let get = response_200(get_len, false);
+        // The size check is answered without a total.
+        let check = response_200(get_len, false);
         let (base, _seen, _handle) =
-            spawn_scripted_server_recording_with_body(vec![head, get], body.to_vec()).await;
+            spawn_scripted_server_recording_with_body(vec![head, get, check], body.to_vec()).await;
         let (dir, target, _temp, job) = download_paths(&base);
         let progress = TestProgress::new();
         let ctx = test_ctx_commit(

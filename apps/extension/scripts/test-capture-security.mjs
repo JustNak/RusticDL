@@ -4,10 +4,11 @@
  */
 import * as esbuild from 'esbuild';
 import { createRequire } from 'module';
-import { mkdtempSync, writeFileSync, rmSync } from 'fs';
-import { join } from 'path';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'fs';
+import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
+import { runObservedCookieTests } from './observed-cookies.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const tmp = mkdtempSync(join(tmpdir(), 'rusticdl-security-'));
@@ -23,7 +24,7 @@ const require = createRequire(import.meta.url);
 async function load(entry) {
   const outfile = join(tmp, `${entry.replace(/[\\/]/g, '_')}.cjs`);
   await esbuild.build({
-    entryPoints: [join(root, entry)],
+    entryPoints: [resolve(root, entry)],
     bundle: true,
     platform: 'node',
     format: 'cjs',
@@ -103,8 +104,8 @@ function cookieBrowser({ stores, jar, calls }) {
       async getAll(query) {
         calls.push(query);
         const storeId = query.storeId ?? 'default';
-        const host = new URL(query.url).hostname;
-        return (jar[storeId]?.[host] ?? []).map((c) => ({ ...c }));
+        const host = query.domain ?? new URL(query.url).hostname;
+        return (jar[storeId]?.[host] ?? []).map((c) => ({ domain: host, ...c }));
       },
     },
   };
@@ -184,6 +185,99 @@ setUserAgent(CHROME_UA);
   );
 }
 
+console.log('\noriginAuth scope across redirects\n');
+
+{
+  const calls = [];
+  const jarFor = (tag) => [
+    { name: `${tag}_strict`, value: 'S', sameSite: 'strict' },
+    { name: `${tag}_lax`, value: 'L', sameSite: 'lax' },
+  ];
+  globalThis.__browser = cookieBrowser({
+    stores: [{ id: '0' }],
+    jar: {
+      default: {
+        'bank.com': jarFor('bank'),
+        'evil.com': jarFor('evil'),
+        'other.com': jarFor('other'),
+      },
+    },
+    calls,
+  });
+  const origins = (auth) => (auth?.originAuth ?? []).map((entry) => entry.origin).join(',');
+  const header = (auth, origin, name) => auth?.originAuth
+    ?.find((entry) => entry.origin === origin)?.headers
+    .find((h) => h.name === name)?.value ?? '';
+
+  const scoped = await native.collectHandoffAuth('https://evil.com/go', {
+    finalUrl: 'https://other.com/f.zip',
+    referrer: 'https://bank.com/',
+    pageUrl: 'https://bank.com/',
+    originAuth: [{ origin: 'https://bank.com', headers: [{ name: 'Cookie', value: 'seen=1' }] }],
+  });
+  assert(
+    'only the download and final origins carry auth',
+    origins(scoped) === 'https://evil.com,https://other.com',
+  );
+  assert(
+    'cookies of the linking page are never read',
+    calls.map((q) => q.url).join(',') === 'https://evil.com/go,https://other.com/f.zip',
+  );
+
+  const crossed = await native.collectHandoffAuth('https://evil.com/go', {
+    finalUrl: 'https://bank.com/export.zip',
+    referrer: 'https://bank.com/',
+  });
+  assert(
+    'chain that crossed sites drops Strict cookies',
+    header(crossed, 'https://bank.com', 'Cookie') === 'bank_lax=L',
+  );
+
+  const captured = await native.collectHandoffAuth('https://evil.com/go', {
+    finalUrl: 'https://bank.com/export.zip',
+    referrer: 'https://bank.com/',
+    originAuth: [{
+      origin: 'https://bank.com',
+      headers: [{ name: 'cookie', value: 'bank_strict=S; bank_lax=L' }],
+    }],
+  });
+  assert(
+    'captured Cookie header is replayed as the browser sent it',
+    header(captured, 'https://bank.com', 'cookie') === 'bank_strict=S; bank_lax=L'
+      && header(captured, 'https://bank.com', 'X-RusticDL-Strict-Cookies') === 'bank_strict',
+  );
+
+  const bounced = await native.collectHandoffAuth('https://bank.com/go', {
+    finalUrl: 'https://bank.com/export.zip',
+    referrer: 'https://bank.com/',
+    chainCrossedSites: true,
+  });
+  assert(
+    'chain that left and came back drops Strict cookies',
+    header(bounced, 'https://bank.com', 'Cookie') === 'bank_lax=L',
+  );
+
+  const direct = await native.collectHandoffAuth('https://bank.com/go', {
+    referrer: 'https://bank.com/',
+  });
+  assert(
+    'same-site chain keeps Strict and names it for the engine',
+    header(direct, 'https://bank.com', 'Cookie') === 'bank_strict=S; bank_lax=L'
+      && header(direct, 'https://bank.com', 'X-RusticDL-Strict-Cookies') === 'bank_strict',
+  );
+
+  filter.resetDownloadRedirectsForTests();
+  filter.rememberDownloadRedirect('https://bank.com/go', 'https://evil.com/hop');
+  filter.rememberDownloadRedirect('https://evil.com/hop', 'https://bank.com/export.zip');
+  filter.rememberDownloadRedirect('https://bank.com/a', 'https://bank.com/b');
+  assert(
+    'a remembered chain knows it crossed sites',
+    filter.redirectChainCrossedSites?.('https://bank.com/export.zip') === true
+      && filter.redirectChainCrossedSites?.('https://bank.com/b') === false,
+  );
+  filter.resetDownloadRedirectsForTests();
+}
+
 console.log('\nChromium captured request auth\n');
 
 chromium.resetRequestAuthForTests();
@@ -238,6 +332,94 @@ assert(
   'unknown-profile auth never serves incognito',
   chromium.lookupOriginAuth(['https://unknown.site.com/file.zip'], { incognito: true }).length === 0,
 );
+
+console.log('\nCached Cookie headers and SameSite=Strict\n');
+
+// The Rust test `r2_ext_handoff_fixtures_send_exact_cookies` feeds the same
+// `handoff` payloads to the engine and checks the `engine` lines.
+{
+  const site = 'http://127.0.0.1:18431';
+  const away = 'http://localhost:18432';
+  const cases = JSON.parse(
+    readFileSync(join(root, 'scripts/fixtures/handoff-auth.json'), 'utf8')
+      .replaceAll('{site}', site)
+      .replaceAll('{away}', away),
+  );
+  setUserAgent(CHROME_UA);
+  for (const fixture of cases) {
+    globalThis.__browser = {
+      cookies: {
+        async getAllCookieStores() { return [{ id: '0' }]; },
+        async getAll(query) {
+          const host = query.url ? new URL(query.url).hostname : query.domain;
+          if (host !== '127.0.0.1') return [];
+          const path = query.url ? new URL(query.url).pathname : null;
+          return fixture.jar
+            .filter((c) => path === null || c.path === '/' || path === c.path || path.startsWith(`${c.path}/`))
+            .map((c) => ({ ...c, domain: host, hostOnly: true }));
+        },
+      },
+    };
+    chromium.resetRequestAuthForTests();
+    for (const seen of fixture.seen) {
+      chromium.rememberRequestAuth({
+        url: site + seen.path,
+        type: 'main_frame',
+        tabId: 1,
+        requestHeaders: seen.cookie ? [{ name: 'Cookie', value: seen.cookie }] : [],
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const url = site + fixture.path;
+    const finalUrl = fixture.finalPath ? site + fixture.finalPath : url;
+    const auth = await native.collectHandoffAuth(url, {
+      referrer: fixture.referrer,
+      finalUrl,
+      chainCrossedSites: fixture.chainCrossedSites === true,
+      originAuth: chromium.lookupOriginAuth([url, finalUrl]),
+    });
+    const got = JSON.stringify(auth);
+    const want = JSON.stringify(fixture.handoff);
+    assert(fixture.name, got === want);
+    if (got !== want) console.error(`       got  ${got}\n       want ${want}`);
+  }
+  chromium.resetRequestAuthForTests();
+
+  // A parent domain's path-scoped cookie reaches the subdomain too.
+  globalThis.__browser = {
+    cookies: {
+      async getAllCookieStores() { return [{ id: '0' }]; },
+      async getAll(query) {
+        if (query.url) return [];
+        const all = [
+          { name: 'parent', value: 'P', sameSite: 'strict', domain: '.bank.com', hostOnly: false, path: '/a' },
+          { name: 'apex', value: 'A', sameSite: 'lax', domain: 'bank.com', hostOnly: true, path: '/a' },
+          { name: 'sibling', value: 'S', sameSite: 'lax', domain: 'www.bank.com', hostOnly: true, path: '/a' },
+          { name: 'other', value: 'O', sameSite: 'lax', domain: '.bank.com', hostOnly: false, path: '/a' },
+        ];
+        return query.domain === 'bank.com' ? all : [];
+      },
+    },
+  };
+  const auth = await native.collectHandoffAuth('https://dl.bank.com/f.zip', {
+    referrer: 'https://evil.com/',
+    originAuth: [{
+      origin: 'https://dl.bank.com',
+      headers: [{ name: 'Cookie', value: 'parent=P; apex=A; sibling=S; other=O' }],
+    }],
+  });
+  assert(
+    'r2_m8_parent_domain_path_cookie_is_checked',
+    JSON.stringify(auth?.originAuth) === JSON.stringify([{
+      origin: 'https://dl.bank.com',
+      headers: [
+        { name: 'Cookie', value: 'parent=P; apex=A; sibling=S; other=O' },
+        // Only `parent` and `other` apply to this host; the rest are unknown.
+        { name: 'X-RusticDL-Strict-Cookies', value: 'parent; apex; sibling' },
+      ],
+    }]),
+  );
+}
 
 console.log('\nRestore stays in the original profile\n');
 
@@ -362,6 +544,11 @@ const subframeCandidate = firefox.firefoxWebRequestDownloadCandidate({
   ],
 }, settings);
 assert('sub_frame iframe download is not a top-level navigation', subframeCandidate?.topLevelNavigation === false);
+
+const appEntry = join(tmp, 'app.ts');
+writeFileSync(appEntry, ['captureCoordinator', 'chromiumCapture', 'captureFilter']
+  .map((name) => `export * from ${JSON.stringify(join(root, 'src/background', `${name}.ts`))};`).join('\n'));
+await runObservedCookieTests({ app: await load(appEntry), assert, root, setUserAgent });
 
 rmSync(tmp, { recursive: true, force: true });
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -23,6 +23,7 @@ import {
   isWeakSuggestedFilename,
   knownDownloadBytes,
   lookupRedirectSessionUrl,
+  redirectChainCrossedSites,
   MIN_CAPTURE_BYTES,
   normalizeCaptureUrl,
   preferredSuggestedFilename,
@@ -58,10 +59,12 @@ import {
   lookupDeterminedFilename,
   lookupDownloadAttrHint,
   lookupFilenameHint,
-  lookupOriginAuth,
+  lookupObservedRequest,
   lookupResponseMeta,
   rememberDownloadAttrHint,
   rememberRequestAuth,
+  rememberRequestRedirect,
+  type ChromiumBeforeRedirectDetails,
   rememberResponseFilenameHint,
   rememberResponseMeta,
   resolveSuggestedFilename,
@@ -524,6 +527,7 @@ async function handOffUrl(
     incognito: extra.incognito,
   };
 
+  const observed = await lookupObservedRequest(url, extra.finalUrl, { incognito: extra.incognito });
   const handoffAuth = await collectHandoffAuth(url, {
     referrer: extra.referrer,
     pageUrl: extra.pageUrl,
@@ -532,10 +536,9 @@ async function handOffUrl(
     cookieStoreId: extra.cookieStoreId,
     initiatorUrl: extra.initiatorUrl,
     topLevelNavigation: extra.topLevelNavigation,
-    originAuth: lookupOriginAuth(
-      [url, extra.finalUrl, extra.pageUrl, extra.referrer],
-      { incognito: extra.incognito },
-    ),
+    chainCrossedSites: redirectChainCrossedSites(extra.finalUrl ?? url)
+      || redirectChainCrossedSites(url),
+    observed,
   });
   const response = await handoffDownload(url, source, settings.downloadHandoffMode, {
     ...metadata,
@@ -607,7 +610,7 @@ async function handoffBrowserDownload(
     filename: suggestedFilename,
     sessionId,
     initiatorUrl: item.referrer,
-    // A shelf download is a navigation (link, <a download>, form GET).
+    // A shelf download is a navigation unless its request says otherwise.
     topLevelNavigation: true,
   });
 
@@ -958,6 +961,17 @@ export function onDownloadAttrHint(
 
 export function onChromiumBeforeSendHeaders(details: ChromiumBeforeSendHeadersDetails): void {
   rememberRequestAuth(details);
+}
+
+/** For a listener registered without `extraHeaders`, which hides Cookie. */
+export function onChromiumBeforeSendHeadersWithoutCookies(
+  details: ChromiumBeforeSendHeadersDetails,
+): void {
+  rememberRequestAuth(details, { cookiesHidden: true });
+}
+
+export function onChromiumBeforeRedirect(details: ChromiumBeforeRedirectDetails): void {
+  rememberRequestRedirect(details);
 }
 
 export function onChromiumDeterminingFilename(

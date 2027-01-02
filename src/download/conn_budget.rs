@@ -13,6 +13,9 @@ pub struct ConnectionBudget {
     max_total: AtomicUsize,
     max_per_host: AtomicUsize,
     hosts: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// One permit per host outside both limits, for overtaking a request
+    /// that others wait on.
+    reserves: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
 const CONTROL_POLL: Duration = Duration::from_millis(50);
@@ -20,7 +23,18 @@ const CONTROL_POLL: Duration = Duration::from_millis(50);
 #[must_use = "the permit is released when dropped"]
 pub struct ConnectionPermit {
     _host: OwnedSemaphorePermit,
-    _global: OwnedSemaphorePermit,
+    key: String,
+    _global: Option<OwnedSemaphorePermit>,
+}
+
+impl ConnectionPermit {
+    pub(crate) fn is_for(&self, host: &str) -> bool {
+        self.key == ConnectionBudget::normalize_host(host)
+    }
+
+    pub(crate) fn is_reserve(&self) -> bool {
+        self._global.is_none()
+    }
 }
 
 pub fn host_key_for_budget(url: &str) -> String {
@@ -50,6 +64,7 @@ impl ConnectionBudget {
             max_total: AtomicUsize::new(max_total),
             max_per_host: AtomicUsize::new(max_per_host),
             hosts: Mutex::new(HashMap::new()),
+            reserves: Mutex::new(HashMap::new()),
         })
     }
 
@@ -88,7 +103,7 @@ impl ConnectionBudget {
     #[must_use = "the permit is released when dropped"]
     pub async fn acquire(self: &Arc<Self>, host: &str) -> ConnectionPermit {
         let key = Self::normalize_host(host);
-        let host_sem = self.host_semaphore(key).await;
+        let host_sem = self.host_semaphore(key.clone()).await;
 
         let host = host_sem
             .acquire_owned()
@@ -104,7 +119,8 @@ impl ConnectionBudget {
 
         ConnectionPermit {
             _host: host,
-            _global: global,
+            key,
+            _global: Some(global),
         }
     }
 
@@ -119,13 +135,14 @@ impl ConnectionBudget {
         }
 
         let key = Self::normalize_host(host);
-        let host_sem = self.host_semaphore(key).await;
+        let host_sem = self.host_semaphore(key.clone()).await;
         let host = acquire_owned_interruptible(host_sem, control).await?;
         let global = acquire_owned_interruptible(self.global.clone(), control).await?;
 
         Ok(ConnectionPermit {
             _host: host,
-            _global: global,
+            key,
+            _global: Some(global),
         })
     }
 
@@ -133,16 +150,66 @@ impl ConnectionBudget {
     #[must_use = "the permit is released when dropped"]
     pub async fn try_acquire(self: &Arc<Self>, host: &str) -> Option<ConnectionPermit> {
         let key = Self::normalize_host(host);
-        let host_sem = self.host_semaphore(key).await;
+        let host_sem = self.host_semaphore(key.clone()).await;
         let host = host_sem.try_acquire_owned().ok()?;
 
         match self.global.clone().try_acquire_owned() {
             Ok(global) => Some(ConnectionPermit {
                 _host: host,
-                _global: global,
+                key,
+                _global: Some(global),
             }),
             Err(_) => None, // host dropped → released
         }
+    }
+
+    /// A spare connection, or else this host's one reserve outside the budget.
+    /// The holder must hand back a budgeted permit when done.
+    pub(crate) async fn acquire_overtaking(
+        self: &Arc<Self>,
+        host: &str,
+    ) -> Option<ConnectionPermit> {
+        if let Some(permit) = self.try_acquire(host).await {
+            return Some(permit);
+        }
+        let key = Self::normalize_host(host);
+        let reserve = self
+            .reserves
+            .lock()
+            .await
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone();
+        Some(ConnectionPermit {
+            _host: reserve.try_acquire_owned().ok()?,
+            key,
+            _global: None,
+        })
+    }
+
+    /// Charge this connection to another host after a redirect. When that
+    /// host is busy the whole permit is given up first, so nobody waits for a
+    /// host slot while holding a global one.
+    pub(crate) async fn rebind(
+        self: &Arc<Self>,
+        permit: ConnectionPermit,
+        host: &str,
+        control: &AtomicU8,
+    ) -> Result<ConnectionPermit, DownloadOutcome> {
+        if permit.is_for(host) || permit.is_reserve() {
+            return Ok(permit);
+        }
+        let key = Self::normalize_host(host);
+        let host_sem = self.host_semaphore(key.clone()).await;
+        if let Ok(slot) = host_sem.try_acquire_owned() {
+            return Ok(ConnectionPermit {
+                _host: slot,
+                key,
+                _global: permit._global,
+            });
+        }
+        drop(permit);
+        self.acquire_interruptible(&key, control).await
     }
 
     async fn host_semaphore(&self, key: String) -> Arc<Semaphore> {

@@ -30,6 +30,11 @@ pub trait BodySink: Send {
     fn target_offset(&self) -> Option<u64> {
         None
     }
+    /// True when the sink has everything it wants and the response carries
+    /// more, so reading on would only discard bytes.
+    fn satisfied_early(&self) -> bool {
+        false
+    }
 }
 
 pub struct AppendSink {
@@ -220,6 +225,8 @@ pub struct PositionedSink {
     buf: Vec<u8>,
     spare_buf: Option<Vec<u8>>,
     in_flight: Option<InFlightWrite>,
+    /// The response body continues past `end_inclusive`.
+    body_overruns: bool,
     #[cfg(test)]
     last_write_off_worker: bool,
 }
@@ -237,6 +244,7 @@ impl PositionedSink {
             buf: Vec::new(),
             spare_buf: None,
             in_flight: None,
+            body_overruns: false,
             #[cfg(test)]
             last_write_off_worker: false,
         }
@@ -251,6 +259,11 @@ impl PositionedSink {
         self.dynamic_end = Some(dynamic_end);
         self.accepted_cursor = Some(accepted_cursor);
         self.committed_offset = Some(committed_offset);
+        self
+    }
+
+    pub(crate) fn with_overrunning_body(mut self, overruns: bool) -> Self {
+        self.body_overruns = overruns;
         self
     }
 
@@ -382,6 +395,15 @@ impl BodySink for PositionedSink {
 
     fn offset(&self) -> u64 {
         self.offset
+    }
+
+    fn satisfied_early(&self) -> bool {
+        let Some(dyn_end) = &self.dynamic_end else {
+            return false;
+        };
+        let end = dyn_end.load(Ordering::Acquire);
+        let overruns = self.body_overruns || end < self.end_inclusive;
+        overruns && self.offset > end.min(self.end_inclusive)
     }
 
     fn target_offset(&self) -> Option<u64> {
@@ -885,7 +907,7 @@ where
                             return Ok(StreamEnd::Control(outcome));
                         }
 
-                        if n == 0 || n < data.len() {
+                        if n == 0 || n < data.len() || sink.satisfied_early() {
                             break;
                         }
                     }
@@ -895,6 +917,9 @@ where
                 if let Some(outcome) = control_outcome(control) {
                     sink.flush().await?;
                     return Ok(StreamEnd::Control(outcome));
+                }
+                if sink.satisfied_early() {
+                    break;
                 }
                 let now = Instant::now();
                 if got_data_since_poll {

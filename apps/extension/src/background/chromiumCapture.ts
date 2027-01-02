@@ -43,6 +43,7 @@ export type ResponseMeta = {
 
 export type ChromiumHeadersReceivedDetails = {
   url: string;
+  requestId?: string;
   method?: string;
   statusCode?: number;
   type?: string;
@@ -51,9 +52,22 @@ export type ChromiumHeadersReceivedDetails = {
 
 export type ChromiumBeforeSendHeadersDetails = {
   url: string;
+  requestId?: string;
   tabId?: number;
+  frameId?: number;
+  frameType?: string;
+  /** Origin of the page that started the request; `"null"` when opaque. */
+  initiator?: string;
   type?: string;
-  requestHeaders?: Array<{ name: string; value?: string }>;
+  requestHeaders?: Array<{ name: string; value?: string; binaryValue?: ArrayBuffer | number[] }>;
+};
+
+export type ChromiumBeforeRedirectDetails = {
+  url: string;
+  redirectUrl?: string;
+  requestId?: string;
+  method?: string;
+  type?: string;
 };
 
 /**
@@ -82,20 +96,51 @@ const responseMetaByUrl = new Map<string, ResponseMeta>();
 const determinedFilenames = new Map<number, { filename: string; ts: number }>();
 const downloadAttrHints = new Map<string, { filename: string; ts: number }>();
 const REQUEST_AUTH_NAMES = new Set(['cookie', 'authorization']);
-type StoredRequestAuth = CapturedOriginAuth & {
+/** One hop of a request Chromium made. */
+export type ObservedHop = {
+  url: string;
+  origin: string;
+  /** False when Chromium hid this hop's headers, as it does for `<a download>`. */
+  observed: boolean;
+  headers: CapturedOriginAuth['headers'];
+};
+
+/** The request behind a download, with every hop Chromium followed for it. */
+export type ObservedRequest = {
+  hops: ObservedHop[];
+  initiator?: string;
+  subframe: boolean;
+  /** Top-level page of the tab, looked up for subframe requests. */
+  topUrl?: string;
+  tabId?: number;
+};
+
+type StoredRequest = ObservedRequest & {
   ts: number;
   /** Resolved from the tab; undefined while unknown (no tab / lookup failed). */
   incognito?: boolean;
+  profile?: Promise<void>;
+  /** Where the last hop redirected to. */
+  next?: string;
+  download: boolean;
 };
-const requestAuthByUrl = new Map<string, StoredRequestAuth>();
-const requestAuthByOrigin = new Map<string, StoredRequestAuth>();
+
+const REQUEST_TTL_MS = 60_000;
+const MAX_REQUESTS = 500;
+const MAX_HOPS = 25;
+const requests = new Map<string, StoredRequest>();
+let anonymousRequests = 0;
+
+type TabInfo = { incognito?: boolean; url?: string; pendingUrl?: string };
+
+function tabsApi(): { get?(id: number): Promise<TabInfo> } | undefined {
+  return (browser as unknown as { tabs?: { get?(id: number): Promise<TabInfo> } }).tabs;
+}
 
 type TabIncognitoResolver = (tabId: number) => Promise<boolean | undefined>;
 
 let resolveTabIncognito: TabIncognitoResolver = async (tabId) => {
-  const tabs = (browser as unknown as {
-    tabs?: { get(id: number): Promise<{ incognito?: boolean }> };
-  }).tabs;
+  const tabs = tabsApi();
   if (!tabs?.get) return undefined;
   const tab = await tabs.get(tabId);
   return tab?.incognito;
@@ -106,8 +151,7 @@ export function setTabIncognitoResolverForTests(resolver: TabIncognitoResolver):
 }
 
 export function resetRequestAuthForTests(): void {
-  requestAuthByUrl.clear();
-  requestAuthByOrigin.clear();
+  requests.clear();
   responseMetaByUrl.clear();
   filenameHints.clear();
   determinedFilenames.clear();
@@ -145,8 +189,16 @@ function pruneFilenameHints(now = Date.now()): void {
   pruneMap(responseMetaByUrl, now);
   pruneMap(determinedFilenames, now);
   pruneMap(downloadAttrHints, now);
-  pruneMap(requestAuthByUrl, now);
-  pruneMap(requestAuthByOrigin, now);
+  for (const [key, entry] of requests) {
+    if (now - entry.ts > REQUEST_TTL_MS) requests.delete(key);
+  }
+  // Ordinary page loads go first, so a burst of them can't evict a download.
+  for (const keepDownloads of [true, false]) {
+    for (const [key, entry] of requests) {
+      if (requests.size <= MAX_REQUESTS) return;
+      if (!keepDownloads || !entry.download) requests.delete(key);
+    }
+  }
 }
 
 /**
@@ -220,50 +272,135 @@ export function lookupResponseMeta(url: string | undefined): ResponseMeta | unde
   return responseMetaByUrl.get(normalizeCaptureUrl(url));
 }
 
+function requestHeaderValue(header: { value?: string; binaryValue?: ArrayBuffer | number[] }): string | undefined {
+  if (header.value !== undefined || !header.binaryValue) return header.value;
+  const bytes = Array.isArray(header.binaryValue)
+    ? Uint8Array.from(header.binaryValue)
+    : new Uint8Array(header.binaryValue);
+  return new TextDecoder().decode(bytes);
+}
+
 /**
- * Observe Cookie / Authorization the tab actually sent. Values stay in memory
- * only and are never logged — used to replay the same hop the browser made.
+ * Observe the request the tab actually made, including one that carried no
+ * Cookie header. Values stay in memory only and are never logged — used to
+ * replay the same hop the browser made.
  */
 export function rememberRequestAuth(
   details: ChromiumBeforeSendHeadersDetails,
+  options: { cookiesHidden?: boolean } = {},
 ): CapturedOriginAuth | undefined {
   const origin = httpOrigin(details.url);
   if (!origin) return undefined;
   const type = details.type?.toLowerCase();
   if (type && !(REQUEST_AUTH_TYPES as readonly string[]).includes(type)) return undefined;
   const headers = (details.requestHeaders ?? [])
-    .filter((header) => REQUEST_AUTH_NAMES.has(header.name.toLowerCase()) && header.value)
-    .map((header) => ({ name: header.name, value: header.value as string }));
-  if (headers.length === 0) return undefined;
-  const captured: StoredRequestAuth = { origin, headers, ts: Date.now() };
-  pruneFilenameHints(captured.ts);
-  requestAuthByUrl.set(normalizeCaptureUrl(details.url), captured);
-  requestAuthByOrigin.set(origin, captured);
-  // One service worker serves normal + incognito tabs (spanning mode). Tag
-  // the entry so a private session's auth never replays for a normal-profile
-  // download, or the reverse.
-  if (typeof details.tabId === 'number' && details.tabId >= 0) {
-    void resolveTabIncognito(details.tabId).then(
-      (incognito) => {
-        captured.incognito = incognito;
-      },
-      () => {
-        // tab closed — leave unknown
-      },
-    );
+    .filter((header) => REQUEST_AUTH_NAMES.has(header.name.toLowerCase()))
+    .map((header) => ({ name: header.name, value: requestHeaderValue(header) ?? '' }))
+    .filter((header) => header.value);
+  // Chromium reports no headers at all for `<a download>` (`other`), and no
+  // Cookie header to a listener registered without `extraHeaders`.
+  const hidden = type === 'other' || options.cookiesHidden === true;
+  const hop: ObservedHop = {
+    url: normalizeCaptureUrl(details.url),
+    origin,
+    observed: !hidden || headers.length > 0,
+    headers,
+  };
+  const ts = Date.now();
+  const key = details.requestId ?? `anonymous-${anonymousRequests++}`;
+  let request = requests.get(key);
+  if (!request && details.requestId) {
+    // A cross-origin redirect of `<a download>` continues under a new id.
+    for (const [previous, entry] of requests) {
+      if (entry.next === hop.url && entry.tabId === details.tabId
+        && entry.hops[entry.hops.length - 1]?.observed === false) {
+        requests.delete(previous);
+        request = entry;
+        break;
+      }
+    }
   }
-  return { origin, headers };
+  if (request) {
+    requests.delete(key);
+    if (request.hops.length < MAX_HOPS) request.hops.push(hop);
+    else request.hops[MAX_HOPS - 1] = hop;
+    request.next = undefined;
+    request.ts = ts;
+  } else {
+    const created: StoredRequest = {
+      hops: [hop],
+      initiator: details.initiator || undefined,
+      subframe: type === 'sub_frame'
+        || details.frameType === 'sub_frame'
+        || details.frameType === 'fenced_frame'
+        || (details.frameId ?? 0) > 0,
+      tabId: details.tabId,
+      ts,
+      download: false,
+    };
+    // One service worker serves normal + incognito tabs (spanning mode). Tag
+    // the entry so a private session's auth never replays for a normal-profile
+    // download, or the reverse.
+    if (typeof details.tabId === 'number' && details.tabId >= 0) {
+      created.profile = resolveTabIncognito(details.tabId).then(
+        (incognito) => {
+          created.incognito = incognito;
+        },
+        () => {
+          // tab closed — leave unknown
+        },
+      );
+    }
+    request = created;
+  }
+  requests.set(key, request);
+  pruneFilenameHints(ts);
+  return headers.length > 0 ? { origin, headers } : undefined;
+}
+
+export function rememberRequestRedirect(details: ChromiumBeforeRedirectDetails): void {
+  const request = details.requestId ? requests.get(details.requestId) : undefined;
+  if (!request || !details.redirectUrl) return;
+  request.next = normalizeCaptureUrl(details.redirectUrl);
+  request.ts = Date.now();
+}
+
+function rememberRequestAnswered(requestId: string | undefined, download: boolean): void {
+  const request = requestId ? requests.get(requestId) : undefined;
+  if (!request) return;
+  request.ts = Date.now();
+  if (download) request.download = true;
 }
 
 /**
  * Entries with an unknown profile only serve normal-profile downloads; a
  * private download only takes auth proven to come from a private tab.
  */
-function requestAuthMatchesProfile(entry: StoredRequestAuth, incognito: boolean): boolean {
+function requestAuthMatchesProfile(entry: StoredRequest, incognito: boolean): boolean {
   if (entry.incognito === undefined) return !incognito;
   return entry.incognito === incognito;
 }
 
+/** Newest request that reached `url`. */
+function findRequest(url: string | undefined, incognito: boolean): StoredRequest | undefined {
+  if (!url) return undefined;
+  const key = normalizeCaptureUrl(url);
+  let best: StoredRequest | undefined;
+  let bestRank = -1;
+  for (const request of requests.values()) {
+    if (!requestAuthMatchesProfile(request, incognito)) continue;
+    const index = request.hops.findIndex((hop) => hop.url === key);
+    if (index < 0) continue;
+    const rank = (index === request.hops.length - 1 ? 2 : 0) + (request.download ? 1 : 0);
+    if (rank >= bestRank) {
+      best = request;
+      bestRank = rank;
+    }
+  }
+  return best;
+}
+
+/** Auth headers Chromium sent to exactly these URLs. */
 export function lookupOriginAuth(
   urls: Array<string | undefined>,
   options: { incognito?: boolean } = {},
@@ -272,18 +409,53 @@ export function lookupOriginAuth(
   const incognito = options.incognito === true;
   const byOrigin = new Map<string, CapturedOriginAuth['headers']>();
   for (const url of urls) {
-    if (!url) continue;
-    const fromUrl = requestAuthByUrl.get(normalizeCaptureUrl(url));
-    const origin = httpOrigin(url);
-    const fromOrigin = origin ? requestAuthByOrigin.get(origin) : undefined;
-    const hit = [fromUrl, fromOrigin].find(
-      (entry): entry is StoredRequestAuth =>
-        Boolean(entry && requestAuthMatchesProfile(entry, incognito)),
-    );
-    if (!hit || byOrigin.has(hit.origin)) continue;
+    const request = findRequest(url, incognito);
+    const key = url ? normalizeCaptureUrl(url) : '';
+    const hit = request?.hops.filter((hop) => hop.url === key).pop();
+    if (!hit || hit.headers.length === 0 || byOrigin.has(hit.origin)) continue;
     byOrigin.set(hit.origin, hit.headers);
   }
   return [...byOrigin.entries()].map(([origin, headers]) => ({ origin, headers }));
+}
+
+/**
+ * The request that produced a download. `url` may be a session URL from an
+ * earlier request that led to the same file; that request's hops come first.
+ */
+export async function lookupObservedRequest(
+  url: string,
+  finalUrl: string | undefined,
+  options: { incognito?: boolean } = {},
+): Promise<ObservedRequest | undefined> {
+  pruneFilenameHints();
+  await Promise.all([...requests.values()].map((request) => request.profile));
+  const incognito = options.incognito === true;
+  const request = findRequest(finalUrl || url, incognito) ?? findRequest(url, incognito);
+  if (!request) return undefined;
+  let hops = request.hops;
+  const start = normalizeCaptureUrl(url);
+  if (!hops.some((hop) => hop.url === start)) {
+    const earlier = findRequest(start, incognito);
+    if (earlier && earlier !== request) {
+      hops = [...earlier.hops.slice(earlier.hops.findIndex((hop) => hop.url === start)), ...hops];
+    }
+  }
+  let topUrl: string | undefined;
+  if (request.subframe && typeof request.tabId === 'number' && request.tabId >= 0) {
+    try {
+      const tab = await tabsApi()?.get?.(request.tabId);
+      topUrl = tab?.url || tab?.pendingUrl || undefined;
+    } catch {
+      // Unknown top-level page: the subframe counts as cross-site.
+    }
+  }
+  return {
+    hops: hops.map((hop) => ({ ...hop })),
+    initiator: request.initiator,
+    subframe: request.subframe,
+    topUrl,
+    tabId: request.tabId,
+  };
 }
 
 export function rememberResponseFilenameHint(
@@ -302,6 +474,10 @@ export function rememberResponseFilenameHint(
     .toLowerCase()
     .split(';')[0]
     .trim();
+  rememberRequestAnswered(
+    details.requestId,
+    /\battachment\b/i.test(disposition) || Boolean(filename) || mimeLooksLikeDownload(mime),
+  );
   rememberResponseMeta(url, {
     method: details.method,
     statusCode: details.statusCode,
@@ -397,7 +573,7 @@ type ChromiumWebRequestApi = {
   };
   onBeforeRedirect?: {
     addListener(
-      listener: (details: { url: string; redirectUrl?: string; method?: string; type?: string }) => void,
+      listener: (details: ChromiumBeforeRedirectDetails) => void,
       filter: { urls: string[]; types?: string[] },
     ): void;
   };

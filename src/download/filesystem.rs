@@ -173,6 +173,17 @@ pub fn open_download_file(
     Ok(file)
 }
 
+/// Create a partial download that did not exist. Of several callers racing
+/// for one path, exactly one succeeds.
+pub(crate) fn create_download_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    apply_nofollow(&mut options);
+    let file = options.open(io_path(path))?;
+    reject_reparse_point(&file)?;
+    Ok(file)
+}
+
 fn apply_nofollow(options: &mut OpenOptions) {
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW);

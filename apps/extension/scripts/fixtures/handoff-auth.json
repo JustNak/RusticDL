@@ -1,0 +1,253 @@
+[
+  {
+    "name": "r2_sec_m1_cached_strict_cookie_dropped_for_cross_site_initiator",
+    "jar": [
+      {
+        "name": "sid",
+        "value": "STRICT",
+        "sameSite": "strict",
+        "path": "/"
+      }
+    ],
+    "seen": [
+      {
+        "path": "/home",
+        "cookie": "sid=STRICT"
+      },
+      {
+        "path": "/export.zip",
+        "cookie": null
+      }
+    ],
+    "path": "/export.zip",
+    "referrer": "{away}/page",
+    "handoff": {
+      "headers": [
+        {
+          "name": "Referer",
+          "value": "{away}/"
+        },
+        {
+          "name": "Origin",
+          "value": "{away}"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ]
+    },
+    "route": [
+      [
+        "/export.zip",
+        null
+      ]
+    ],
+    "engine": [
+      "GET /export.zip cookie=(none)"
+    ]
+  },
+  {
+    "name": "r2_m8_strict_cookie_on_final_path_only_is_marked",
+    "jar": [
+      {
+        "name": "strict",
+        "value": "V",
+        "sameSite": "strict",
+        "path": "/account"
+      }
+    ],
+    "seen": [
+      {
+        "path": "/account/f.bin",
+        "cookie": "strict=V"
+      }
+    ],
+    "path": "/go",
+    "finalPath": "/account/f.bin",
+    "referrer": "{site}/page",
+    "handoff": {
+      "headers": [
+        {
+          "name": "Cookie",
+          "value": "strict=V"
+        },
+        {
+          "name": "Referer",
+          "value": "{site}/page"
+        },
+        {
+          "name": "Origin",
+          "value": "{site}"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ],
+      "originAuth": [
+        {
+          "origin": "{site}",
+          "headers": [
+            {
+              "name": "Cookie",
+              "value": "strict=V"
+            },
+            {
+              "name": "X-RusticDL-Strict-Cookies",
+              "value": "strict"
+            }
+          ]
+        }
+      ]
+    },
+    "route": [
+      [
+        "/go",
+        "away"
+      ],
+      [
+        "/account/f.bin",
+        null
+      ]
+    ],
+    "engine": [
+      "GET /go cookie=strict=V",
+      "GET /account/f.bin cookie=(none)"
+    ]
+  },
+  {
+    "name": "r2_m8_cached_strict_cookie_from_other_path_dropped_after_crossing",
+    "jar": [
+      {
+        "name": "strict",
+        "value": "V",
+        "sameSite": "strict",
+        "path": "/account"
+      },
+      {
+        "name": "lax",
+        "value": "V",
+        "sameSite": "lax",
+        "path": "/"
+      }
+    ],
+    "seen": [
+      {
+        "path": "/account/home",
+        "cookie": "strict=V; lax=V"
+      }
+    ],
+    "path": "/final.bin",
+    "referrer": "{site}/page",
+    "chainCrossedSites": true,
+    "handoff": {
+      "headers": [
+        {
+          "name": "Cookie",
+          "value": "lax=V"
+        },
+        {
+          "name": "Referer",
+          "value": "{site}/page"
+        },
+        {
+          "name": "Origin",
+          "value": "{site}"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ],
+      "originAuth": [
+        {
+          "origin": "{site}",
+          "headers": [
+            {
+              "name": "Cookie",
+              "value": "lax=V"
+            }
+          ]
+        }
+      ]
+    },
+    "route": [
+      [
+        "/final.bin",
+        null
+      ]
+    ],
+    "engine": [
+      "GET /final.bin cookie=lax=V"
+    ]
+  },
+  {
+    "name": "r2_m8_cached_strict_cookie_from_other_path_is_marked",
+    "jar": [
+      {
+        "name": "strict",
+        "value": "V",
+        "sameSite": "strict",
+        "path": "/account"
+      }
+    ],
+    "seen": [
+      {
+        "path": "/go",
+        "cookie": "strict=V"
+      }
+    ],
+    "path": "/go",
+    "referrer": "{site}/page",
+    "handoff": {
+      "headers": [
+        {
+          "name": "Cookie",
+          "value": "strict=V"
+        },
+        {
+          "name": "Referer",
+          "value": "{site}/page"
+        },
+        {
+          "name": "Origin",
+          "value": "{site}"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0 Safari/537.36"
+        }
+      ],
+      "originAuth": [
+        {
+          "origin": "{site}",
+          "headers": [
+            {
+              "name": "Cookie",
+              "value": "strict=V"
+            },
+            {
+              "name": "X-RusticDL-Strict-Cookies",
+              "value": "strict"
+            }
+          ]
+        }
+      ]
+    },
+    "route": [
+      [
+        "/go",
+        "away"
+      ],
+      [
+        "/final.bin",
+        null
+      ]
+    ],
+    "engine": [
+      "GET /go cookie=strict=V",
+      "GET /final.bin cookie=(none)"
+    ]
+  }
+]

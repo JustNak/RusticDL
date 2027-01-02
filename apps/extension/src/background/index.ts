@@ -13,7 +13,9 @@ import {
   handleFirefoxBeforeRequestSync,
   handleFirefoxHeadersReceivedSync,
   hydrateCaptureSessions,
+  onChromiumBeforeRedirect,
   onChromiumBeforeSendHeaders,
+  onChromiumBeforeSendHeadersWithoutCookies,
   onChromiumDeterminingFilenameReady,
   onChromiumHeadersReceived,
   onDownloadAttrHint,
@@ -246,7 +248,7 @@ function registerChromiumFilenameHints(
     } catch {
       try {
         webRequest.onBeforeSendHeaders.addListener(
-          onChromiumBeforeSendHeaders,
+          onChromiumBeforeSendHeadersWithoutCookies,
           filter,
           ['requestHeaders'],
         );
@@ -258,6 +260,7 @@ function registerChromiumFilenameHints(
   webRequest?.onBeforeRedirect?.addListener(
     (details) => {
       if (!details.redirectUrl) return;
+      onChromiumBeforeRedirect(details);
       followCaptureRedirect(details.url, details.redirectUrl, undefined, details.method);
     },
     downloadTypesFilter,

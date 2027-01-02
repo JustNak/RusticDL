@@ -93,6 +93,12 @@ pub type TransferEventCallback = Arc<dyn Fn(TransferEvent) + Send + Sync>;
 pub trait IdentityCommit: Send + Sync {
     async fn commit(&self, job: &mut Job, c: CommitIdentity) -> Result<(), String>;
 
+    /// Commit new paths unless another job holds either of them. The check
+    /// and the commit are one step. `Ok(false)` means taken; nothing changed.
+    async fn reserve_paths(&self, job: &mut Job, c: CommitIdentity) -> Result<bool, String> {
+        self.commit(job, c).await.map(|()| true)
+    }
+
     /// Restart, Remove+delete_file, or Cancel+delete_partial raced with completion.
     async fn output_discarded(&self, _job_id: &str) -> bool {
         false
