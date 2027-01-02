@@ -182,6 +182,26 @@ async fn r3_n3_slow_refresh_keeps_open_body() {
     assert_eq!(srv.log(), want);
 }
 
+/// A second segment waits behind the slow refresh of the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n3_queue_behind_slow_refresh_keeps_open_body() {
+    let body = payload(4 * MIB);
+    let go = counter();
+    let srv = server(body.clone(), move |r| match r.path.as_str() {
+        "/go" if go() == 0 => redirect("/cdn"),
+        "/go" => late(6000, status(DENIED)),
+        _ if r.start() < 2 * MIB => Reply::Body(tagged()),
+        _ if r.start() == 2 * MIB => status(DENIED),
+        _ => late(300, status(DENIED)),
+    })
+    .await;
+    download(srv.url("/go"), capture(), config(4), &body).await;
+    let all = segments("/cdn", MIB, 4);
+    let mut want = lines(&["GET /go", "GET /cdn"], all[1..].to_vec());
+    want.push("GET /go 2097152-3145727".into());
+    assert_eq!(sorted(srv.log()), sorted(want));
+}
+
 /// The idle worker steals the tail of a trickling segment. `answer` replies
 /// to each request for that tail; the segment flows on once `release` of
 /// them arrived.
@@ -356,4 +376,36 @@ async fn r3_low_kept_body_waits_for_late_refusal() {
 async fn r3_low_kept_body_carries_on_when_replacement_stays_silent() {
     let log = replaced(true, |n| if n == 0 { Reply::Hang } else { status(DENIED) }).await;
     assert_eq!(log, replacements(1));
+}
+
+// ---- Takeover in file order ----
+
+/// The last segment of a capture is refused while the one before it has no
+/// answer. That one is refused a moment later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n4_later_refusal_does_not_skip_earlier_segment() {
+    let body = payload(4 * MIB);
+    let seen = flag();
+    let n = counter();
+    let srv = server(body.clone(), move |r| match r.start() / MIB {
+        0 => Reply::Body(Body {
+            hold: Some((seen.clone(), 2)),
+            ..tagged()
+        }),
+        1 => Reply::Body(tagged()),
+        2 if n() == 0 => {
+            seen.fetch_add(1, Ordering::SeqCst);
+            late(1000, status(GONE))
+        }
+        3 => {
+            seen.fetch_add(1, Ordering::SeqCst);
+            status(GONE)
+        }
+        _ => status(GONE),
+    })
+    .await;
+    download(srv.url("/f.bin"), capture(), config(4), &body).await;
+    let mut want = segments("/f.bin", MIB, 4);
+    want[0] = "GET /f.bin".into();
+    assert_eq!(sorted(srv.log()), sorted(want));
 }

@@ -2450,6 +2450,71 @@ fn settle_for_spare(shared: &SharedMulti, id: u64) {
     shared.supervisor.disable_chunking();
 }
 
+/// What an open body does next.
+#[derive(Debug, PartialEq, Eq)]
+enum Ahead {
+    /// Every segment it carries has an answer.
+    Done,
+    /// Fill the slot at this index.
+    Take(usize),
+    /// The earliest segment without an answer may still get one.
+    Wait,
+}
+
+impl MultiState {
+    /// Incomplete slots whose missing bytes an open body at `position`,
+    /// carrying bytes through `body_end`, can fill, in file order.
+    fn inside(&self, own: u64, position: u64, body_end: u64) -> Vec<usize> {
+        let mut found: Vec<usize> = (0..self.slots.len())
+            .filter(|&i| {
+                let s = &self.slots[i];
+                s.id != own && s.incomplete() && s.cursor() >= position && s.end <= body_end
+            })
+            .collect();
+        found.sort_by_key(|&i| self.slots[i].start);
+        found
+    }
+
+    /// The one rule for moving an open body forward. The earliest slot
+    /// without an answer decides, however a later one came to be free:
+    /// reading past it would give it up.
+    fn ahead(&self, own: u64, position: u64, body_end: u64) -> Ahead {
+        let refused = self.refused.is_some();
+        for i in self.inside(own, position, body_end) {
+            let slot = &self.slots[i];
+            if slot.orphan_of.is_some() {
+                return Ahead::Take(i);
+            }
+            if slot.claimed {
+                if slot.expected {
+                    return Ahead::Wait;
+                }
+            } else if refused || slot.parked || !slot.expected {
+                // Nobody is about to ask for it.
+                return Ahead::Take(i);
+            } else {
+                return Ahead::Wait;
+            }
+        }
+        Ahead::Done
+    }
+
+    /// Stop waiting for answers inside that range. Workers give their slots
+    /// up at once, whatever they are waiting on.
+    fn recall_inside(&mut self, own: u64, position: u64, body_end: u64) {
+        for i in self.inside(own, position, body_end) {
+            let slot = &mut self.slots[i];
+            if slot.claimed {
+                if slot.expected {
+                    slot.monitor.recall();
+                }
+            } else if slot.queued() {
+                slot.parked = true;
+            }
+        }
+    }
+}
+
 /// Next slot an open body at `position`, carrying bytes through `body_end`,
 /// should fill. Waits for requests inside that range to settle, and takes
 /// over those that stay unanswered.
@@ -2471,71 +2536,30 @@ async fn next_covered(
         }
         {
             let mut state = lock_state(&shared.state);
-            let refused = state.refused.is_some();
-            let inside = |s: &SegmentSlot| {
-                s.id != own && s.incomplete() && s.cursor() >= position && s.end <= body_end
-            };
-            let mut undecided = false;
-            let mut take = None;
-            for (idx, slot) in state.slots.iter().enumerate() {
-                if !inside(slot) {
-                    continue;
-                }
-                if slot.orphan_of.is_some() || (refused && slot.queued()) {
-                    take = Some(idx);
-                    break;
-                }
-                // Nobody is asking for it. Reading past an earlier slot still
-                // undecided would give that one up.
-                if slot.parked && slot.queued() {
-                    if !undecided {
-                        take = Some(idx);
-                        break;
-                    }
-                    continue;
-                }
-                // Its answer decides whether these bytes are needed.
-                if slot.expected {
-                    undecided = true;
-                    if refused {
-                        break;
-                    }
-                }
-            }
-            if take.is_none() && undecided && started.elapsed() >= COVER_WAIT {
+            if started.elapsed() >= COVER_WAIT {
                 // No answer in time. Fill those bytes from this body rather
                 // than close it and depend on an answer that may be a refusal.
-                let mut freed = false;
-                for slot in &mut state.slots {
-                    if inside(slot) && slot.expected {
-                        if slot.claimed {
-                            slot.monitor.recall();
-                        } else if !slot.parked {
-                            slot.parked = true;
-                            freed = true;
+                state.recall_inside(own, position, body_end);
+            }
+            match state.ahead(own, position, body_end) {
+                Ahead::Take(idx) => {
+                    let claimed = state.slots[idx].claim();
+                    state.slots[idx].answered(body_end);
+                    for slot in &mut state.slots {
+                        if slot.orphan_of == Some(own) {
+                            slot.orphan_of = Some(claimed.id);
                         }
                     }
-                }
-                if freed {
-                    continue;
-                }
-            }
-            if let Some(idx) = take {
-                let claimed = state.slots[idx].claim();
-                state.slots[idx].answered(body_end);
-                for slot in &mut state.slots {
-                    if slot.orphan_of == Some(own) {
-                        slot.orphan_of = Some(claimed.id);
+                    if let Some(slot) = state.slot_mut(own) {
+                        slot.cover = None;
                     }
+                    return Some(claimed);
                 }
-                if let Some(slot) = state.slot_mut(own) {
-                    slot.cover = None;
+                Ahead::Done => {
+                    state.drop_cover(own);
+                    return None;
                 }
-                return Some(claimed);
-            }
-            if !undecided {
-                state.drop_cover(own);
-                return None;
+                Ahead::Wait => {}
             }
         }
         tokio::select! {
@@ -4827,6 +4851,120 @@ Content-Length: {}\r\n\
             0,
             "SegmentFileWriter::open can leave an empty file; the claim is no payload bytes"
         );
+    }
+
+    /// Three segments. The body of the first carries all of them. The second
+    /// has no answer yet and the third was already handed to that body.
+    async fn takeover_behind_unanswered(refused: bool) -> Vec<u64> {
+        let dir = std::env::temp_dir().join(format!("rusticdl-cover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TestDir(dir.clone());
+        let writer = Arc::new(SegmentFileWriter::open(&dir.join("out.bin.part")).unwrap());
+        let segments = (0..3u64)
+            .map(|i| Segment {
+                index: i as u32,
+                start: i * 100,
+                end: i * 100 + 99,
+                written: if i == 0 { 100 } else { 0 },
+                state: SegmentState::Pending,
+            })
+            .collect();
+        let map = SegmentMap {
+            total_bytes: 300,
+            segment_count: 3,
+            segments,
+            preallocated: false,
+        };
+        let mut state = MultiState::from_map(&map, 3);
+        state.slots[0].claim();
+        state.slots[0].cover = Some(299);
+        state.slots[0].expected = false;
+        state.slots[1].claim();
+        state.slots[1].expected = true;
+        state.slots[2].orphan_of = Some(0);
+        if refused {
+            state.refused = Some(download_error(
+                FailureCategory::Http,
+                "Download failed with HTTP 410 Gone.".into(),
+                false,
+            ));
+        }
+        let url = "http://127.0.0.1:9/file.bin".to_string();
+        let shared = Arc::new(SharedMulti {
+            state: Mutex::new(state),
+            active: AtomicU32::new(0),
+            healthy_workers: AtomicU32::new(0),
+            reconnects: AtomicU32::new(0),
+            window_bytes: AtomicU64::new(0),
+            dirty_bytes: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
+            window: Mutex::new(SpeedWindow {
+                start: Instant::now(),
+                eta: EtaSmoother::new(),
+            }),
+            work_notify: Notify::new(),
+            cover_notify: Notify::new(),
+            received: AtomicU64::new(0),
+            clock: Clock::default(),
+            supervisor: Supervisor::default(),
+            route: Mutex::new(Route {
+                url: url.clone(),
+                ..Default::default()
+            }),
+            route_lock: tokio::sync::Mutex::new(()),
+            identity: Mutex::default(),
+            refused: AtomicBool::new(refused),
+            revival: Mutex::default(),
+        });
+        let task = WorkerTask {
+            worker_slot: 0,
+            initial_slot_id: None,
+            is_helper: false,
+            job_url: url,
+            primed: None,
+            last_rate: 0.0,
+            permit: None,
+            retired: None,
+            revived: false,
+            trial_split: false,
+            halt: Halt::default(),
+            control: Arc::new(AtomicU8::new(0)),
+            on_progress: Arc::new(|_: TransferEvent| {}),
+            handoff: None,
+            limiter: GlobalBandwidthLimiter::new(None),
+            budget: ConnectionBudget::new(32, 8),
+            writer,
+            shared: shared.clone(),
+            validators: ContentValidators::default(),
+        };
+        let mut next = std::pin::pin!(next_covered(&task, 0, 100, 299));
+        // One poll decides on the state as it is.
+        if let Some(taken) = futures_util::FutureExt::now_or_never(next.as_mut()) {
+            return taken.into_iter().map(|t| t.id).collect();
+        }
+        {
+            let mut state = lock_state(&shared.state);
+            let slot = &mut state.slots[1];
+            slot.claimed = false;
+            slot.expected = false;
+            slot.orphan_of = Some(0);
+        }
+        shared.cover_notify.notify_waiters();
+        let first = next.await.expect("a slot to fill");
+        let second = next_covered(&task, first.id, 200, 299)
+            .await
+            .expect("a slot to fill");
+        vec![first.id, second.id]
+    }
+
+    #[tokio::test]
+    async fn r3_n4_takeover_waits_for_earlier_unanswered_segment() {
+        assert_eq!(takeover_behind_unanswered(false).await, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn r3_n4_refused_takeover_waits_for_earlier_unanswered_segment() {
+        assert_eq!(takeover_behind_unanswered(true).await, [1, 2]);
     }
 
     struct TestDir(std::path::PathBuf);
