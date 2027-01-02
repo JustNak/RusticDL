@@ -1744,7 +1744,8 @@ async fn wait_for_revival(task: &mut WorkerTask, why: Retirement) -> bool {
                 task.initial_slot_id = None;
                 return true;
             }
-            if !queued && !shareable && !(revival.trying && why == Retirement::Dropped) {
+            let pending = revival.trying && why == Retirement::Dropped;
+            if !(queued || shareable || pending) {
                 // Only claimed segments are left, and splitting is off.
                 return false;
             }

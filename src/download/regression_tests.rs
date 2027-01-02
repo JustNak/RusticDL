@@ -623,42 +623,47 @@ async fn browser_capture_downloads_in_parallel() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redirected_download_goes_parallel_and_keeps_disposition_name() {
     let body = payload(4 * MIB);
-    let srv = server(body.clone(), |r| {
-        if r.path == "/go" {
-            return redirect("/cdn/blob");
-        }
-        Reply::Serve(Serve {
+    let second = Arc::new(body.iter().map(|b| !b).collect::<Vec<u8>>());
+    let served = second.clone();
+    let gate = Arc::new(AtomicUsize::new(0));
+    let srv = server(body.clone(), move |r| match r.path.as_str() {
+        "/go" => redirect("/cdn/blob"),
+        "/go2" => redirect("/cdn/blob2"),
+        path => Reply::Serve(Serve {
             headers: "Content-Disposition: attachment; filename=\"named.iso\"\r\n".into(),
-            ..Default::default()
-        })
+            body: (path == "/cdn/blob2").then(|| served.clone()),
+            gate: r.range.is_none().then(|| (gate.clone(), 2)),
+            ..paced(32 * MIB)
+        }),
     })
     .await;
-    let fx = Fixture::new();
-    let job = Job::new(
-        srv.url("/go"),
-        "download.bin".into(),
-        fx.dir.join("download.bin"),
-        fx.dir.join("download.bin.part"),
+    // Two downloads in one folder are offered the same name at once.
+    let (fx, other) = (Fixture::new(), Fixture::new());
+    let job = |path: &str, name: &str| {
+        Job::new(
+            srv.url(path),
+            name.into(),
+            fx.dir.join(name),
+            fx.dir.join(format!("{name}.part")),
+        )
+    };
+    let ctx = |f: &Fixture, job: Job| {
+        let mut ctx = f.ctx(job, None, config());
+        ctx.committer = Arc::new(review::SlowCommit(ctx.committer.clone()));
+        ctx
+    };
+    tokio::join!(
+        complete(ctx(&fx, job("/go", "go")), 20),
+        complete(ctx(&other, job("/go2", "go2")), 20),
     );
-    complete(fx.ctx(job, None, config()), 20).await;
-    assert!(fx.went_multi());
-    let got = std::fs::read(fx.dir.join("named.iso")).expect("adopted name");
-    assert_eq!(sha256_hex(&got), sha256_hex(&body));
-
-    // A second download offered the same name keeps its own.
-    let other = Fixture::new();
-    let job = Job::new(
-        srv.url("/go"),
-        "download.bin".into(),
-        fx.dir.join("download.bin"),
-        fx.dir.join("download.bin.part"),
-    );
-    complete(other.ctx(job, None, config()), 20).await;
-    assert!(other.went_multi());
-    for name in ["named.iso", "download.bin"] {
-        let got = std::fs::read(fx.dir.join(name)).expect(name);
-        assert_eq!(sha256_hex(&got), sha256_hex(&body));
-    }
+    assert!(fx.went_multi() && other.went_multi());
+    let last = |f: &Fixture| f.progress.snapshots().last().unwrap().target_path.clone();
+    let (a, b) = (last(&fx), last(&other));
+    assert_ne!(a, b);
+    assert!(a == fx.dir.join("named.iso") || b == fx.dir.join("named.iso"));
+    assert_eq!(sha256_hex(&std::fs::read(a).unwrap()), sha256_hex(&body));
+    assert_eq!(sha256_hex(&std::fs::read(b).unwrap()), sha256_hex(&second));
+    assert_eq!(std::fs::read_dir(&fx.dir).unwrap().count(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

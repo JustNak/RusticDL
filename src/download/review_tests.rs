@@ -191,7 +191,7 @@ async fn h1_three_concurrent_jobs_same_disposition_name() {
 }
 
 /// Holds commits back so two transfers overlap between check and create.
-struct SlowCommit(Arc<dyn crate::download::progress::IdentityCommit>);
+pub(super) struct SlowCommit(pub(super) Arc<dyn crate::download::progress::IdentityCommit>);
 
 #[async_trait::async_trait]
 impl crate::download::progress::IdentityCommit for SlowCommit {
