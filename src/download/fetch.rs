@@ -427,7 +427,8 @@ pub(crate) async fn fetch_traced(
 
 /// [`fetch_traced`] for a request other connections wait on. When no answer
 /// comes within `after`, the hop being waited on is asked a second time, on
-/// the host's reserve outside the budget when no connection is spare. The first 206 wins. If neither brings one, the request
+/// the host's reserve outside the budget when no connection is spare. The
+/// first 206 wins. If neither brings one, the request
 /// that got further along the chain decides, and on the same hop the first
 /// one does, so a slow one-time link loses nothing. A transient failure of the
 /// second request is reported once the first had `after` more to answer.
