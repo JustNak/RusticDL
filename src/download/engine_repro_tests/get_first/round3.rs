@@ -528,3 +528,201 @@ async fn r3_m9_unanswered_first_request_with_full_total_budget_is_overtaken() {
     want.push(log[0].clone());
     assert_eq!(sorted(log), sorted(want));
 }
+
+// ---- Size correction: only a definite answer replaces the stored size ----
+
+const CHECK: &str = "GET /f.bin 0-0";
+
+/// HEAD claims 600 KiB for a 512 KiB file. The first `faults` size checks
+/// get `fault`.
+async fn lying_with_faulty_check(
+    body: Arc<Vec<u8>>,
+    faults: usize,
+    fault: fn() -> Reply,
+) -> Server {
+    let checks = counter();
+    server(body, move |r| {
+        if !r.head && r.is_probe() && checks() < faults {
+            return fault();
+        }
+        Reply::Body(lying(600 * KIB))
+    })
+    .await
+}
+
+async fn interrupted_check(stop: fn(String) -> EngineCommand, state: JobState) {
+    let body = payload(512 * KIB);
+    let srv = lying_with_faulty_check(body.clone(), 1, || Reply::Hang).await;
+    let dir = Dir::new();
+    let job = dir.partial(srv.url("/f.bin"), &body, 128 * KIB);
+    let id = job.id.clone();
+    let mut engine = dir.engine(vec![job], config(2));
+    srv.wait_for(2).await;
+    engine.send(stop(id.clone()));
+    let job = engine.until(10, |j| j.state == state).await;
+    assert_eq!(
+        (job.validators.expected_size, job.total_bytes),
+        (Some(524288), 524288)
+    );
+    assert_sha(&job.temp_path, &body[..128 * KIB]);
+    engine.forget();
+    engine.send(if state == JobState::Paused {
+        EngineCommand::Resume(id)
+    } else {
+        EngineCommand::Retry(id)
+    });
+    engine.completed(15, &body).await;
+    assert_eq!(
+        srv.log(),
+        [
+            "HEAD /f.bin",
+            CHECK,
+            "HEAD /f.bin",
+            CHECK,
+            "GET /f.bin 131072-"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n2_pause_during_size_check_keeps_stored_size() {
+    interrupted_check(EngineCommand::Pause, JobState::Paused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n2_cancel_during_size_check_keeps_stored_size() {
+    interrupted_check(
+        |id| EngineCommand::Cancel {
+            id,
+            delete_partial: false,
+        },
+        JobState::Canceled,
+    )
+    .await;
+}
+
+async fn unanswered_check(fault: fn() -> Reply) {
+    let body = payload(512 * KIB);
+    let srv = lying_with_faulty_check(body.clone(), usize::MAX, fault).await;
+    let dir = Dir::new();
+    let job = dir.partial(srv.url("/f.bin"), &body, 128 * KIB);
+    let job = resume(&dir, job, config(2), &body).await;
+    assert_eq!(job.validators.expected_size, Some(524288));
+    assert_eq!(
+        srv.log(),
+        ["HEAD /f.bin", CHECK, CHECK, CHECK, "GET /f.bin 131072-"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n2_503_on_size_check_keeps_stored_size() {
+    unanswered_check(busy).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n2_429_on_size_check_keeps_stored_size() {
+    unanswered_check(|| status("429 Too Many Requests")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n2_drop_on_size_check_keeps_stored_size() {
+    unanswered_check(|| Reply::Drop).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_n2_503_on_multi_size_check_keeps_stored_size() {
+    let body = payload(2 * MIB);
+    let srv = server(body.clone(), |r| {
+        if !r.head && r.is_probe() {
+            return busy();
+        }
+        Reply::Body(lying(3 * MIB))
+    })
+    .await;
+    let dir = Dir::new();
+    let job = dir.mapped(srv.url("/f.bin"), &body, &[MIB, MIB], &[MIB]);
+    let job = resume(&dir, job, config(1), &body).await;
+    assert_eq!(job.validators.expected_size, Some(2097152));
+    assert_eq!(
+        srv.log(),
+        [
+            "HEAD /f.bin",
+            CHECK,
+            CHECK,
+            CHECK,
+            "GET /f.bin 1048576-2097151"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_one_503_on_fresh_size_check_is_retried() {
+    let body = payload(512 * KIB);
+    let srv = lying_with_faulty_check(body.clone(), 1, busy).await;
+    download(srv.url("/f.bin"), None, small_files(), &body).await;
+    assert_eq!(srv.log(), ["HEAD /f.bin", "GET /f.bin", CHECK, CHECK]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_unanswered_fresh_size_check_is_retryable() {
+    let body = payload(512 * KIB);
+    let srv = lying_with_faulty_check(body.clone(), 3, busy).await;
+    let dir = Dir::new();
+    let cfg = EngineRuntimeConfig {
+        auto_retry: 1,
+        ..small_files()
+    };
+    download_in(&dir, srv.url("/f.bin"), cfg, &body).await;
+    let attempt = ["HEAD /f.bin", "GET /f.bin", CHECK];
+    let mut want = attempt.to_vec();
+    want.extend([CHECK, CHECK]);
+    want.extend(attempt);
+    assert_eq!(srv.log(), want);
+}
+
+async fn download_in(dir: &Dir, url: String, cfg: EngineRuntimeConfig, body: &[u8]) {
+    let mut engine = dir.engine(Vec::new(), cfg);
+    engine.add(url, "out.bin", None);
+    engine.completed(20, body).await;
+}
+
+/// The ETag stays the same while HEAD claims another size on each attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_low_drifting_head_size_with_same_etag_is_corrected() {
+    let body = payload(MIB);
+    let (heads, gets) = (counter(), counter());
+    let srv = server(body.clone(), move |r| {
+        let claimed = if r.head && heads() > 0 {
+            3 * MIB
+        } else {
+            2 * MIB
+        };
+        if !r.is_probe() && gets() == 0 {
+            return status("404 Not Found");
+        }
+        Reply::Body(Body {
+            head_len: Some(claimed),
+            ..tagged()
+        })
+    })
+    .await;
+    let dir = Dir::new();
+    let mut engine = dir.engine(Vec::new(), small_files());
+    engine.add(srv.url("/f.bin"), "out.bin", None);
+    let job = engine.finished(10).await;
+    assert_eq!(job.validators.expected_size, Some(2097152));
+    engine.forget();
+    engine.send(EngineCommand::Retry(job.id));
+    let job = engine.completed(15, &body).await;
+    assert_eq!(job.validators.expected_size, Some(1048576));
+    assert_eq!(
+        srv.log(),
+        [
+            "HEAD /f.bin",
+            "GET /f.bin",
+            "HEAD /f.bin",
+            "GET /f.bin",
+            CHECK
+        ]
+    );
+}

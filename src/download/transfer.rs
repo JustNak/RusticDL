@@ -2665,8 +2665,10 @@ Content-Length: {}\r\n\
     ) -> (PathBuf, PathBuf, Result<DownloadOutcome, DownloadError>) {
         let head = response_200(Some(head_len), true);
         let get = response_200(get_len, false);
+        // The size check is answered without a total.
+        let check = response_200(get_len, false);
         let (base, _seen, _handle) =
-            spawn_scripted_server_recording_with_body(vec![head, get], body.to_vec()).await;
+            spawn_scripted_server_recording_with_body(vec![head, get, check], body.to_vec()).await;
         let (dir, target, _temp, job) = download_paths(&base);
         let progress = TestProgress::new();
         let ctx = test_ctx_commit(
