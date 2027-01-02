@@ -337,22 +337,16 @@ pub async fn run_http_download_with_ctx(
                 start,
                 end,
                 total: None,
-            } if *start == existing_bytes
-                && end >= start
-                && end - start + 1 >= MIN_CONTINUED_SLICE =>
-            {
-                end.checked_add(1)
-            }
+            } if *start == existing_bytes && continues_at_once(*start, *end) => end.checked_add(1),
             RangeStatus::Partial {
                 start,
                 end,
                 total: Some(total),
             } if *start == existing_bytes
-                && end >= start
-                && end.saturating_add(1) < *total
-                && end - start + 1 >= MIN_CONTINUED_SLICE =>
+                && continues_at_once(*start, *end)
+                && end.saturating_add(1) < *total =>
             {
-                Some(end + 1)
+                end.checked_add(1)
             }
             _ => None,
         };
@@ -1207,6 +1201,14 @@ pub async fn run_http_download_with_ctx(
             }
         }
     }
+}
+
+/// Whether the slice `start..=end` is long enough to continue without backoff.
+/// A slice whose length does not fit in a `u64` is not a slice.
+fn continues_at_once(start: u64, end: u64) -> bool {
+    end.checked_sub(start)
+        .and_then(|span| span.checked_add(1))
+        .is_some_and(|len| len >= MIN_CONTINUED_SLICE)
 }
 
 enum ReconnectAction {

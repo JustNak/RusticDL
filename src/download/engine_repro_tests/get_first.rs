@@ -508,3 +508,23 @@ async fn r2_m9_unanswered_redirect_target_is_overtaken_there() {
     engine.completed(12, &body).await;
     assert_eq!(srv.log(), RESUMED_AT_TARGET);
 }
+
+// ---- Lows ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_low_content_range_ending_at_u64_max_does_not_overflow() {
+    let body = payload(64 * KIB);
+    let data = body.clone();
+    let srv = server(body.clone(), move |_| {
+        raw(
+            &format!(
+                "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes 0-18446744073709551615/*\r\nContent-Length: {}\r\n\r\n",
+                data.len()
+            ),
+            &data,
+        )
+    })
+    .await;
+    download(srv.url("/f.bin?s=1"), None, single(), &body).await;
+    assert_eq!(srv.log(), ["GET /f.bin?s=1"]);
+}
